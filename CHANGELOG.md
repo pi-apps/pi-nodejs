@@ -16,13 +16,13 @@ Published under the npm `next` tag (`npm install pi-backend@next`). The default 
 
 ### Breaking changes
 
-- **Node.js 22 or later** is required (`@stellar/stellar-sdk` 16).
+- **Node.js 22.12 or later** is required: `@stellar/stellar-sdk` 16 needs Node.js 22, and `require("pi-backend")` loads ES-module-only dependencies, which Node.js supports from 22.12.
 - The `PiNetwork` constructor no longer takes a third `options` argument (`{ baseUrl }`); the Platform API URL is always `https://api.minepi.com`.
 - Payment methods throw `PiPaymentError` (with a `code`) instead of plain `Error`s or raw axios errors, and validate their arguments up front (e.g. `missing_api_key`, `invalid_wallet_private_seed`).
 
 ### Fixed
 
-- `npm audit` reports no vulnerabilities: `@stellar/stellar-sdk` 16 replaces the `toml` package (high-severity advisories) with `smol-toml`, and `axios` requires 1.21.1 or later.
+- `npm audit` reported no vulnerabilities at release time: `@stellar/stellar-sdk` 16 replaces the `toml` package (high-severity advisories) with `smol-toml`, and `axios` requires 1.21.1 or later. (`@stellar/stellar-sdk` pins its own copy of `axios`, currently 1.20.0, for its network requests; a later advisory against it is fixed by updating the Stellar SDK, or with an `overrides` entry in your app.)
 - The package's config file is found when the package is loaded as an ES module.
 - Dependencies are no longer bundled into the build, so the Stellar SDK's own `require()` calls keep working.
 - The type declarations resolve in TypeScript's `node10`, `node16`, `nodenext` and `bundler` modes, with or without `skipLibCheck`. The bare `types` and `utils` imports are now relative, and relative imports carry `.js` extensions. CommonJS consumers using conditional exports get their own declarations in `dist/cjs/`, avoiding TS1479 when TypeScript requires a CommonJS declaration.

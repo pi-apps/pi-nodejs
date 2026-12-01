@@ -4,7 +4,7 @@ This is an official Pi Network Node.js npm package you can use to integrate the 
 
 ## Install
 
-This README is for **version 1.x**, which needs **Node.js 22 or later**. While 1.x is new, it is published under npm's `next` tag, so install it by that tag:
+This README is for **version 1.x**, which needs **Node.js 22.12 or later**. While 1.x is new, it is published under npm's `next` tag, so install it by that tag:
 
 ```shell
 # With npm:
@@ -20,14 +20,14 @@ npm and yarn save this as `"pi-backend": "^1.0.0"`, so later updates stay on 1.x
 
 | Version | npm tag | Node.js | What it includes | Install | Docs |
 | --- | --- | --- | --- | --- | --- |
-| **1.x** | `next` | 22 or later | A2U payments, server-side subscription processing | `npm install pi-backend@next` | this README |
+| **1.x** | `next` | 22.12 or later | A2U payments, server-side subscription processing | `npm install pi-backend@next` | this README |
 | **0.1.x** | `latest` (the default) | older versions supported | A2U payments | `npm install pi-backend` | [0.1.3 README](https://github.com/pi-apps/pi-nodejs/tree/0.1.3) |
 
 **Already using 0.1.x? Nothing changes for you.** npm saved your dependency as `"pi-backend": "^0.1.3"`, and that range never resolves to 1.x, so `npm install`, `npm ci` and `npm update` keep you on 0.1.3. Version 0.1.3 stays published, and stays the default for `npm install pi-backend` until 1.x is announced as the new default. Even then, a `^0.1.3` range keeps you on 0.1.x. Upgrade only when you want the new features.
 
 ## Upgrading from 0.1.x to 1.x
 
-1. **Use Node.js 22 or later.** 1.x depends on `@stellar/stellar-sdk` 16, which needs it.
+1. **Use Node.js 22.12 or later.** 1.x depends on `@stellar/stellar-sdk` 16, which needs Node.js 22 or later. Its CommonJS build loads ES-module-only dependencies with `require()`, which Node.js 22 enables by default from 22.12. Apps that must stay on an older Node.js can use 0.1.x.
 2. **Install 1.x:** `npm install pi-backend@next` (or `yarn add pi-backend@next`). This replaces `"^0.1.3"` with `"^1.0.0"` in your `package.json`.
 3. **Loading the package:** TypeScript and CommonJS code loads it as before. TypeScript apps need TypeScript 5.0 or later, with any `moduleResolution` (`node10`, `node16`, `nodenext` or `bundler`). Before each publish, every setup is type-checked with the repository's own TypeScript, and the CommonJS `node16` and `nodenext` setups also with TypeScript 5.6; 5.0 was checked by hand. On TypeScript 5.0 with `skipLibCheck` off, `@types/node` 22 doesn't compile on its own, whatever else the app uses. In plain Node.js ES modules, the default import is now the `PiNetwork` class itself (0.1.x was CommonJS only and gave the whole exports object there), so drop any `.default` you added as a workaround:
    ```javascript
@@ -266,7 +266,7 @@ Subscriptions run on Pi's on-chain Subscription contract. Renewals don't happen 
 
 In the Pi Browser, the client SDK's `Pi.SmartContract.Subscription.process` makes the merchant sign in the Pi Wallet and enter the passphrase each time. `SmartContract.Subscription.process` in this package does the same from your server instead: it builds the call, signs it with the merchant wallet's secret seed and sends it straight to the Pi Soroban RPC server. Nothing goes through the Pi Browser, so it can run from a scheduled job.
 
-> Subscriptions are available only on Pi Testnet for now, and need Node.js 22 or later (see [Versions](#versions)).
+> Subscriptions are available only on Pi Testnet for now, and need Node.js 22.12 or later (see [Versions](#versions)).
 
 ### Example
 
