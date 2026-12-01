@@ -24,6 +24,7 @@ Published under the npm `next` tag (`npm install pi-backend@next`). The default 
 
 - The package's config file is found when the package is loaded as an ES module.
 - Dependencies are no longer bundled into the build, so the Stellar SDK's own `require()` calls keep working.
+- The type declarations work in every TypeScript module setting (`node10`, `node16`, `nodenext`, `bundler`), with or without `skipLibCheck`. 0.1.3's declarations imported a module named `types` that doesn't exist (error TS2307 without `skipLibCheck`); relative imports now carry `.js` extensions, and CommonJS projects get their own copy of the declarations (`dist/cjs/`), so `import PiNetwork from "pi-backend"` no longer fails with TS1479 under `node16` or `nodenext`.
 
 ## 0.1.3
 
