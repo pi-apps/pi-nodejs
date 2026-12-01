@@ -340,7 +340,7 @@ What it does, in order:
 2. Loads the merchant account and builds `process(merchant, serviceId, offset, limit)`, with the merchant's public key derived from the secret.
 3. Simulates the call. With `mode: "simulate"` it stops here and resolves with the `ProcessResult` the call would produce.
 4. With `mode: "submit"` (the default) it signs the call, sends it and waits for the result (up to `timeoutSecs` plus a few seconds), then resolves with `{ txid, ledger, result }`.
-5. If the transaction is included but the contract call fails because something changed after the simulation (most often a subscription that fell due in the few seconds before the transaction landed), it simulates again and sends once more. A failed transaction changes nothing but the fee, so this can't charge anyone twice; the merchant pays the fee of both attempts.
+5. If the transaction is included but the contract call fails because something changed after the simulation (most often a subscription that fell due in the few seconds before the transaction landed), it simulates again and sends once more, within the first transaction's validity window, so the call still ends within `timeoutSecs` plus a few seconds (with less than 30 seconds of the window left, it doesn't retry). A failed transaction changes nothing but the fee, so this can't charge anyone twice; the merchant pays the fee of both attempts. If the retry fails too, or fails before it's sent, the error's `firstAttempt` (`{ txid, detail }`) names the first transaction.
 
 The contract charges every auto-renewing subscription in `[offset, offset + limit)` whose renewal is due. A failed charge (low balance, used-up allowance, or more than one period late) doesn't stop the batch: it's counted in `failed` and that subscription's auto-renew is turned off. Run `process` at least once per billing period.
 
@@ -354,7 +354,7 @@ Errors are thrown as `PiSubscriptionError` with a `code`:
 | `state_archived` | Contract state the call needs is archived and must be restored first. |
 | `fee_too_high` | The fee is larger than a transaction can carry. Use a smaller `limit`. |
 | `transaction_rejected` | The RPC server didn't accept the transaction (e.g. `txInsufficientBalance`); `detail` has the result code. |
-| `transaction_failed` | The transaction was included but failed (after one retry, when a new simulation could fix it); `txid` identifies the last attempt and `detail` the result code, e.g. `txFailed: invokeHostFunctionTrapped`. Nothing was charged, so the batch can be run again. |
+| `transaction_failed` | The transaction was included but failed (after one retry, when a new simulation could fix it); `txid` identifies the last attempt, `detail` the result code (e.g. `txFailed: invokeHostFunctionTrapped`) and `firstAttempt` the first one when there was a retry. No subscriber was charged (the merchant paid the transaction fees), so the batch can be run again. |
 | `transaction_not_confirmed` | Sent, but the outcome is unknown. Look up `txid` before sending again. |
 | `unexpected_response`, `rpc_error` | The RPC server answered with something the SDK couldn't read, or a request to it failed. An `unexpected_response` with a `txid` means the transaction was already sent (it may have succeeded): look it up before running the batch again. |
 

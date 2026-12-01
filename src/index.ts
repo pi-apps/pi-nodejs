@@ -237,6 +237,7 @@ export default class PiNetwork {
 }
 
 export { PiPaymentError, SmartContract, PiSubscriptionError };
+export type { PiSubscriptionFirstAttempt } from "./PiSubscriptionError.js";
 export type {
   IntegerInput,
   ProcessMode,
