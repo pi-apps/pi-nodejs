@@ -12,14 +12,14 @@
 - **Subscription processing:** `SmartContract.Subscription.process` collects due renewals from your server. [How to use it](#3-collect-subscription-renewals).
 - **Clear errors:** payment methods throw `PiPaymentError` and subscription processing throws `PiSubscriptionError`, each with a `code`.
 - **ES modules and CommonJS:** both `import` and `require()` work.
-- **Up-to-date dependencies:** `@stellar/stellar-sdk` 16 and current `axios`. `npm audit` reports no vulnerabilities.
-- **Breaking:** needs **Node.js 22 or later**, and the constructor no longer takes a third `options` argument. See [Upgrading from 0.1.x](#upgrading-from-01x-to-1x).
+- **Up-to-date dependencies:** `@stellar/stellar-sdk` 16 and current `axios`. `npm audit` reported no vulnerabilities at release time.
+- **Breaking:** needs **Node.js 22.12 or later**, and the constructor no longer takes a third `options` argument. See [Upgrading from 0.1.x](#upgrading-from-01x-to-1x).
 
 Full list: [CHANGELOG.md](./CHANGELOG.md).
 
 ## 1. Install
 
-You need **Node.js 22 or later** (check with `node -v`).
+You need **Node.js 22.12 or later** (check with `node -v`).
 
 1.x is published under npm's `next` tag while it's new, so install it by that tag:
 
@@ -31,7 +31,7 @@ yarn add pi-backend@next
 
 This saves `"pi-backend": "^1.0.0"`, so later updates stay on 1.x. A plain `npm install pi-backend` still gives 0.1.x (see [Versions](#versions)).
 
-Keep your secrets in environment variables (or a `.env` file that isn't committed), never in your code or your frontend:
+Keep your secrets out of your code and your frontend. The examples below read them from environment variables: set them on your server, or put them in a `.env` file that isn't committed and start Node with `node --env-file=.env your-script.mjs` (Node reads the file; nothing else does):
 
 ```shell
 # For A2U payments (from the Pi Developer Portal: your app's API key and app wallet)
@@ -129,9 +129,14 @@ for (let offset = 0; offset < total; offset += BATCH) {
     const { txid, result } = await SmartContract.Subscription.process(secret, serviceId, offset, BATCH);
     console.log(`[${offset}, ${offset + BATCH}) charged ${result.charged}, failed ${result.failed}, skipped ${result.skipped} (txid ${txid})`);
   } catch (err) {
-    console.error(err instanceof PiSubscriptionError ? `${err.code}: ${err.message}` : err);
-    // With err.txid, the transaction may already have landed: look it up before running this batch again.
-    if (err instanceof PiSubscriptionError && err.txid) break;
+    process.exitCode = 1; // so cron or your monitoring sees the failure
+    console.error(err instanceof PiSubscriptionError ? `${err.code}: ${err.message} ${err.detail ?? ""}` : err);
+    // The transaction may have landed: stop and look up err.txid before running this batch again.
+    // Every other error means this batch didn't run, so go on to the next one.
+    const mayHaveLanded =
+      err instanceof PiSubscriptionError &&
+      (err.code === "transaction_not_confirmed" || (err.code === "unexpected_response" && err.txid));
+    if (mayHaveLanded) break;
   }
 }
 ```
@@ -147,8 +152,10 @@ Running it again is safe: the contract only charges subscriptions that are due, 
 Save the code above as a script (for example `process-subscriptions.mjs`) and run it from cron, more often than your billing period. This line runs it every hour:
 
 ```crontab
-0 * * * * cd /path/to/your/app && node process-subscriptions.mjs >> /var/log/process-subscriptions.log 2>&1
+0 * * * * cd /path/to/your/app && /full/path/to/node --env-file=.env process-subscriptions.mjs >> "$HOME/process-subscriptions.log" 2>&1
 ```
+
+Cron doesn't load your shell's `PATH` or variables, so use the full path that `which node` prints, and keep the secrets in the app's `.env` file. The script exits with status 1 when a batch failed.
 
 For a complete scheduled job (Docker or crontab, with logs and exit codes), see the [Pi Demo App](https://github.com/pi-apps/demo).
 
@@ -160,14 +167,14 @@ For a complete scheduled job (Docker or crontab, with logs and exit codes), see 
 
 | Version | npm tag | Node.js | What it includes | Install | Docs |
 | --- | --- | --- | --- | --- | --- |
-| **1.x** | `next` | 22 or later | A2U payments, server-side subscription processing | `npm install pi-backend@next` | this README |
+| **1.x** | `next` | 22.12 or later | A2U payments, server-side subscription processing | `npm install pi-backend@next` | this README |
 | **0.1.x** | `latest` (the default) | older versions supported | A2U payments | `npm install pi-backend` | [0.1.3 README](https://github.com/pi-apps/pi-nodejs/tree/0.1.3) |
 
 **Already using 0.1.x? Nothing changes for you.** npm saved your dependency as `"pi-backend": "^0.1.3"`, and that range never resolves to 1.x, so `npm install`, `npm ci` and `npm update` keep you on 0.1.3. Version 0.1.3 stays published, and stays the default for `npm install pi-backend` until 1.x is announced as the new default. Even then, a `^0.1.3` range keeps you on 0.1.x. Upgrade only when you want the new features.
 
 ## Upgrading from 0.1.x to 1.x
 
-1. **Use Node.js 22 or later.** 1.x depends on `@stellar/stellar-sdk` 16, which needs it.
+1. **Use Node.js 22.12 or later.** 1.x depends on `@stellar/stellar-sdk` 16, which needs Node.js 22, and `require("pi-backend")` loads some of its ES-module-only dependencies, which Node.js supports from 22.12.
 2. **Install 1.x:** `npm install pi-backend@next` (or `yarn add pi-backend@next`). This replaces `"^0.1.3"` with `"^1.0.0"` in your `package.json`.
 3. **Loading the package:** TypeScript and CommonJS code loads it as before. In plain Node.js ES modules, the default import is now the `PiNetwork` class itself (0.1.x was CommonJS only and gave the whole exports object there), so drop any `.default` you added as a workaround:
    ```javascript
@@ -378,7 +385,7 @@ To avoid it, run them one after the other (for example, run the scheduled `proce
 
 **`process` fails with `simulation_failed` and `NotServiceOwner`.** `PI_MERCHANT_SECRET` isn't the wallet that owns the service. Use the secret seed of the wallet that registered it.
 
-**Install warns about `engines`, or the package fails to load.** 1.x needs Node.js 22 or later: run `node -v`.
+**Install warns about `engines`, or the package fails to load.** 1.x needs Node.js 22.12 or later: run `node -v`. On 22.0 to 22.11, `require("pi-backend")` fails with `ERR_REQUIRE_ESM`.
 
 ## Working on this package
 
