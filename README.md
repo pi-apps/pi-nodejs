@@ -103,6 +103,7 @@ Subscriptions run on Pi's on-chain Subscription contract, and **renewals don't h
 
 ```javascript
 import { SmartContract } from "pi-backend";
+// CommonJS: const { SmartContract } = require("pi-backend");
 
 const secret = process.env.PI_MERCHANT_SECRET;
 const serviceId = process.env.PI_SUBSCRIPTION_SERVICE_ID;
@@ -117,6 +118,7 @@ Drop `mode: "simulate"`. Each call handles one batch of subscriptions in one tra
 
 ```javascript
 import { SmartContract, PiSubscriptionError } from "pi-backend";
+// CommonJS: const { SmartContract, PiSubscriptionError } = require("pi-backend");
 
 const secret = process.env.PI_MERCHANT_SECRET;
 const serviceId = process.env.PI_SUBSCRIPTION_SERVICE_ID;
@@ -129,14 +131,12 @@ for (let offset = 0; offset < total; offset += BATCH) {
     const { txid, result } = await SmartContract.Subscription.process(secret, serviceId, offset, BATCH);
     console.log(`[${offset}, ${offset + BATCH}) charged ${result.charged}, failed ${result.failed}, skipped ${result.skipped} (txid ${txid})`);
   } catch (err) {
+    if (!(err instanceof PiSubscriptionError)) throw err;
     process.exitCode = 1; // so cron or your monitoring sees the failure
-    console.error(err instanceof PiSubscriptionError ? `${err.code}: ${err.message} ${err.detail ?? ""}` : err);
-    // The transaction may have landed: stop and look up err.txid before running this batch again.
-    // Every other error means this batch didn't run, so go on to the next one.
-    const mayHaveLanded =
-      err instanceof PiSubscriptionError &&
-      (err.code === "transaction_not_confirmed" || (err.code === "unexpected_response" && err.txid));
-    if (mayHaveLanded) break;
+    console.error(`[${offset}, ${offset + BATCH}) ${err.code}: ${err.message}`, err.detail ?? "", err.txid ?? "");
+    // Sent, but the outcome is unknown: stop this run instead of sending more. The next run collects whatever
+    // is still due. Any other error means this batch didn't run, so go on to the next one.
+    if (err.code === "transaction_not_confirmed" || (err.code === "unexpected_response" && err.txid)) break;
   }
 }
 ```
@@ -145,7 +145,7 @@ for (let offset = 0; offset < total; offset += BATCH) {
 - **failed:** the contract couldn't charge (low balance, used-up allowance, or more than one period late) and turned that subscription's auto-renew off.
 - **skipped:** not due yet, or not auto-renewing.
 
-Running it again is safe: the contract only charges subscriptions that are due, so nothing is charged twice.
+Running it again is safe, even after a batch whose outcome was unknown: the contract only charges subscriptions that are due, so nothing is charged twice. Look up a logged txid only if the same error keeps coming back.
 
 ### Step 3: run it on a schedule
 
@@ -385,7 +385,7 @@ To avoid it, run them one after the other (for example, run the scheduled `proce
 
 **`process` fails with `simulation_failed` and `NotServiceOwner`.** `PI_MERCHANT_SECRET` isn't the wallet that owns the service. Use the secret seed of the wallet that registered it.
 
-**Install warns about `engines`, or the package fails to load.** 1.x needs Node.js 22.12 or later: run `node -v`. On 22.0 to 22.11, `require("pi-backend")` fails with `ERR_REQUIRE_ESM`.
+**Install complains about `engines`, or the package fails to load.** 1.x needs Node.js 22.12 or later: run `node -v` and upgrade Node. npm only warns (`EBADENGINE`), but Yarn 1 refuses to install (`The engine "node" is incompatible with this module`). On 22.0 to 22.11, `require("pi-backend")` fails with `ERR_REQUIRE_ESM`.
 
 ## Working on this package
 
