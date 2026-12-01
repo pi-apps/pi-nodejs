@@ -536,9 +536,11 @@ describe("Subscription.process", () => {
         assert.notEqual(first, second);
         assert.equal(err.txid, second);
         assert.deepEqual(err.firstAttempt, { txid: first, detail: "txFailed: invokeHostFunctionTrapped" });
+        // detail keeps its exact value; the retry is reported in firstAttempt and the message.
+        assert.equal(err.detail, "txFailed: invokeHostFunctionTrapped");
         assert.equal(
-          err.detail,
-          `txFailed: invokeHostFunctionTrapped (retried once: the first attempt, ${first}, failed with txFailed: invokeHostFunctionTrapped)`
+          err.message,
+          `The transaction failed on chain. (retried once: the first attempt, ${first}, failed with txFailed: invokeHostFunctionTrapped)`
         );
       });
 
@@ -670,7 +672,8 @@ describe("Subscription.process", () => {
           "unexpected_response"
         );
         assert.equal(err.firstAttempt?.txid, calls.sent[0].hash().toString("hex"));
-        assert.match(err.detail ?? "", /^boom \(retried once/);
+        assert.equal(err.detail, "boom");
+        assert.match(err.message, /\(retried once: the first attempt/);
       });
 
       it("names the first attempt when the retry is refused by the RPC server", async () => {
@@ -689,10 +692,8 @@ describe("Subscription.process", () => {
         const [first, second] = calls.sent.map((tx) => tx.hash().toString("hex"));
         assert.equal(err.txid, second);
         assert.deepEqual(err.firstAttempt, { txid: first, detail: "txFailed: invokeHostFunctionTrapped" });
-        assert.equal(
-          err.detail,
-          `TRY_AGAIN_LATER (retried once: the first attempt, ${first}, failed with txFailed: invokeHostFunctionTrapped)`
-        );
+        assert.equal(err.detail, "TRY_AGAIN_LATER");
+        assert.match(err.message, new RegExp(`retried once: the first attempt, ${first}, failed with`));
       });
 
       it("isn't retried when a new simulation can't help, and names the contract call's result code", async () => {
@@ -725,7 +726,11 @@ describe("Subscription.process", () => {
         const first = calls.sent[0].hash().toString("hex");
         assert.equal(err.txid, undefined);
         assert.deepEqual(err.firstAttempt, { txid: first, detail: "txFailed: invokeHostFunctionTrapped" });
-        assert.match(err.detail ?? "", new RegExp(`retried once: the first attempt, ${first}, failed with`));
+        assert.equal(err.detail, "HostError: Error(Contract, #9)");
+        assert.match(
+          err.message,
+          new RegExp(`NotServiceOwner \\(#9\\) \\(retried once: the first attempt, ${first}, failed with`)
+        );
       });
 
       it("never retries in simulate mode, which sends nothing", async () => {

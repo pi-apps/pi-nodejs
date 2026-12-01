@@ -286,15 +286,17 @@ type RetryBasis = { afterSequence: string; afterLedger: number; maxTime: number 
 const retriedNote = (firstAttempt: FirstAttempt) =>
   ` (retried once: the first attempt, ${firstAttempt.txid}, failed with ${firstAttempt.detail})`;
 
-// An error from the retry, with the first attempt added: it was included and its fee was paid, so the caller must
-// learn about it whatever happened next. An error that isn't a PiSubscriptionError becomes unexpected_response.
+// An error after a retry, with the first attempt added: it was included and its fee was paid, so the caller must
+// learn about it whatever happened next. It goes in firstAttempt and the message; detail keeps its exact value
+// (e.g. "NOT_FOUND") for callers that compare it. An error that isn't a PiSubscriptionError becomes
+// unexpected_response.
 const withFirstAttempt = (err: unknown, firstAttempt: FirstAttempt): PiSubscriptionError => {
   const error =
     err instanceof PiSubscriptionError
       ? err
       : new PiSubscriptionError("unexpected_response", { data: { detail: errorText(err) } });
   error.firstAttempt = firstAttempt;
-  error.detail = (error.detail ?? error.message) + retriedNote(firstAttempt);
+  error.message += retriedNote(firstAttempt);
   return error;
 };
 
@@ -525,13 +527,12 @@ async function processSubscriptions(
     throw withFirstAttempt(err, firstAttempt);
   }
   if (!("failedResultXdr" in retry.outcome)) return retry.outcome;
-  throw new PiSubscriptionError("transaction_failed", {
-    data: {
-      txid: retry.txid,
-      detail: failureDetail(retry.outcome.failedResultXdr) + retriedNote(firstAttempt),
-      firstAttempt,
-    },
-  });
+  throw withFirstAttempt(
+    new PiSubscriptionError("transaction_failed", {
+      data: { txid: retry.txid, detail: failureDetail(retry.outcome.failedResultXdr) },
+    }),
+    firstAttempt
+  );
 }
 
 const Subscription = { process: processSubscriptions };
