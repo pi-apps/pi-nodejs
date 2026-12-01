@@ -1,20 +1,160 @@
-# Pi Network - Node.JS server-side package
+# Pi Network - Node.js server-side package
 
-This is an official Pi Network Node.js npm package you can use to integrate the Pi Network apps platform with a node.js backend application.
+`pi-backend` is the official Pi Network package for Node.js backends. It does two things:
 
-## Install
+- **A2U payments:** send Pi from your app's wallet to a user of your app.
+- **Subscription processing:** collect due subscription renewals from your server, for example from a scheduled job.
 
-This README is for **version 1.x**, which needs **Node.js 22 or later**. While 1.x is new, it is published under npm's `next` tag, so install it by that tag:
+**Contents:** [What's new in 1.0.0](#whats-new-in-100) · [1. Install](#1-install) · [2. Send Pi to a user (A2U)](#2-send-pi-to-a-user-a2u) · [3. Collect subscription renewals](#3-collect-subscription-renewals) · [Versions](#versions) · [Upgrading from 0.1.x](#upgrading-from-01x-to-1x) · [Reference](#reference) · [Troubleshooting](#troubleshooting) · [Working on this package](#working-on-this-package)
+
+## What's new in 1.0.0
+
+- **Subscription processing:** `SmartContract.Subscription.process` collects due renewals from your server. [How to use it](#3-collect-subscription-renewals).
+- **Clear errors:** payment methods throw `PiPaymentError` and subscription processing throws `PiSubscriptionError`, each with a `code`.
+- **ES modules and CommonJS:** both `import` and `require()` work.
+- **Up-to-date dependencies:** `@stellar/stellar-sdk` 16 and current `axios`. `npm audit` reports no vulnerabilities.
+- **Breaking:** needs **Node.js 22 or later**, and the constructor no longer takes a third `options` argument. See [Upgrading from 0.1.x](#upgrading-from-01x-to-1x).
+
+Full list: [CHANGELOG.md](./CHANGELOG.md).
+
+## 1. Install
+
+You need **Node.js 22 or later** (check with `node -v`).
+
+1.x is published under npm's `next` tag while it's new, so install it by that tag:
 
 ```shell
-# With npm:
-npm install --save pi-backend@next
-
-# With yarn:
+npm install pi-backend@next
+# or
 yarn add pi-backend@next
 ```
 
-npm and yarn save this as `"pi-backend": "^1.0.0"`, so later updates stay on 1.x. Installing without a tag (`npm install pi-backend`) still gives 0.1.x, the version most apps run today (see [Versions](#versions)).
+This saves `"pi-backend": "^1.0.0"`, so later updates stay on 1.x. A plain `npm install pi-backend` still gives 0.1.x (see [Versions](#versions)).
+
+Keep your secrets in environment variables (or a `.env` file that isn't committed), never in your code or your frontend:
+
+```shell
+# For A2U payments (from the Pi Developer Portal: your app's API key and app wallet)
+PI_API_KEY=your_app_api_key
+PI_WALLET_SEED=S...                 # your app wallet's secret seed, starts with S
+
+# For subscription processing
+PI_MERCHANT_SECRET=S...             # secret seed of the wallet that owns your subscription service
+PI_SUBSCRIPTION_SERVICE_ID=123      # your service's id
+```
+
+## 2. Send Pi to a user (A2U)
+
+### What you need
+
+| | Where to get it |
+| --- | --- |
+| Your app's **API key** | Pi Developer Portal (open `develop.pi` in the Pi Browser) → your app |
+| Your **app wallet's secret seed** | The wallet you connected to your app in the Developer Portal |
+| The user's **uid** | From the user signing in to your app (below) |
+
+**Getting the user's uid.** A uid identifies one user in your app. Your frontend gets it when the user signs in with the Pi SDK. Include the `wallet_address` scope: Pi can't pay a user who hasn't granted it.
+
+```javascript
+// Frontend, in the Pi Browser
+const auth = await Pi.authenticate(["username", "payments", "wallet_address"], onIncompletePaymentFound);
+// Send auth.accessToken to your server. Your server confirms it and gets the uid:
+//   GET https://api.minepi.com/v2/me   with header   Authorization: Bearer <accessToken>
+//   → { uid, username, ... }
+```
+
+Store the uid with the user in your database. You don't need the user to be online to pay them later.
+
+### Send the payment
+
+```javascript
+import PiNetwork from "pi-backend";
+// CommonJS: const PiNetwork = require("pi-backend").default;
+
+const pi = new PiNetwork(process.env.PI_API_KEY, process.env.PI_WALLET_SEED);
+
+// 1. Create the payment. Save paymentId in your database right away, so you never pay the same user twice.
+const paymentId = await pi.createPayment({
+  amount: 0.01,
+  memo: "Reward for completing the tutorial", // shown to the user
+  metadata: { rewardId: "tutorial-1" },        // for your own records
+  uid: userUid,
+});
+
+// 2. Send the transaction to the Pi blockchain. Save txid next to paymentId.
+const txid = await pi.submitPayment(paymentId);
+
+// 3. Complete the payment.
+const payment = await pi.completePayment(paymentId, txid);
+console.log(payment.status.developer_completed); // true
+```
+
+That's it: the user sees the Pi in their wallet. If `createPayment` says you have an ongoing payment, see [Troubleshooting](#troubleshooting).
+
+## 3. Collect subscription renewals
+
+Subscriptions run on Pi's on-chain Subscription contract, and **renewals don't happen on their own**. The merchant (the wallet that owns the subscription service) has to call `process` to collect each payment that is due, **at least once per billing period**.
+
+`SmartContract.Subscription.process` does this from your server: it signs with the merchant's secret seed and sends the call itself, so it can run from a scheduled job. (In the Pi Browser, the client SDK's `Pi.SmartContract.Subscription.process` does the same, but the merchant has to approve each call in the Pi Wallet.)
+
+> Subscriptions are available only on **Pi Testnet** for now.
+
+### Step 1: preview (spends nothing)
+
+```javascript
+import { SmartContract } from "pi-backend";
+
+const secret = process.env.PI_MERCHANT_SECRET;
+const serviceId = process.env.PI_SUBSCRIPTION_SERVICE_ID;
+
+const preview = await SmartContract.Subscription.process(secret, serviceId, 0, 20, { mode: "simulate" });
+console.log(preview); // { charged: 1, failed: 0, skipped: 4, total: 5 }  ← what would happen, nothing sent
+```
+
+### Step 2: collect for real
+
+Drop `mode: "simulate"`. Each call handles one batch of subscriptions in one transaction, so page through them all:
+
+```javascript
+import { SmartContract, PiSubscriptionError } from "pi-backend";
+
+const secret = process.env.PI_MERCHANT_SECRET;
+const serviceId = process.env.PI_SUBSCRIPTION_SERVICE_ID;
+const BATCH = 20;
+
+const { total } = await SmartContract.Subscription.process(secret, serviceId, 0, BATCH, { mode: "simulate" });
+
+for (let offset = 0; offset < total; offset += BATCH) {
+  try {
+    const { txid, result } = await SmartContract.Subscription.process(secret, serviceId, offset, BATCH);
+    console.log(`[${offset}, ${offset + BATCH}) charged ${result.charged}, failed ${result.failed}, skipped ${result.skipped} (txid ${txid})`);
+  } catch (err) {
+    console.error(err instanceof PiSubscriptionError ? `${err.code}: ${err.message}` : err);
+    // With err.txid, the transaction may already have landed: look it up before running this batch again.
+    if (err instanceof PiSubscriptionError && err.txid) break;
+  }
+}
+```
+
+- **charged:** renewals collected.
+- **failed:** the contract couldn't charge (low balance, used-up allowance, or more than one period late) and turned that subscription's auto-renew off.
+- **skipped:** not due yet, or not auto-renewing.
+
+Running it again is safe: the contract only charges subscriptions that are due, so nothing is charged twice.
+
+### Step 3: run it on a schedule
+
+Save the code above as a script (for example `process-subscriptions.mjs`) and run it from cron, more often than your billing period. This line runs it every hour:
+
+```crontab
+0 * * * * cd /path/to/your/app && node process-subscriptions.mjs >> /var/log/process-subscriptions.log 2>&1
+```
+
+For a complete scheduled job (Docker or crontab, with logs and exit codes), see the [Pi Demo App](https://github.com/pi-apps/demo).
+
+**Costs:** the merchant wallet pays each transaction's fee, about 0.01 to 0.02 Pi per batch on Pi Testnet, so keep it funded.
+
+**Don't send A2U payments from the same wallet at the same moment.** See [Subscriptions and A2U from the same wallet](#subscriptions-and-a2u-from-the-same-wallet).
 
 ## Versions
 
@@ -57,7 +197,9 @@ npm and yarn save this as `"pi-backend": "^1.0.0"`, so later updates stay on 1.x
 
 The payment methods themselves (`createPayment`, `submitPayment`, `completePayment`, `getPayment`, `cancelPayment`, `getIncompleteServerPayments`), their arguments and their return values are unchanged.
 
-## SDK structure
+## Reference
+
+### What the package exports
 
 ```
 pi-backend
@@ -78,99 +220,12 @@ pi-backend
 
 Smart-contract methods take their arguments in the same order as the client SDK: who signs first, then IDs, then values or paging, then `options` last. The only difference is the first argument: the client SDK takes the merchant's address and asks the Pi Wallet to sign, while this package takes the merchant's secret seed and signs on the server.
 
-## Example
+### A2U payment methods
 
-1. Initialize the SDK
-```javascript
-import PiNetwork from 'pi-backend';
+#### `createPayment(paymentArgs)`
 
-// DO NOT expose these values to public
-const apiKey = "YOUR_PI_API_KEY"
-const walletPrivateSeed = "S_YOUR_WALLET_PRIVATE_SEED" // starts with S
-const pi = new PiNetwork(apiKey, walletPrivateSeed);
-```
+Creates an A2U payment and returns its identifier (`paymentId: string`).
 
-2. Create an A2U payment
-
-Make sure to store your payment data in your database. Here's an example of how you could keep track of the data.
-Consider this a database table example.
-
-| uid | product_id | amount | memo | payment_id | txid |
-| :---: | :---: | :---: | :---: | :---: | :---: |
-| `userUid` | apple-pie-1 | 3.14 | Refund for apple pie | NULL | NULL |
-
-```javascript
-const userUid = "user_uid_of_your_app"
-const paymentData = {
-  amount: 1,
-  memo: "Refund for apple pie", // this is just an example
-  metadata: {productId: "apple-pie-1"},
-  uid: userUid
-}
-// It is critical that you store paymentId in your database
-// so that you don't double-pay the same user, by keeping track of the payment.
-const paymentId = await pi.createPayment(paymentData);
-```
-
-3. Store the `paymentId` in your database
-
-After creating the payment, you'll get `paymentId`, which you should be storing in your database.
-
-| uid | product_id | amount | memo | payment_id | txid |
-| :---: | :---: | :---: | :---: | :---: | :---: |
-| `userUid` | apple-pie-1 | 3.14 | Refund for apple pie | `paymentId` | NULL |
-
-4. Submit the payment to the Pi Blockchain
-```javascript
-// It is strongly recommended that you store the txid along with the paymentId you stored earlier for your reference.
-const txid = await pi.submitPayment(paymentId);
-```
-
-5. Store the txid in your database
-
-Similarly as you did in step 3, keep the txid along with other data.
-
-| uid | product_id | amount | memo | payment_id | txid |
-| :---: | :---: | :---: | :---: | :---: | :---: |
-| `userUid` | apple-pie-1 | 3.14 | Refund for apple pie | `paymentId` | `txid` |
-
-6. Complete the payment
-```javascript
-const completedPayment = await pi.completePayment(paymentId, txid);
-```
-
-## Overall flow for A2U (App-to-User) payment
-
-To create an A2U payment using the Pi Node.js SDK, here's an overall flow you need to follow:
-
-1. Initialize the SDK
-> You'll be initializing the SDK with the Pi API Key of your app and the Private Seed of your app wallet.
-
-2. Create an A2U payment
-> You can create an A2U payment using `createPayment` method. This method returns a payment identifier (payment id).
-
-3. Store the payment id in your database
-> It is critical that you store the payment id, returned by `createPayment` method, in your database so that you don't double-pay the same user, by keeping track of the payment.
-
-4. Submit the payment to the Pi Blockchain
-> You can submit the payment to the Pi Blockchain using `submitPayment` method. This method builds a payment transaction and submits it to the Pi Blockchain for you. Once submitted, the method returns a transaction identifier (txid).
-
-5. Store the txid in your database
-> It is strongly recommended that you store the txid along with the payment id you stored earlier for your reference.
-
-6. Complete the payment
-> After checking the transaction with the txid you obtained, you must complete the payment, which you can do with `completePayment` method. Upon completing, the method returns the payment object. Check the `status` field to make sure everything looks correct.
-
-## SDK Reference
-
-This section shows you a list of available methods.
-### `createPayment`
-
-This method creates an A2U payment.
-
-- Required parameter: `PaymentArgs`
-
-You need to provide 4 different data and pass them as a single object to this method.
 ```typescript
 type PaymentArgs = {
   amount: number // the amount of Pi you're paying to your user
@@ -180,23 +235,19 @@ type PaymentArgs = {
 }
 ```
 
-- Return value: `a payment identifier (paymentId: string)`
+It is critical that you store the `paymentId` in your database, so that you don't double-pay the same user. For example:
 
-### `submitPayment`
+| uid | product_id | amount | memo | payment_id | txid |
+| :---: | :---: | :---: | :---: | :---: | :---: |
+| `userUid` | apple-pie-1 | 3.14 | Refund for apple pie | `paymentId` | `txid` (after `submitPayment`) |
 
-This method creates a payment transaction and submits it to the Pi Blockchain.
+#### `submitPayment(paymentId)`
 
-- Required parameter: `paymentId`
-- Return value: `a transaction identifier (txid: string)`
+Builds the payment transaction, signs it with your app wallet and submits it to the Pi blockchain. Returns the transaction identifier (`txid: string`). Store it next to the `paymentId`.
 
-### `completePayment`
+#### `completePayment(paymentId, txid)`
 
-This method completes the payment in the Pi server.
-
-- Required parameter: `paymentId, txid`
-- Return value: `a payment object (payment: PaymentDTO)`
-
-The method return a payment object with the following fields:
+Completes the payment on the Pi server and returns the payment object (`PaymentDTO`). Check its `status` field to make sure everything looks correct.
 
 ```typescript
 payment: PaymentDTO = {
@@ -228,72 +279,23 @@ payment: PaymentDTO = {
 }
 ```
 
-### `getPayment`
+#### `getPayment(paymentId)`
 
-This method returns a payment object if it exists.
+Returns the payment object (`PaymentDTO`), if it exists.
 
-- Required parameter: `paymentId`
-- Return value: `a payment object (payment: PaymentDTO)`
+#### `cancelPayment(paymentId)`
 
-### `cancelPayment`
+Cancels the payment on the Pi server and returns the payment object (`PaymentDTO`).
 
-This method cancels the payment in the Pi server.
+#### `getIncompleteServerPayments()`
 
-- Required parameter: `paymentId`
-- Return value: `a payment object (payment: PaymentDTO)`
+Returns an array with the latest incomplete payment your app created, if there is one (0 or 1 `PaymentDTO`). Use it to fix the error "You need to complete the ongoing payment first to create a new one." If a payment is returned, do one of these:
 
-### `getIncompleteServerPayments`
+1. Cancel the payment, if it isn't linked to a blockchain transaction and you don't want to send it anymore.
+2. Submit the transaction and complete the payment.
+3. If a blockchain transaction has been made, complete the payment.
 
-This method returns the latest incomplete payment which your app has created, if present. Use this method to troubleshoot the following error: "You need to complete the ongoing payment first to create a new one."
-
-- Required parameter: `none`
-- Return value: `an array which contains 0 or 1 payment object (payments: Array<PaymentDTO>)`
-
-If a payment is returned by this method, you must follow one of the following 3 options:
-
-1. cancel the payment, if it is not linked with a blockchain transaction and you don't want to submit the transaction anymore
-
-2. submit the transaction and complete the payment
-
-3. if a blockchain transaction has been made, complete the payment
-
-If you do not know what this payment maps to in your business logic, you may use its `metadata` property to retrieve which business logic item it relates to. Remember that `metadata` is a required argument when creating a payment, and should be used as a way to link this payment to an item of your business logic.
-
-## Subscription processing (server-side)
-
-Subscriptions run on Pi's on-chain Subscription contract. Renewals don't happen on their own: the merchant (the wallet that owns the subscription service) calls the contract's `process` to collect every payment that is due.
-
-In the Pi Browser, the client SDK's `Pi.SmartContract.Subscription.process` makes the merchant sign in the Pi Wallet and enter the passphrase each time. `SmartContract.Subscription.process` in this package does the same from your server instead: it builds the call, signs it with the merchant wallet's secret seed and sends it straight to the Pi Soroban RPC server. Nothing goes through the Pi Browser, so it can run from a scheduled job.
-
-> Subscriptions are available only on Pi Testnet for now, and need Node.js 22 or later (see [Versions](#versions)).
-
-### Example
-
-```javascript
-import { SmartContract, PiSubscriptionError } from "pi-backend";
-// CommonJS: const { SmartContract, PiSubscriptionError } = require("pi-backend");
-
-// The merchant wallet's secret seed (starts with S). Keep it on your server only, e.g. in an environment variable.
-const merchantSecret = process.env.PI_MERCHANT_SECRET;
-const serviceId = "0"; // your service_id on the Subscription contract
-const BATCH = 20;
-
-// 1. Preview the first batch without signing or sending. `total` is how many subscriptions to page through.
-const preview = await SmartContract.Subscription.process(merchantSecret, serviceId, 0, BATCH, { mode: "simulate" });
-
-// 2. Collect renewals, one batch per transaction.
-for (let offset = 0; offset < preview.total; offset += BATCH) {
-  try {
-    const { txid, result } = await SmartContract.Subscription.process(merchantSecret, serviceId, offset, BATCH);
-    console.log(txid, result); // { charged, failed, skipped, total }
-  } catch (err) {
-    if (err instanceof PiSubscriptionError && err.code === "transaction_not_confirmed") {
-      // Sent, but the outcome is unknown: look up err.txid before running this batch again.
-    }
-    throw err;
-  }
-}
-```
+If you don't know what the payment maps to in your business logic, use its `metadata` to find out. That's why `metadata` is required when creating a payment.
 
 ### `SmartContract.Subscription.process`
 
@@ -357,7 +359,9 @@ Errors are thrown as `PiSubscriptionError` with a `code`:
 | `transaction_not_confirmed` | Sent, but the outcome is unknown. Look up `txid` before sending again. |
 | `unexpected_response`, `rpc_error` | The RPC server answered with something the SDK couldn't read, or a request to it failed. An `unexpected_response` with a `txid` means the transaction was already sent (it may have succeeded): look it up before running the batch again. |
 
-The merchant account pays the fee. On the default Pi Testnet contract a call has cost about 0.01 to 0.02 Pi. It grows with the number of subscriptions in the batch, and with rent: the contract extends the lifetime of every entry it touches, which costs more when entries are close to expiring. The SDK adds 50% headroom to the simulated resource fee (the unused part is refunded), so keep more than that available in the merchant account.
+**Fees.** The merchant account pays the fee. On the default Pi Testnet contract a call has cost about 0.01 to 0.02 Pi. It grows with the number of subscriptions in the batch, and with rent: the contract extends the lifetime of every entry it touches, which costs more when entries are close to expiring. The SDK adds 50% headroom to the simulated resource fee (the unused part is refunded), so keep more than that available in the merchant account.
+
+### Subscriptions and A2U from the same wallet
 
 **Don't run `process` at the same time as A2U payments from the same wallet.** Every transaction uses the sending account's next sequence number. If the merchant secret is also your app wallet's seed (the one you pass to `new PiNetwork(apiKey, walletPrivateSeed)`), a `process` call and an A2U payment built at the same moment get the same sequence number, and only one of them lands. On Pi Testnet both outcomes happen:
 
@@ -368,7 +372,28 @@ To avoid it, run them one after the other (for example, run the scheduled `proce
 
 ## Troubleshooting
 
-### Error when creating a payment: "You need to complete the ongoing payment first to create a new one."
+**"You need to complete the ongoing payment first to create a new one."** Your app has a payment it hasn't finished. Call `getIncompleteServerPayments()` and finish or cancel it (see [`getIncompleteServerPayments`](#getincompleteserverpayments)).
 
-See documentation for the `getIncompleteServerPayments` above.
+**`createPayment` fails with "User hasn't authorized "wallet_address" scope".** The user signed in without the `wallet_address` scope. Have them sign in again with `Pi.authenticate(["username", "payments", "wallet_address"], ...)`.
 
+**`process` fails with `simulation_failed` and `NotServiceOwner`.** `PI_MERCHANT_SECRET` isn't the wallet that owns the service. Use the secret seed of the wallet that registered it.
+
+**Install warns about `engines`, or the package fails to load.** 1.x needs Node.js 22 or later: run `node -v`.
+
+## Working on this package
+
+```shell
+git clone https://github.com/pi-apps/pi-nodejs.git && cd pi-nodejs
+yarn install
+
+yarn test          # unit tests
+yarn type-check    # TypeScript checks
+yarn build         # builds dist/ (ES module, CommonJS and type declarations)
+```
+
+To try your local build in an app before it's published, pack it and install the file:
+
+```shell
+npm pack                                        # creates pi-backend-<version>.tgz
+cd /path/to/your/app && npm install /path/to/pi-nodejs/pi-backend-<version>.tgz
+```
