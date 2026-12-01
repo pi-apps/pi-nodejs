@@ -474,6 +474,86 @@ describe("Subscription.process", () => {
       assert.equal(err.txid, calls.sent[0].hash().toString("hex"));
     });
 
+    describe("a contract call that failed on chain", () => {
+      // A transaction whose contract call failed with this code, as getTransaction reports it.
+      const failedCall = (code: string) => ({
+        status: "FAILED",
+        resultXdr: transactionResultXdr(
+          xdr.TransactionResultResult.txFailed([
+            xdr.OperationResult.opInner(
+              xdr.OperationResultTr.invokeHostFunction(
+                (xdr.InvokeHostFunctionResult as unknown as Record<string, () => StellarSdk.xdr.InvokeHostFunctionResult>)[
+                  code
+                ]()
+              )
+            ),
+          ])
+        ),
+      });
+
+      for (const code of [
+        "invokeHostFunctionTrapped",
+        "invokeHostFunctionResourceLimitExceeded",
+        "invokeHostFunctionInsufficientRefundableFee",
+      ]) {
+        it(`is simulated and sent once more after ${code}, and returns the retry's result`, async () => {
+          let polls = 0;
+          const calls = stubServer({ transaction: () => (++polls === 1 ? failedCall(code) : rawSuccess()) });
+          const result = await Subscription.process(merchant.secret(), 7, 0, 20, options);
+
+          assert.equal(calls.sent.length, 2);
+          assert.equal(calls.simulated.length, 2, "simulated again, so the retry covers what changed");
+          assert.equal(calls.ledgerEntries, 2, "account reloaded, so the retry uses the next sequence number");
+          assert.deepEqual(result, { txid: calls.sent[1].hash().toString("hex"), ledger: 101, result: RESULT });
+        });
+      }
+
+      it("is retried only once, and the error names both attempts", async () => {
+        const calls = stubServer({ transaction: () => failedCall("invokeHostFunctionTrapped") });
+        const err = await rejectsWith(Subscription.process(merchant.secret(), 7, 0, 20, options), "transaction_failed");
+
+        assert.equal(calls.sent.length, 2);
+        const [first, second] = calls.sent.map((tx) => tx.hash().toString("hex"));
+        assert.equal(err.txid, second);
+        assert.equal(
+          err.detail,
+          `txFailed: invokeHostFunctionTrapped (retried once: the first attempt, ${first}, failed with txFailed: invokeHostFunctionTrapped)`
+        );
+      });
+
+      it("isn't retried when a new simulation can't help, and names the contract call's result code", async () => {
+        for (const code of ["invokeHostFunctionMalformed", "invokeHostFunctionEntryArchived"]) {
+          const calls = stubServer({ transaction: () => failedCall(code) });
+          const err = await rejectsWith(Subscription.process(merchant.secret(), 7, 0, 20, options), "transaction_failed");
+          assert.equal(calls.sent.length, 1);
+          assert.equal(err.detail, `txFailed: ${code}`);
+          assert.equal(err.txid, calls.sent[0].hash().toString("hex"));
+          mock.restoreAll();
+        }
+      });
+
+      it("reports the retry's own error when the new simulation fails", async () => {
+        let simulations = 0;
+        const calls = stubServer({
+          simulate: () =>
+            ++simulations === 1
+              ? rawSimulation()
+              : { id: "sim", latestLedger: 100, error: "HostError: Error(Contract, #9)" },
+          transaction: () => failedCall("invokeHostFunctionTrapped"),
+        });
+        const err = await rejectsWith(Subscription.process(merchant.secret(), 7, 0, 20, options), "simulation_failed");
+        assert.equal(err.contractErrorName, "NotServiceOwner");
+        assert.equal(calls.sent.length, 1);
+      });
+
+      it("never retries in simulate mode, which sends nothing", async () => {
+        const calls = stubServer();
+        await Subscription.process(merchant.secret(), 7, 0, 20, { ...options, mode: "simulate" });
+        assert.equal(calls.simulated.length, 1);
+        assert.equal(calls.sent.length, 0);
+      });
+    });
+
     it("keeps the txid when a successful transaction's result can't be read", async () => {
       for (const [answer, code] of [
         [rawSuccess(null), "unexpected_response"],

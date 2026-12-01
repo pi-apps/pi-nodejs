@@ -19,6 +19,18 @@ const U64_MAX = BigInt("18446744073709551615");
 const SEQUENCE_MAX = BigInt("9223372036854775806");
 const TIMEOUT_MAX = 0xffffffff;
 const POLL_INTERVAL_MS = 1000;
+// A submit is sent at most this many times: once, plus one retry when the contract call failed on chain in a way
+// that can come from state changing between simulation and inclusion (see RETRYABLE_INVOKE_FAILURES).
+const MAX_SUBMIT_ATTEMPTS = 2;
+// Contract-call failures that a fresh simulation can fix. The typical case: a subscription falls due between the
+// simulation and the ledger that includes the transaction, so the contract charges it and touches entries outside
+// the simulated footprint (trapped), needs more resources than simulated, or more rent than the fee covered.
+// A failed transaction changes nothing on chain except the fee and the sequence number, so resending is safe.
+const RETRYABLE_INVOKE_FAILURES = new Set([
+  "invokeHostFunctionTrapped",
+  "invokeHostFunctionResourceLimitExceeded",
+  "invokeHostFunctionInsufficientRefundableFee",
+]);
 // Per RPC request, so one request that never answers can't hold process() forever. (rpc.Server accepts a timeout
 // option but doesn't apply it, so it's enforced here.)
 const REQUEST_TIMEOUT_MS = 30_000;
@@ -177,6 +189,21 @@ const resultCode = (resultXdr: unknown): string | undefined => {
   }
 };
 
+// For a transaction that failed on chain because its contract call failed: that call's result code
+// (e.g. "invokeHostFunctionTrapped"). Undefined for any other failure, or when it can't be read.
+const invokeFailureCode = (resultXdr: unknown): string | undefined => {
+  if (typeof resultXdr !== "string") return undefined;
+  try {
+    const result = StellarSdk.xdr.TransactionResult.fromXDR(resultXdr, "base64").result();
+    if (result.switch().name !== "txFailed") return undefined;
+    const op = result.results()[0];
+    if (!op || op.switch().name !== "opInner" || op.tr().switch().name !== "invokeHostFunction") return undefined;
+    return op.tr().invokeHostFunctionResult().switch().name;
+  } catch {
+    return undefined;
+  }
+};
+
 const send = async (server: StellarSdk.rpc.Server, transaction: StellarSdk.Transaction, txid: string) => {
   let raw: unknown;
   try {
@@ -227,13 +254,17 @@ const successResult = (raw: Record<string, unknown>, txid: string): ProcessSubmi
   return { txid, ledger, result: toProcessResult(returnValue, txid) };
 };
 
+// A transaction that was included in a ledger but failed. Its resultXdr says why.
+type FailedOnChain = { failedResultXdr: unknown };
+
 // Polls getTransaction until the deadline. A failed request or an answer without a result is retried, so one
-// network blip doesn't end the wait early.
+// network blip doesn't end the wait early. A transaction that failed on chain is returned, not thrown, so the
+// caller can decide whether to retry it.
 const waitForTransaction = async (
   server: StellarSdk.rpc.Server,
   txid: string,
   deadlineMs: number
-): Promise<ProcessSubmitResult> => {
+): Promise<ProcessSubmitResult | FailedOnChain> => {
   let lastDetail: string | undefined;
   for (;;) {
     let raw: unknown;
@@ -246,9 +277,7 @@ const waitForTransaction = async (
     }
     if (isObject(raw)) {
       if (raw.status === "SUCCESS") return successResult(raw, txid);
-      if (raw.status === "FAILED") {
-        throw new PiSubscriptionError("transaction_failed", { data: { txid, detail: resultCode(raw.resultXdr) } });
-      }
+      if (raw.status === "FAILED") return { failedResultXdr: raw.resultXdr };
       lastDetail = String(raw.status);
     } else if (raw !== undefined || lastDetail === undefined) {
       lastDetail = "getTransaction: no result";
@@ -270,6 +299,11 @@ const waitForTransaction = async (
  * - mode "submit" (default): signs, sends, waits for the result and resolves with the txid, ledger and
  *   ProcessResult.
  * - mode "simulate": resolves with the ProcessResult the call would produce, without signing or sending.
+ *
+ * If the transaction is included but its contract call fails in a way a fresh simulation can fix (typically a
+ * subscription that fell due between the simulation and the ledger, which the simulation didn't prepare for), it is
+ * simulated and sent once more. A failed transaction changes nothing but the fee and the sequence number, so this
+ * can't charge anyone twice. The merchant pays the fee of each attempt.
  *
  * The call uses the merchant account's next sequence number. If the same wallet also sends other transactions
  * (for example A2U payments with PiNetwork created from the same seed), don't run them at the same time as
@@ -338,8 +372,6 @@ async function processSubscriptions(
 
   const keypair = StellarSdk.Keypair.fromSecret(merchantSecret);
   const server = new StellarSdk.rpc.Server(rpcUrl.href, { allowHttp: rpcUrl.protocol === "http:" });
-  const account = await loadAccount(server, keypair.publicKey());
-
   const operation = new StellarSdk.Contract(contractAddress).call(
     "process",
     new StellarSdk.Address(keypair.publicKey()).toScVal(),
@@ -347,50 +379,77 @@ async function processSubscriptions(
     StellarSdk.nativeToScVal(offsetValue, { type: "u32" }),
     StellarSdk.nativeToScVal(limitValue, { type: "u32" })
   );
-  const transaction = new StellarSdk.TransactionBuilder(account, { fee: INCLUSION_FEE, networkPassphrase })
-    .addOperation(operation)
-    .setTimeout(timeoutSecs)
-    .build();
 
-  const simulation = await simulate(server, transaction);
-  if (StellarSdk.rpc.Api.isSimulationError(simulation)) {
-    throw new PiSubscriptionError("simulation_failed", {
+  // Loads the account (for its current sequence number), builds the call and simulates it.
+  const buildAndSimulate = async () => {
+    const account = await loadAccount(server, keypair.publicKey());
+    const transaction = new StellarSdk.TransactionBuilder(account, { fee: INCLUSION_FEE, networkPassphrase })
+      .addOperation(operation)
+      .setTimeout(timeoutSecs)
+      .build();
+
+    const simulation = await simulate(server, transaction);
+    if (StellarSdk.rpc.Api.isSimulationError(simulation)) {
+      throw new PiSubscriptionError("simulation_failed", {
+        data: {
+          detail: simulation.error,
+          ...parseContractError(simulation.error),
+        },
+      });
+    }
+    if (StellarSdk.rpc.Api.isSimulationRestore(simulation)) {
+      throw new PiSubscriptionError("state_archived");
+    }
+    if (!simulation.result) {
+      throw new PiSubscriptionError("simulation_failed", { data: { detail: "The simulation returned no result." } });
+    }
+    return { transaction, simulation, retval: simulation.result.retval };
+  };
+
+  if (mode === "simulate") {
+    return toProcessResult((await buildAndSimulate()).retval);
+  }
+
+  let previousFailure: { txid: string; detail: string | undefined } | undefined;
+  for (let attempt = 1; ; attempt += 1) {
+    const { transaction, simulation } = await buildAndSimulate();
+
+    // A negative or non-integer fee must never be signed.
+    if (typeof simulation.minResourceFee !== "string" || !/^\d+$/.test(simulation.minResourceFee)) {
+      throw new PiSubscriptionError("unexpected_response", {
+        data: { detail: `minResourceFee is not a non-negative integer: ${String(simulation.minResourceFee)}` },
+      });
+    }
+    const resourceFee = (BigInt(simulation.minResourceFee) * RESOURCE_FEE_MARGIN_PERCENT) / BigInt(100);
+    const fee = BigInt(INCLUSION_FEE) + resourceFee;
+    if (fee > U32_MAX_BIGINT) throw new PiSubscriptionError("fee_too_high", { data: { detail: `${fee} stroops` } });
+    simulation.transactionData.setResourceFee(resourceFee);
+    const prepared = StellarSdk.rpc.assembleTransaction(transaction, simulation).build();
+    prepared.sign(keypair);
+    const txid = prepared.hash().toString("hex");
+
+    await send(server, prepared, txid);
+    // Poll past the transaction's validity window: once it has passed, a transaction that is still not
+    // found can no longer be included.
+    const deadlineMs = (Number(prepared.timeBounds?.maxTime) + 10) * 1000;
+    const outcome = await waitForTransaction(server, txid, deadlineMs);
+    if (!("failedResultXdr" in outcome)) return outcome;
+
+    const invokeCode = invokeFailureCode(outcome.failedResultXdr);
+    const detail = invokeCode ? `txFailed: ${invokeCode}` : resultCode(outcome.failedResultXdr);
+    if (invokeCode && RETRYABLE_INVOKE_FAILURES.has(invokeCode) && attempt < MAX_SUBMIT_ATTEMPTS) {
+      previousFailure = { txid, detail };
+      continue;
+    }
+    throw new PiSubscriptionError("transaction_failed", {
       data: {
-        detail: simulation.error,
-        ...parseContractError(simulation.error),
+        txid,
+        detail: previousFailure
+          ? `${detail} (retried once: the first attempt, ${previousFailure.txid}, failed with ${previousFailure.detail})`
+          : detail,
       },
     });
   }
-  if (StellarSdk.rpc.Api.isSimulationRestore(simulation)) {
-    throw new PiSubscriptionError("state_archived");
-  }
-  if (!simulation.result) {
-    throw new PiSubscriptionError("simulation_failed", { data: { detail: "The simulation returned no result." } });
-  }
-
-  if (mode === "simulate") {
-    return toProcessResult(simulation.result.retval);
-  }
-
-  // A negative or non-integer fee must never be signed.
-  if (typeof simulation.minResourceFee !== "string" || !/^\d+$/.test(simulation.minResourceFee)) {
-    throw new PiSubscriptionError("unexpected_response", {
-      data: { detail: `minResourceFee is not a non-negative integer: ${String(simulation.minResourceFee)}` },
-    });
-  }
-  const resourceFee = (BigInt(simulation.minResourceFee) * RESOURCE_FEE_MARGIN_PERCENT) / BigInt(100);
-  const fee = BigInt(INCLUSION_FEE) + resourceFee;
-  if (fee > U32_MAX_BIGINT) throw new PiSubscriptionError("fee_too_high", { data: { detail: `${fee} stroops` } });
-  simulation.transactionData.setResourceFee(resourceFee);
-  const prepared = StellarSdk.rpc.assembleTransaction(transaction, simulation).build();
-  prepared.sign(keypair);
-  const txid = prepared.hash().toString("hex");
-
-  await send(server, prepared, txid);
-  // Poll past the transaction's validity window: once it has passed, a transaction that is still not
-  // found can no longer be included.
-  const deadlineMs = (Number(prepared.timeBounds?.maxTime) + 10) * 1000;
-  return waitForTransaction(server, txid, deadlineMs);
 }
 
 const Subscription = { process: processSubscriptions };

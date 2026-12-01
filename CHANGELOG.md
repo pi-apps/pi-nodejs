@@ -12,6 +12,7 @@ Published under the npm `next` tag (`npm install pi-backend@next`). The default 
   - `serviceId`, `offset` and `limit` each take a number, a bigint or a string of digits.
   - The return type follows `options.mode`: `ProcessSubmitResult` for `"submit"` (the default), `ProcessResult` for `"simulate"`.
 - `PiSubscriptionError`, with a `code` for each failure and the contract error's name when the contract refuses a call.
+- `process` retries once when its contract call fails on chain because state changed after the simulation (typically a subscription that fell due a moment before the transaction was included). It simulates again and resends; a failed transaction changes nothing but the fee, so no one is charged twice.
 - A CommonJS build (`dist/index.cjs`) next to the ES module build (`dist/index.js`), so both `import` and `require()` work.
 
 ### Breaking changes
