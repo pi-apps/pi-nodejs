@@ -8,7 +8,7 @@ const INCLUSION_FEE = "100000";
 // for that can grow between simulation and inclusion; a too-tight fee fails with insufficient_refundable_fee.
 // The unused refundable part is returned to the merchant.
 const RESOURCE_FEE_MARGIN_PERCENT = BigInt(150);
-// A retry after a fee or resource failure gets twice the headroom. Only the fee actually used is kept.
+// A retry after insufficient_refundable_fee reserves 3x the simulated resource fee instead of 1.5x.
 const RETRY_RESOURCE_FEE_MARGIN_PERCENT = BigInt(300);
 // Defaults for Pi Testnet, the only network the Subscription contract is on. Each can be overridden in options.
 const DEFAULT_RPC_URL = "https://rpc.testnet.minepi.com";
@@ -21,9 +21,12 @@ const U64_MAX = BigInt("18446744073709551615");
 const SEQUENCE_MAX = BigInt("9223372036854775806");
 const TIMEOUT_MAX = 0xffffffff;
 const POLL_INTERVAL_MS = 1000;
-// A retry is only sent while at least this much of the first attempt's validity window is left, so the whole call,
-// retry included, still ends within timeoutSecs plus a few seconds.
-const MIN_RETRY_WINDOW_SECS = 30;
+// A retry shares the first attempt's validity window, so the whole call still ends within timeoutSecs plus a few
+// seconds. It's only tried while this much of the window is left: enough for its RPC requests and inclusion.
+const MIN_RETRY_WINDOW_SECS = 90;
+// How long a retry waits for an RPC server that hasn't reached the failed transaction's ledger yet. Simulating
+// before then would simulate the state the first attempt failed on.
+const RETRY_LEDGER_WAIT_MS = 15_000;
 // Contract-call failures that a fresh simulation can fix. The typical case: a subscription falls due between the
 // simulation and the ledger that includes the transaction, so the contract charges it and touches entries outside
 // the simulated footprint (trapped), needs more resources than simulated, or more rent than the fee covered.
@@ -206,6 +209,15 @@ const invokeFailureCode = (resultXdr: unknown): string | undefined => {
   }
 };
 
+// The resource fee to sign: the simulated minimum plus a margin. A retry's larger margin is cut back to what a
+// transaction can carry, but never below the usual margin (which fee_too_high reports instead).
+const resourceFeeFor = (minResourceFee: bigint, marginPercent: bigint): bigint => {
+  const wanted = (minResourceFee * marginPercent) / BigInt(100);
+  const usual = (minResourceFee * RESOURCE_FEE_MARGIN_PERCENT) / BigInt(100);
+  const cap = U32_MAX_BIGINT - BigInt(INCLUSION_FEE);
+  return wanted > cap && usual <= cap ? cap : wanted;
+};
+
 // The detail of a transaction that failed on chain: "txFailed: <contract call result>" when its contract call
 // failed, else the transaction's result code.
 const failureDetail = (resultXdr: unknown): string => {
@@ -264,7 +276,27 @@ const successResult = (raw: Record<string, unknown>, txid: string): ProcessSubmi
 };
 
 // A transaction that was included in a ledger but failed. Its resultXdr says why.
-type FailedOnChain = { failedResultXdr: unknown };
+type FailedOnChain = { failedResultXdr: unknown; ledger: number | undefined };
+
+type FirstAttempt = NonNullable<PiSubscriptionError["firstAttempt"]>;
+
+// What a retry builds on, from the failed first attempt (see buildAndSimulate in processSubscriptions).
+type RetryBasis = { afterSequence: string; afterLedger: number; maxTime: number };
+
+const retriedNote = (firstAttempt: FirstAttempt) =>
+  ` (retried once: the first attempt, ${firstAttempt.txid}, failed with ${firstAttempt.detail})`;
+
+// An error from the retry, with the first attempt added: it was included and its fee was paid, so the caller must
+// learn about it whatever happened next. An error that isn't a PiSubscriptionError becomes unexpected_response.
+const withFirstAttempt = (err: unknown, firstAttempt: FirstAttempt): PiSubscriptionError => {
+  const error =
+    err instanceof PiSubscriptionError
+      ? err
+      : new PiSubscriptionError("unexpected_response", { data: { detail: errorText(err) } });
+  error.firstAttempt = firstAttempt;
+  error.detail = (error.detail ?? error.message) + retriedNote(firstAttempt);
+  return error;
+};
 
 // Polls getTransaction until the deadline. A failed request or an answer without a result is retried, so one
 // network blip doesn't end the wait early. A transaction that failed on chain is returned, not thrown, so the
@@ -286,7 +318,9 @@ const waitForTransaction = async (
     }
     if (isObject(raw)) {
       if (raw.status === "SUCCESS") return successResult(raw, txid);
-      if (raw.status === "FAILED") return { failedResultXdr: raw.resultXdr };
+      if (raw.status === "FAILED") {
+        return { failedResultXdr: raw.resultXdr, ledger: typeof raw.ledger === "number" ? raw.ledger : undefined };
+      }
       lastDetail = String(raw.status);
     } else if (raw !== undefined || lastDetail === undefined) {
       lastDetail = "getTransaction: no result";
@@ -311,9 +345,10 @@ const waitForTransaction = async (
  *
  * If the transaction is included but its contract call fails in a way a fresh simulation can fix (typically a
  * subscription that fell due between the simulation and the ledger, which the simulation didn't prepare for), it is
- * simulated and sent once more, within the first transaction's validity window. A failed transaction changes nothing
- * but the fee and the sequence number, so this can't charge anyone twice. The merchant pays the fee of each attempt.
- * If the retry fails too, or fails before it is sent, the error's firstAttempt names the first transaction.
+ * simulated and sent once more, within the first transaction's validity window (so not when less than 90 s of it is
+ * left). A failed transaction changes nothing but the fee and the sequence number, so this can't charge anyone twice.
+ * The merchant pays the fee of each attempt. If the retry fails too, or fails before it is sent, the error's
+ * firstAttempt names the first transaction.
  *
  * The call uses the merchant account's next sequence number. If the same wallet also sends other transactions
  * (for example A2U payments with PiNetwork created from the same seed), don't run them at the same time as
@@ -390,44 +425,55 @@ async function processSubscriptions(
     StellarSdk.nativeToScVal(limitValue, { type: "u32" })
   );
 
-  // Loads the account (for its current sequence number), builds the call and simulates it. afterSequence is the
-  // sequence number of a transaction already included (the failed first attempt): an RPC server that hasn't caught
-  // up with that ledger yet still reports the older number, which would be rejected as txBadSeq.
-  const buildAndSimulate = async (txTimeoutSecs: number, afterSequence?: string) => {
-    let account = await loadAccount(server, keypair.publicKey());
-    if (afterSequence !== undefined && BigInt(account.sequenceNumber()) < BigInt(afterSequence)) {
-      account = new StellarSdk.Account(keypair.publicKey(), afterSequence);
-    }
-    const transaction = new StellarSdk.TransactionBuilder(account, { fee: INCLUSION_FEE, networkPassphrase })
-      .addOperation(operation)
-      .setTimeout(txTimeoutSecs)
-      .build();
+  // Loads the account, builds the call and simulates it. A retry builds on what the failed first attempt left:
+  // - its sequence number: an RPC server that hasn't caught up still reports the older one (txBadSeq);
+  // - its ledger: the retry waits until the server has reached it, or it would simulate the same stale state;
+  // - its validity window (maxTime), so the retry doesn't extend the call.
+  const buildAndSimulate = async (retry?: RetryBasis) => {
+    const waitUntil = Date.now() + RETRY_LEDGER_WAIT_MS;
+    for (;;) {
+      let account = await loadAccount(server, keypair.publicKey());
+      if (retry && BigInt(account.sequenceNumber()) < BigInt(retry.afterSequence)) {
+        account = new StellarSdk.Account(keypair.publicKey(), retry.afterSequence);
+      }
+      const builder = new StellarSdk.TransactionBuilder(account, {
+        fee: INCLUSION_FEE,
+        networkPassphrase,
+      }).addOperation(operation);
+      const transaction = (retry ? builder.setTimebounds(0, retry.maxTime) : builder.setTimeout(timeoutSecs)).build();
 
-    const simulation = await simulate(server, transaction);
-    if (StellarSdk.rpc.Api.isSimulationError(simulation)) {
-      throw new PiSubscriptionError("simulation_failed", {
-        data: {
-          detail: simulation.error,
-          ...parseContractError(simulation.error),
-        },
-      });
+      const simulation = await simulate(server, transaction);
+      if (retry && simulation.latestLedger < retry.afterLedger) {
+        if (Date.now() > waitUntil) {
+          throw new PiSubscriptionError("rpc_error", {
+            data: {
+              detail: `The RPC server is still at ledger ${simulation.latestLedger}, before ${retry.afterLedger}`,
+            },
+          });
+        }
+        await sleep(POLL_INTERVAL_MS);
+        continue;
+      }
+      if (StellarSdk.rpc.Api.isSimulationError(simulation)) {
+        throw new PiSubscriptionError("simulation_failed", {
+          data: { detail: simulation.error, ...parseContractError(simulation.error) },
+        });
+      }
+      if (StellarSdk.rpc.Api.isSimulationRestore(simulation)) throw new PiSubscriptionError("state_archived");
+      if (!simulation.result) {
+        throw new PiSubscriptionError("simulation_failed", { data: { detail: "The simulation returned no result." } });
+      }
+      return { transaction, simulation, retval: simulation.result.retval };
     }
-    if (StellarSdk.rpc.Api.isSimulationRestore(simulation)) {
-      throw new PiSubscriptionError("state_archived");
-    }
-    if (!simulation.result) {
-      throw new PiSubscriptionError("simulation_failed", { data: { detail: "The simulation returned no result." } });
-    }
-    return { transaction, simulation, retval: simulation.result.retval };
   };
 
   if (mode === "simulate") {
-    return toProcessResult((await buildAndSimulate(timeoutSecs)).retval);
+    return toProcessResult((await buildAndSimulate()).retval);
   }
 
   // Simulates, signs, sends and waits for one transaction.
-  const submitOnce = async (txTimeoutSecs: number, feeMarginPercent: bigint, afterSequence?: string) => {
-    const { transaction, simulation } = await buildAndSimulate(txTimeoutSecs, afterSequence);
+  const submitOnce = async (feeMarginPercent: bigint, retry?: RetryBasis) => {
+    const { transaction, simulation } = await buildAndSimulate(retry);
 
     // A negative or non-integer fee must never be signed.
     if (typeof simulation.minResourceFee !== "string" || !/^\d+$/.test(simulation.minResourceFee)) {
@@ -435,7 +481,7 @@ async function processSubscriptions(
         data: { detail: `minResourceFee is not a non-negative integer: ${String(simulation.minResourceFee)}` },
       });
     }
-    const resourceFee = (BigInt(simulation.minResourceFee) * feeMarginPercent) / BigInt(100);
+    const resourceFee = resourceFeeFor(BigInt(simulation.minResourceFee), feeMarginPercent);
     const fee = BigInt(INCLUSION_FEE) + resourceFee;
     if (fee > U32_MAX_BIGINT) throw new PiSubscriptionError("fee_too_high", { data: { detail: `${fee} stroops` } });
     simulation.transactionData.setResourceFee(resourceFee);
@@ -446,39 +492,45 @@ async function processSubscriptions(
     await send(server, prepared, txid);
     // Poll past the transaction's validity window: once it has passed, a transaction that is still not
     // found can no longer be included.
-    const maxTimeSecs = Number(prepared.timeBounds?.maxTime);
-    const outcome = await waitForTransaction(server, txid, (maxTimeSecs + 10) * 1000);
-    return { txid, sequence: prepared.sequence, maxTimeSecs, outcome };
+    const maxTime = Number(prepared.timeBounds?.maxTime);
+    const outcome = await waitForTransaction(server, txid, (maxTime + 10) * 1000);
+    return { txid, sequence: prepared.sequence, maxTime, outcome };
   };
 
-  const first = await submitOnce(timeoutSecs, RESOURCE_FEE_MARGIN_PERCENT);
+  const first = await submitOnce(RESOURCE_FEE_MARGIN_PERCENT);
   if (!("failedResultXdr" in first.outcome)) return first.outcome;
 
-  const firstCode = invokeFailureCode(first.outcome.failedResultXdr);
-  const firstDetail = failureDetail(first.outcome.failedResultXdr);
-  const retryWindowSecs = first.maxTimeSecs - Math.ceil(Date.now() / 1000);
-  if (!firstCode || !RETRYABLE_INVOKE_FAILURES.has(firstCode) || retryWindowSecs < MIN_RETRY_WINDOW_SECS) {
-    throw new PiSubscriptionError("transaction_failed", { data: { txid: first.txid, detail: firstDetail } });
-  }
+  const { failedResultXdr, ledger: failedLedger } = first.outcome;
+  const firstCode = invokeFailureCode(failedResultXdr);
+  const firstAttempt = { txid: first.txid, detail: failureDetail(failedResultXdr) };
+  const canRetry =
+    firstCode !== undefined &&
+    RETRYABLE_INVOKE_FAILURES.has(firstCode) &&
+    failedLedger !== undefined &&
+    first.maxTime - Date.now() / 1000 >= MIN_RETRY_WINDOW_SECS;
+  if (!canRetry) throw new PiSubscriptionError("transaction_failed", { data: firstAttempt });
 
-  // Whatever happens to the retry, the error also names the first attempt: it was included, and its fee was paid.
-  const firstAttempt = { txid: first.txid, detail: firstDetail };
-  const retriedNote = ` (retried once: the first attempt, ${first.txid}, failed with ${firstDetail})`;
   const feeMargin =
-    firstCode === "invokeHostFunctionTrapped" ? RESOURCE_FEE_MARGIN_PERCENT : RETRY_RESOURCE_FEE_MARGIN_PERCENT;
+    firstCode === "invokeHostFunctionInsufficientRefundableFee"
+      ? RETRY_RESOURCE_FEE_MARGIN_PERCENT
+      : RESOURCE_FEE_MARGIN_PERCENT;
   let retry: Awaited<ReturnType<typeof submitOnce>>;
   try {
-    retry = await submitOnce(retryWindowSecs, feeMargin, first.sequence);
+    retry = await submitOnce(feeMargin, {
+      afterSequence: first.sequence,
+      afterLedger: failedLedger,
+      maxTime: first.maxTime,
+    });
   } catch (err) {
-    if (err instanceof PiSubscriptionError) {
-      err.firstAttempt = firstAttempt;
-      err.detail = (err.detail ?? err.message) + retriedNote;
-    }
-    throw err;
+    throw withFirstAttempt(err, firstAttempt);
   }
   if (!("failedResultXdr" in retry.outcome)) return retry.outcome;
   throw new PiSubscriptionError("transaction_failed", {
-    data: { txid: retry.txid, detail: failureDetail(retry.outcome.failedResultXdr) + retriedNote, firstAttempt },
+    data: {
+      txid: retry.txid,
+      detail: failureDetail(retry.outcome.failedResultXdr) + retriedNote(firstAttempt),
+      firstAttempt,
+    },
   });
 }
 

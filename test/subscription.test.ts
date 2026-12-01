@@ -484,6 +484,7 @@ describe("Subscription.process", () => {
       // A transaction whose contract call failed with this code, as getTransaction reports it.
       const failedCall = (code: string) => ({
         status: "FAILED",
+        ledger: 100,
         resultXdr: transactionResultXdr(
           xdr.TransactionResultResult.txFailed([
             xdr.OperationResult.opInner(
@@ -570,14 +571,14 @@ describe("Subscription.process", () => {
         const calls = stubServer({
           transaction: () => {
             if (++polls > 1) return rawSuccess();
-            // The first attempt fails 60 s into its 120 s window.
+            // The first attempt fails 60 s into its 300 s window.
             mock.method(Date, "now", () => realNow() + 60_000);
             return failedCall("invokeHostFunctionTrapped");
           },
         });
-        await Subscription.process(merchant.secret(), 7, 0, 20, { ...options, timeoutSecs: 120 });
+        await Subscription.process(merchant.secret(), 7, 0, 20, { ...options, timeoutSecs: 300 });
         const [first, second] = calls.sent.map((tx) => Number(tx.timeBounds?.maxTime));
-        assert.ok(second <= first + 1, `retry maxTime ${second} is past the first one's ${first}`);
+        assert.equal(second, first, "the retry ends with the first transaction's window");
       });
 
       it("isn't retried when too little of the validity window is left", async () => {
@@ -591,10 +592,10 @@ describe("Subscription.process", () => {
         assert.equal(err.firstAttempt, undefined);
       });
 
-      it("gives a retry after a fee or resource failure twice the fee headroom, and a trapped one the usual", async () => {
+      it("gives a retry after insufficient_refundable_fee 3x the simulated resource fee, and the others the usual 1.5x", async () => {
         for (const [code, resourceFee] of [
           ["invokeHostFunctionTrapped", "1500"],
-          ["invokeHostFunctionResourceLimitExceeded", "3000"],
+          ["invokeHostFunctionResourceLimitExceeded", "1500"],
           ["invokeHostFunctionInsufficientRefundableFee", "3000"],
         ]) {
           let polls = 0;
@@ -604,6 +605,72 @@ describe("Subscription.process", () => {
           assert.deepEqual(fees, ["1500", resourceFee], code);
           mock.restoreAll();
         }
+      });
+
+      it("caps the retry's larger fee at what a transaction can carry instead of failing with fee_too_high", async () => {
+        let polls = 0;
+        // 1.5x fits in a u32 with the inclusion fee, 3x doesn't.
+        const calls = stubServer({
+          simulate: () => rawSimulation(undefined, "2000000000"),
+          transaction: () => (++polls === 1 ? failedCall("invokeHostFunctionInsufficientRefundableFee") : rawSuccess()),
+        });
+        await Subscription.process(merchant.secret(), 7, 0, 20, options);
+        assert.deepEqual(
+          calls.sent.map((tx) => tx.fee),
+          ["3000100000", "4294967295"]
+        );
+      });
+
+      it("waits for an RPC server that hasn't reached the failed transaction's ledger before simulating again", async () => {
+        let polls = 0;
+        let simulations = 0;
+        // Simulation 1 is the first attempt; 2 comes from a server still one ledger behind; 3 from one that caught up.
+        const calls = stubServer({
+          simulate: () => ({ ...rawSimulation(), latestLedger: ++simulations === 2 ? 99 : 100 }),
+          transaction: () => (++polls === 1 ? failedCall("invokeHostFunctionTrapped") : rawSuccess()),
+        });
+        await Subscription.process(merchant.secret(), 7, 0, 20, options);
+        assert.equal(calls.simulated.length, 3);
+        assert.equal(calls.sent.length, 2);
+      });
+
+      it("gives up on a server that stays behind, and names the first attempt", async () => {
+        let simulations = 0;
+        const realNow = Date.now;
+        const calls = stubServer({
+          simulate: () => {
+            if (++simulations === 2) mock.method(Date, "now", () => realNow() + 60_000); // past the wait
+            return { ...rawSimulation(), latestLedger: simulations === 1 ? 100 : 99 };
+          },
+          transaction: () => failedCall("invokeHostFunctionTrapped"),
+        });
+        const err = await rejectsWith(
+          Subscription.process(merchant.secret(), 7, 0, 20, { ...options, timeoutSecs: 600 }),
+          "rpc_error"
+        );
+        assert.equal(calls.sent.length, 1);
+        assert.equal(err.firstAttempt?.txid, calls.sent[0].hash().toString("hex"));
+      });
+
+      it("names the first attempt even when the retry fails with an error that isn't a PiSubscriptionError", async () => {
+        const calls = stubServer({ transaction: () => failedCall("invokeHostFunctionTrapped") });
+        // Signing the retry throws a plain Error.
+        const sign = StellarSdk.Transaction.prototype.sign;
+        let signed = 0;
+        mock.method(
+          StellarSdk.Transaction.prototype,
+          "sign",
+          function (this: StellarSdk.Transaction, ...keys: StellarSdk.Keypair[]) {
+            if (++signed === 2) throw new Error("boom");
+            return sign.apply(this, keys);
+          }
+        );
+        const err = await rejectsWith(
+          Subscription.process(merchant.secret(), 7, 0, 20, options),
+          "unexpected_response"
+        );
+        assert.equal(err.firstAttempt?.txid, calls.sent[0].hash().toString("hex"));
+        assert.match(err.detail ?? "", /^boom \(retried once/);
       });
 
       it("names the first attempt when the retry is refused by the RPC server", async () => {
