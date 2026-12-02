@@ -214,6 +214,8 @@ const resultCode = (resultXdr: unknown): string | undefined => {
   }
 };
 
+const isSuccessCode = (code: string | undefined): boolean => code === "txSuccess" || code === "txFeeBumpInnerSuccess";
+
 // For a transaction that failed on chain because its contract call failed: that call's result code
 // (e.g. "invokeHostFunctionTrapped"). Undefined for any other failure, or when it can't be read.
 const invokeFailureCode = (resultXdr: unknown): string | undefined => {
@@ -260,13 +262,14 @@ const send = async (server: StellarSdk.rpc.Server, transaction: StellarSdk.Trans
       data: { txid, detail: "sendTransaction: no result" },
     });
   }
-  // Only these two mean the transaction was not accepted, and only when they name it: a rejection under another
-  // hash (e.g. the first attempt's) or none says nothing about this one. Anything else (PENDING, DUPLICATE, a status
-  // this SDK doesn't know, or a rejection that doesn't name this transaction) may still land, so it's polled for.
+  // A definitive rejection must name this transaction and agree with any decoded result. Poll ambiguous responses
+  // using the locally computed hash.
   const namesThis = typeof raw.hash === "string" && raw.hash.toLowerCase() === txid;
   if ((raw.status === "ERROR" || raw.status === "TRY_AGAIN_LATER") && namesThis) {
+    const code = resultCode(raw.errorResultXdr);
+    if (isSuccessCode(code)) return;
     throw new PiSubscriptionError("transaction_rejected", {
-      data: { txid, detail: resultCode(raw.errorResultXdr) ?? String(raw.status) },
+      data: { txid, detail: code ?? raw.status },
     });
   }
 };
@@ -357,7 +360,7 @@ const waitForTransaction = async (
           return successResult(raw, txid);
         } else {
           const code = resultCode(raw.resultXdr);
-          if (code !== "txSuccess" && code !== "txFeeBumpInnerSuccess") {
+          if (!isSuccessCode(code)) {
             return { failedResultXdr: raw.resultXdr, ledger: toLedger(raw.ledger) };
           }
           lastDetail = "getTransaction: FAILED status with a successful transaction result";

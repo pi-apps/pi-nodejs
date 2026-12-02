@@ -518,6 +518,21 @@ describe("Subscription.process", () => {
       assert.equal(calls.sent.length, 1);
     });
 
+    it("polls when a matching send rejection contains a successful transaction result", async () => {
+      const calls = stubServer({
+        send: (tx: StellarSdk.Transaction) => ({
+          status: "ERROR",
+          hash: tx.hash().toString("hex"),
+          errorResultXdr: transactionResultXdr(xdr.TransactionResultResult.txSuccess([])),
+        }),
+      });
+      const result = await Subscription.process(merchant.secret(), 7, 0, 20, options);
+      const txid = calls.sent[0].hash().toString("hex");
+      assert.equal(result.txid, txid);
+      assert.deepEqual(calls.polled, [txid]);
+      assert.equal(calls.sent.length, 1);
+    });
+
     it("polls for a send status it doesn't know, since the transaction may still land", async () => {
       const calls = stubServer({ send: () => ({ status: "SOMETHING_NEW" }) });
       const result = await Subscription.process(merchant.secret(), 7, 0, 20, options);
@@ -1244,6 +1259,28 @@ describe("Subscription.process", () => {
         assert.equal(result.txid, second);
         assert.deepEqual(result.result, RESULT);
         assert.deepEqual(result.firstAttempt, { txid: first, detail: "txFailed: invokeHostFunctionTrapped" });
+        assert.deepEqual(calls.polled, [first, second]);
+      });
+
+      it("keeps a retry with a contradictory send result unconfirmed when its lookup expires", async () => {
+        const expire = expireAfterFirstPoll();
+        const calls = stubServer({
+          send: (tx: StellarSdk.Transaction) => ({
+            status: calls.sent.length === 1 ? "PENDING" : "ERROR",
+            hash: tx.hash().toString("hex"),
+            errorResultXdr: transactionResultXdr(xdr.TransactionResultResult.txSuccess([])),
+          }),
+          transaction: () => (calls.sent.length === 1 ? failedCall("invokeHostFunctionTrapped") : expire()),
+        });
+        const err = await rejectsWith(
+          Subscription.process(merchant.secret(), 7, 0, 20, options),
+          "transaction_not_confirmed"
+        );
+        assert.equal(calls.sent.length, 2);
+        const [first, second] = calls.sent.map((tx) => tx.hash().toString("hex"));
+        assert.equal(err.txid, second);
+        assert.equal(err.detail, "NOT_FOUND");
+        assert.deepEqual(err.firstAttempt, { txid: first, detail: "txFailed: invokeHostFunctionTrapped" });
         assert.deepEqual(calls.polled, [first, second]);
       });
 
