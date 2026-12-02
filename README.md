@@ -31,7 +31,7 @@ yarn add pi-backend@next
 
 This saves `"pi-backend": "^1.0.0"`, so later updates stay on 1.x. A plain `npm install pi-backend` still gives 0.1.x (see [Versions](#versions)).
 
-Keep your secrets out of your code and your frontend. The examples below read them from environment variables: set them on your server, or put them in a `.env` file that isn't committed and start Node with `node --env-file=.env your-script.mjs` (Node reads the file; nothing else does):
+Keep your secrets out of your code and your frontend. The examples below read them from environment variables: set them on your server, or put them in a `.env` file that isn't committed (add `.env` to your `.gitignore`) and start Node with `node --env-file=.env your-script.mjs` (Node reads the file; nothing else does):
 
 ```shell
 # For A2U payments (from the Pi Developer Portal: your app's API key and app wallet)
@@ -145,7 +145,7 @@ for (let offset = 0; offset < total; offset += BATCH) {
 - **failed:** the contract couldn't charge (low balance, used-up allowance, or more than one period late) and turned that subscription's auto-renew off.
 - **skipped:** not due yet, or not auto-renewing.
 
-Running it again is safe, even after a batch whose outcome was unknown: the contract only charges subscriptions that are due, so nothing is charged twice. Look up a logged txid only if the same error keeps coming back.
+Running it again is safe, even after a batch whose outcome was unknown. Each call uses the merchant account's next sequence number, so while an earlier transaction is still pending, a new one gets the same number and only one of the two can land. Once one has landed, the contract only charges subscriptions that are still due, so nothing is charged twice. The worst case is one extra transaction fee. Look up a logged txid only to find out what happened to that batch, or if the same error keeps coming back.
 
 ### Step 3: run it on a schedule
 
@@ -174,7 +174,7 @@ For a complete scheduled job (Docker or crontab, with logs and exit codes), see 
 
 ## Upgrading from 0.1.x to 1.x
 
-1. **Use Node.js 22.12 or later.** 1.x depends on `@stellar/stellar-sdk` 16, which needs Node.js 22, and `require("pi-backend")` loads some of its ES-module-only dependencies, which Node.js supports from 22.12.
+1. **Use Node.js 22.12 or later.** 1.x depends on `@stellar/stellar-sdk` 16, which needs Node.js 22, and `require("pi-backend")` loads some of its ES-module-only dependencies, which Node.js supports from 22.12. On an older Node.js, loading 1.x throws "pi-backend 1.x requires Node.js 22.12 or later" (npm itself only warns about the version at install time). Apps that must stay on an older Node.js stay on 0.1.x.
 2. **Install 1.x:** `npm install pi-backend@next` (or `yarn add pi-backend@next`). This replaces `"^0.1.3"` with `"^1.0.0"` in your `package.json`.
 3. **Loading the package:** TypeScript and CommonJS code loads it as before. In plain Node.js ES modules, the default import is now the `PiNetwork` class itself (0.1.x was CommonJS only and gave the whole exports object there), so drop any `.default` you added as a workaround:
    ```javascript
@@ -201,6 +201,8 @@ For a complete scheduled job (Docker or crontab, with logs and exit codes), see 
    }
    ```
    Invalid arguments are reported the same way, e.g. `missing_api_key`, `invalid_wallet_private_seed`, `amount_not_number`.
+
+6. **Proxies:** if your server reaches the internet through `HTTP_PROXY`/`HTTPS_PROXY`, note that `@stellar/stellar-sdk` 16 sends Pi Blockchain requests (Horizon for A2U, Soroban RPC for subscriptions) with Node.js's built-in `fetch`, which ignores those variables unless Node.js is started with `NODE_USE_ENV_PROXY=1` or `--use-env-proxy` (on Node.js versions that support them). 0.1.x sent them with axios, which reads the variables. Requests to the Pi Platform API still use axios.
 
 The payment methods themselves (`createPayment`, `submitPayment`, `completePayment`, `getPayment`, `cancelPayment`, `getIncompleteServerPayments`), their arguments and their return values are unchanged.
 
@@ -363,8 +365,8 @@ Errors are thrown as `PiSubscriptionError` with a `code`:
 | `fee_too_high` | The fee is larger than a transaction can carry. Use a smaller `limit`. |
 | `transaction_rejected` | The RPC server didn't accept the transaction (e.g. `txInsufficientBalance`); `detail` has the result code. |
 | `transaction_failed` | The transaction was included but failed; `txid` identifies it. |
-| `transaction_not_confirmed` | Sent, but the outcome is unknown. Look up `txid` before sending again. |
-| `unexpected_response`, `rpc_error` | The RPC server answered with something the SDK couldn't read, or a request to it failed. An `unexpected_response` with a `txid` means the transaction was already sent (it may have succeeded): look it up before running the batch again. |
+| `transaction_not_confirmed` | Sent, but the outcome is unknown: it may still land until its validity window (`timeoutSecs`) ends. Running the batch again is safe (see [Step 2](#step-2-collect-for-real)); look up `txid` to find out whether this one ran. |
+| `unexpected_response`, `rpc_error` | The RPC server answered with something the SDK couldn't read, or a request to it failed. An `unexpected_response` with a `txid` means the transaction was already sent (it may have succeeded); like `transaction_not_confirmed`, running the batch again is safe, and the `txid` tells you whether it ran. |
 
 **Fees.** The merchant account pays the fee. On the default Pi Testnet contract a call has cost about 0.01 to 0.02 Pi. It grows with the number of subscriptions in the batch, and with rent: the contract extends the lifetime of every entry it touches, which costs more when entries are close to expiring. The SDK adds 50% headroom to the simulated resource fee (the unused part is refunded), so keep more than that available in the merchant account.
 

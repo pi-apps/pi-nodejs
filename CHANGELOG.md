@@ -16,13 +16,14 @@ Published under the npm `next` tag (`npm install pi-backend@next`). The default 
 
 ### Breaking changes
 
-- **Node.js 22.12 or later** is required: `@stellar/stellar-sdk` 16 needs Node.js 22, and `require("pi-backend")` loads ES-module-only dependencies, which Node.js supports from 22.12.
+- **Node.js 22.12 or later** is required: `@stellar/stellar-sdk` 16 needs Node.js 22, and `require("pi-backend")` loads ES-module-only dependencies, which Node.js supports from 22.12. Loading the package on an older Node.js throws an error that says so. Apps on Node.js 20 or 22.0–22.11 must stay on 0.1.x.
+- Pi Blockchain requests (Horizon and Soroban RPC) go through `@stellar/stellar-sdk` 16's `fetch`-based client instead of axios, so they no longer follow `HTTP_PROXY`/`HTTPS_PROXY` by default. Start Node.js with `NODE_USE_ENV_PROXY=1` or `--use-env-proxy` to route them through a proxy. Pi Platform API requests still use axios.
 - The `PiNetwork` constructor no longer takes a third `options` argument (`{ baseUrl }`); the Platform API URL is always `https://api.minepi.com`.
 - Payment methods throw `PiPaymentError` (with a `code`) instead of plain `Error`s or raw axios errors, and validate their arguments up front (e.g. `missing_api_key`, `invalid_wallet_private_seed`).
 
 ### Fixed
 
-- `npm audit` reported no vulnerabilities at release time: `@stellar/stellar-sdk` 16 replaces the `toml` package (high-severity advisories) with `smol-toml`, and `axios` requires 1.21.1 or later. (`@stellar/stellar-sdk` pins its own copy of `axios`, currently 1.20.0, for its network requests; a later advisory against it is fixed by updating the Stellar SDK, or with an `overrides` entry in your app.)
+- `npm audit` reported no vulnerabilities at release time: `@stellar/stellar-sdk` 16 replaces the `toml` package (high-severity advisories) with `smol-toml`, and `axios`, which this package uses for Pi Platform API requests, requires 1.21.1 or later. (`@stellar/stellar-sdk` 16 sends its requests with `fetch`. It still installs its own pinned copy of `axios`, currently 1.20.0, which it only uses in its opt-in axios entry points (such as `@stellar/stellar-sdk/axios`) that this package never loads; `npm audit` still reports advisories against that copy, and they are fixed by updating the Stellar SDK, or with an `overrides` entry in your app.)
 - The package's config file is found when the package is loaded as an ES module.
 - Dependencies are no longer bundled into the build, so the Stellar SDK's own `require()` calls keep working.
 
