@@ -18,7 +18,6 @@ const PAYMENT_ID = "payment-123";
 const SEQUENCE = "41";
 const BASE_FEE = "100000";
 const SERVER_DATE = Date.UTC(2030, 0, 1); // far from now, so the timebounds can only come from the Date header
-const TX_HASH = "ab".repeat(32);
 
 const { xdr } = StellarSdk;
 
@@ -89,7 +88,8 @@ const route = (req: Request): Reply => {
 const postedTransaction = () => {
   const post = requests.find((r) => r.method === "POST" && r.path === "/transactions");
   assert.ok(post, "no transaction was submitted");
-  const envelope = decodeURIComponent(new URLSearchParams(post.body).get("tx") ?? "");
+  const envelope = new URLSearchParams(post.body).get("tx");
+  assert.ok(envelope, "no transaction envelope in the form body");
   return new StellarSdk.Transaction(envelope, "Pi Testnet");
 };
 
@@ -134,16 +134,21 @@ beforeEach(() => {
   requests = [];
   submitReply = () => ({
     status: 200,
-    body: { id: TX_HASH, hash: TX_HASH, successful: true, ledger: 7, result_xdr: paymentSuccessResultXdr() },
+    body: {
+      hash: postedTransaction().hash().toString("hex"),
+      successful: true,
+      ledger: 7,
+      result_xdr: paymentSuccessResultXdr(),
+    },
   });
 });
 
 describe("A2U submitPayment against a Horizon stub", () => {
-  it("builds, signs and submits the payment, and resolves with the txid", async () => {
+  it("builds, signs and submits the payment, and resolves with the txid", async (t) => {
+    t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
     const pi = new PiNetwork(API_KEY, appWallet.secret());
 
     const txid = await pi.submitPayment(PAYMENT_ID);
-    assert.equal(txid, TX_HASH);
 
     const platform = requests.find((r) => r.path === `/v2/payments/${PAYMENT_ID}`);
     assert.equal(platform?.headers.authorization, `Key ${API_KEY}`);
@@ -158,6 +163,7 @@ describe("A2U submitPayment against a Horizon stub", () => {
     );
 
     const tx = postedTransaction();
+    assert.equal(txid, tx.hash().toString("hex"));
     assert.equal(tx.source, appWallet.publicKey());
     assert.equal(tx.sequence, (BigInt(SEQUENCE) + BigInt(1)).toString());
     assert.equal(tx.fee, BASE_FEE);
@@ -200,12 +206,54 @@ describe("A2U submitPayment against a Horizon stub", () => {
     assert.ok(requests.some((r) => r.method === "POST" && r.path === "/transactions"));
   });
 
+  it("keeps the signed transaction hash when Horizon times out", async () => {
+    submitReply = () => ({ status: 504, body: { title: "Timeout", status: 504 } });
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+
+    await assert.rejects(pi.submitPayment(PAYMENT_ID), (err: unknown) => {
+      assert.ok(err instanceof PiPaymentError);
+      assert.equal(err.code, "unknown_error");
+      assert.equal(err.paymentId, PAYMENT_ID);
+      assert.equal(err.txid, postedTransaction().hash().toString("hex"));
+      return true;
+    });
+  });
+
+  it("rejects an unsuccessful transaction even if the response includes its ID", async () => {
+    submitReply = () => {
+      const hash = postedTransaction().hash().toString("hex");
+      return { status: 200, body: { id: hash, hash, successful: false } };
+    };
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+
+    await assert.rejects(pi.submitPayment(PAYMENT_ID), (err: unknown) => {
+      assert.ok(err instanceof PiPaymentError);
+      assert.equal(err.code, "unknown_error");
+      assert.equal(err.txid, postedTransaction().hash().toString("hex"));
+      return true;
+    });
+  });
+
+  it("rejects a successful response for a different transaction", async () => {
+    const hash = "ab".repeat(32);
+    submitReply = () => ({ status: 200, body: { id: hash, hash, successful: true } });
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+
+    await assert.rejects(pi.submitPayment(PAYMENT_ID), (err: unknown) => {
+      assert.ok(err instanceof PiPaymentError);
+      assert.equal(err.code, "unknown_error");
+      assert.equal(err.txid, postedTransaction().hash().toString("hex"));
+      return true;
+    });
+  });
+
   it("refuses a seed that isn't the payment's from_address, before asking Horizon", async () => {
     const pi = new PiNetwork(API_KEY, StellarSdk.Keypair.random().secret());
 
     await assert.rejects(pi.submitPayment(PAYMENT_ID), (err: unknown) => {
       assert.ok(err instanceof PiPaymentError);
       assert.equal(err.code, "private_seed_mismatch");
+      assert.equal(err.txid, undefined);
       return true;
     });
     assert.ok(!requests.some((r) => r.path.startsWith("/accounts/")));
