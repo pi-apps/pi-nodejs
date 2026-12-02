@@ -60,12 +60,15 @@ const setups = [
 ];
 
 let failed = 0;
-for (const [type, bindings, resolved, extension] of [
-  ["commonjs", `${requireBindings} = require("pi-backend");`, 'require.resolve("pi-backend")', ".cjs"],
-  ["module", importBindings, 'import.meta.resolve("pi-backend")', ".js"],
+// Compare loaded modules because import.meta.resolve requires a flag on early Node 20 releases.
+for (const [type, bindings, load, bundle] of [
+  ["commonjs", `${requireBindings} = require("pi-backend");`, "require", "index.cjs"],
+  ["module", importBindings, "await import", "index.js"],
 ]) {
   const source = `${bindings}
-if (!${resolved}.endsWith(${JSON.stringify(extension)})) throw new Error("Unexpected entry point");
+const actual = ${load}("pi-backend");
+const expected = ${load}("./node_modules/pi-backend/dist/${bundle}");
+if (actual !== expected) throw new Error("Expected ${bundle} as the entry point");
 for (const exported of [PiNetwork, PiPaymentError, PiSubscriptionError, SmartContract.Subscription.process]) {
   if (typeof exported !== "function") throw new Error("Expected a function export");
 }
