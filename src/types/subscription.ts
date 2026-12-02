@@ -1,3 +1,5 @@
+import type { PiSubscriptionFirstAttempt } from "../PiSubscriptionError";
+
 // The contract's ProcessResult for one batch.
 export interface ProcessResult {
   charged: number; // subscriptions charged in this batch
@@ -20,10 +22,14 @@ export interface ProcessOptions {
   contractAddress?: string;
   // How long the signed transaction stays valid for inclusion, in seconds. Defaults to 180.
   timeoutSecs?: number;
+  // Whether to retry once when the contract call fails on chain in a way a fresh simulation can fix. Default true.
+  retry?: boolean;
 }
 
 export interface ProcessSubmitResult {
   txid: string;
   ledger: number;
   result: ProcessResult;
+  // Set when the call was retried: the first transaction, which was included and failed (its fee was paid).
+  firstAttempt?: PiSubscriptionFirstAttempt;
 }

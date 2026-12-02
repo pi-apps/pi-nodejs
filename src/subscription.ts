@@ -22,7 +22,8 @@ const SEQUENCE_MAX = BigInt("9223372036854775806");
 const TIMEOUT_MAX = 0xffffffff;
 const POLL_INTERVAL_MS = 1000;
 // A retry shares the first attempt's validity window, so the whole call still ends within timeoutSecs plus a few
-// seconds. It's only tried while this much of the window is left: enough for its RPC requests and inclusion.
+// seconds. It's only tried while this much of the window is left: enough for its RPC requests and inclusion. This is
+// checked before the retry starts and again right before it is sent (after any wait for the RPC server).
 const MIN_RETRY_WINDOW_SECS = 90;
 // How long a retry waits for an RPC server that hasn't reached the failed transaction's ledger yet. Simulating
 // before then would simulate the state the first attempt failed on.
@@ -283,6 +284,11 @@ type FirstAttempt = NonNullable<PiSubscriptionError["firstAttempt"]>;
 // What a retry builds on, from the failed first attempt (see buildAndSimulate in processSubscriptions).
 type RetryBasis = { afterSequence: string; afterLedger: number; maxTime: number };
 
+// Thrown inside a retry, before anything is sent, when too little of the validity window is left to send it.
+class RetryWindowClosed extends Error {}
+
+const windowLeftSecs = (maxTime: number) => maxTime - Date.now() / 1000;
+
 const retriedNote = (firstAttempt: FirstAttempt) =>
   ` (retried once: the first attempt, ${firstAttempt.txid}, failed with ${firstAttempt.detail})`;
 
@@ -349,8 +355,9 @@ const waitForTransaction = async (
  * subscription that fell due between the simulation and the ledger, which the simulation didn't prepare for), it is
  * simulated and sent once more, within the first transaction's validity window (so not when less than 90 s of it is
  * left). A failed transaction changes nothing but the fee and the sequence number, so this can't charge anyone twice.
- * The merchant pays the fee of each attempt. If the retry fails too, or fails before it is sent, the error's
- * firstAttempt names the first transaction.
+ * The merchant pays the fee of each attempt. Whenever there was a retry, firstAttempt names the first transaction:
+ * on the result when the retry succeeds, on the error when it fails too or fails before it is sent.
+ * options.retry = false turns this off.
  *
  * The call uses the merchant account's next sequence number. If the same wallet also sends other transactions
  * (for example A2U payments with PiNetwork created from the same seed), don't run them at the same time as
@@ -400,6 +407,10 @@ async function processSubscriptions(
   if (typeof options !== "object" || Array.isArray(options)) throw new PiSubscriptionError("invalid_options");
   const mode = options.mode ?? "submit";
   if (mode !== "simulate" && mode !== "submit") throw new PiSubscriptionError("invalid_mode");
+  const retryEnabled = options.retry ?? true;
+  if (typeof retryEnabled !== "boolean") {
+    throw new PiSubscriptionError("invalid_options", { data: { detail: "retry must be true or false" } });
+  }
   const timeoutSecs = options.timeoutSecs ?? DEFAULT_TIMEOUT_SECS;
   // Bounded so the transaction's time bounds (u64) can't wrap around.
   if (!Number.isInteger(timeoutSecs) || timeoutSecs <= 0 || timeoutSecs > TIMEOUT_MAX) {
@@ -491,6 +502,8 @@ async function processSubscriptions(
     prepared.sign(keypair);
     const txid = prepared.hash().toString("hex");
 
+    // The wait for the RPC server and the requests above take time: send a retry only if it still has time to land.
+    if (retry && windowLeftSecs(retry.maxTime) < MIN_RETRY_WINDOW_SECS) throw new RetryWindowClosed();
     await send(server, prepared, txid);
     // Poll past the transaction's validity window: once it has passed, a transaction that is still not
     // found can no longer be included.
@@ -506,10 +519,11 @@ async function processSubscriptions(
   const firstCode = invokeFailureCode(failedResultXdr);
   const firstAttempt = { txid: first.txid, detail: failureDetail(failedResultXdr) };
   const canRetry =
+    retryEnabled &&
     firstCode !== undefined &&
     RETRYABLE_INVOKE_FAILURES.has(firstCode) &&
     failedLedger !== undefined &&
-    first.maxTime - Date.now() / 1000 >= MIN_RETRY_WINDOW_SECS;
+    windowLeftSecs(first.maxTime) >= MIN_RETRY_WINDOW_SECS;
   if (!canRetry) throw new PiSubscriptionError("transaction_failed", { data: firstAttempt });
 
   const feeMargin =
@@ -524,9 +538,12 @@ async function processSubscriptions(
       maxTime: first.maxTime,
     });
   } catch (err) {
+    // Nothing was sent: report the first attempt as if there had been no retry.
+    if (err instanceof RetryWindowClosed) throw new PiSubscriptionError("transaction_failed", { data: firstAttempt });
     throw withFirstAttempt(err, firstAttempt);
   }
-  if (!("failedResultXdr" in retry.outcome)) return retry.outcome;
+  // The first attempt's fee was paid too, so the result names it.
+  if (!("failedResultXdr" in retry.outcome)) return { ...retry.outcome, firstAttempt };
   throw withFirstAttempt(
     new PiSubscriptionError("transaction_failed", {
       data: { txid: retry.txid, detail: failureDetail(retry.outcome.failedResultXdr) },

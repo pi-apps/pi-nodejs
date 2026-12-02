@@ -522,10 +522,85 @@ describe("Subscription.process", () => {
             calls.sent.map((tx) => tx.sequence),
             ["42", "43"]
           );
-          assert.notEqual(calls.sent[0].hash().toString("hex"), calls.sent[1].hash().toString("hex"));
-          assert.deepEqual(result, { txid: calls.sent[1].hash().toString("hex"), ledger: 101, result: RESULT });
+          const [first, second] = calls.sent.map((tx) => tx.hash().toString("hex"));
+          assert.notEqual(first, second);
+          // The first attempt's fee was paid too, so the result names it.
+          assert.deepEqual(result, {
+            txid: second,
+            ledger: 101,
+            result: RESULT,
+            firstAttempt: { txid: first, detail: `txFailed: ${code}` },
+          });
         });
       }
+
+      it("has no firstAttempt on a result that needed no retry", async () => {
+        stubServer();
+        const result = await Subscription.process(merchant.secret(), 7, 0, 20, options);
+        assert.equal("firstAttempt" in result, false);
+      });
+
+      it("isn't retried with retry: false", async () => {
+        const calls = stubServer({ transaction: () => failedCall("invokeHostFunctionTrapped") });
+        const err = await rejectsWith(
+          Subscription.process(merchant.secret(), 7, 0, 20, { ...options, retry: false }),
+          "transaction_failed"
+        );
+        assert.equal(calls.sent.length, 1);
+        assert.equal(err.txid, calls.sent[0].hash().toString("hex"));
+        assert.equal(err.detail, "txFailed: invokeHostFunctionTrapped");
+        assert.equal(err.firstAttempt, undefined);
+      });
+
+      it("rejects a retry option that isn't a boolean, before sending anything", async () => {
+        const calls = stubServer();
+        const err = await rejectsWith(
+          Subscription.process(merchant.secret(), 7, 0, 20, { ...options, retry: "no" as unknown as boolean }),
+          "invalid_options"
+        );
+        assert.equal(err.detail, "retry must be true or false");
+        assert.equal(calls.simulated.length, 0);
+      });
+
+      it("names both transactions when the retry is sent but its outcome isn't known", async () => {
+        let polls = 0;
+        const expire = expireAfterFirstPoll();
+        const calls = stubServer({
+          transaction: () => (++polls === 1 ? failedCall("invokeHostFunctionTrapped") : expire()),
+        });
+        const err = await rejectsWith(
+          Subscription.process(merchant.secret(), 7, 0, 20, options),
+          "transaction_not_confirmed"
+        );
+        assert.equal(calls.sent.length, 2);
+        const [first, second] = calls.sent.map((tx) => tx.hash().toString("hex"));
+        // The retry may still land: its txid is the one to look up, and the first one's fee was paid.
+        assert.equal(err.txid, second);
+        assert.equal(err.detail, "NOT_FOUND");
+        assert.deepEqual(err.firstAttempt, { txid: first, detail: "txFailed: invokeHostFunctionTrapped" });
+        assert.match(err.message, new RegExp(`retried once: the first attempt, ${first}, failed with`));
+      });
+
+      it("doesn't send the retry when the window has run short by the time it's ready", async () => {
+        let simulations = 0;
+        const realNow = Date.now;
+        const calls = stubServer({
+          simulate: () => {
+            // The retry's simulation (after any wait for the RPC server) ends 100 s later: under 90 s of 180 left.
+            if (++simulations === 2) mock.method(Date, "now", () => realNow() + 100_000);
+            return rawSimulation();
+          },
+          transaction: () => failedCall("invokeHostFunctionTrapped"),
+        });
+        const err = await rejectsWith(Subscription.process(merchant.secret(), 7, 0, 20, options), "transaction_failed");
+        assert.equal(calls.simulated.length, 2, "the retry got as far as simulating");
+        assert.equal(calls.sent.length, 1, "but wasn't sent");
+        // Reported like a call that wasn't retried.
+        assert.equal(err.txid, calls.sent[0].hash().toString("hex"));
+        assert.equal(err.detail, "txFailed: invokeHostFunctionTrapped");
+        assert.equal(err.firstAttempt, undefined);
+        assert.equal(err.message, "The transaction failed on chain.");
+      });
 
       it("is retried only once, and the error names both attempts", async () => {
         const calls = stubServer({ transaction: () => failedCall("invokeHostFunctionTrapped") });
