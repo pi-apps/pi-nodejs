@@ -1,3 +1,5 @@
+// Must stay the first import: it checks the Node.js version before any dependency loads.
+import "./nodeVersion";
 import * as StellarSdk from "@stellar/stellar-sdk";
 import { NetworkPassphrase, PaymentArgs, PaymentDTO, TransactionData } from "./types";
 import { createPlatformApiClient, isMainnet, isSubmitTransactionErrorResponse } from "./utils";
