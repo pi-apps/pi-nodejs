@@ -327,7 +327,7 @@ type IntegerInput = string | number | bigint; // a number, a bigint or a string 
 
 type ProcessOptions = {
   mode?: ProcessMode;          // "simulate" | "submit", default "submit"
-  rpcUrl?: string;             // default: Pi Testnet RPC (https://rpc.testnet.minepi.com)
+  rpcUrl?: string;             // default: Pi Testnet RPC (https://rpc.testnet.minepi.com); may carry credentials, see below
   networkPassphrase?: string;  // default: "Pi Testnet"
   contractAddress?: string;    // default: the Pi Testnet Subscription contract
   timeoutSecs?: number;        // how long the transaction stays valid (1..4294967295), default 180
@@ -346,6 +346,8 @@ type ProcessResult = {
   total: number;   // all subscriptions of the service
 };
 ```
+
+If your RPC provider uses HTTP Basic authentication, put the credentials in `rpcUrl` (`https://user:password@rpc.example.com/`, with any reserved character in them percent-encoded). They are removed from the URL and sent as an `Authorization: Basic` header on every RPC request. They are also removed from any URL in an error's `detail`. Credentials that aren't valid percent-encoding are refused with `invalid_options`.
 
 The return type follows `mode`, so TypeScript code can read `preview.total` or `outcome.txid` without narrowing. All of these types are exported from `pi-backend`.
 
