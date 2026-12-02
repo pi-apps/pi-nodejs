@@ -284,7 +284,7 @@ payment: PaymentDTO = {
     user_cancelled: boolean, // cancelled by the user
   },
   // Blockchain transaction data:
-  transaction: null | { // This is null if no transaction has been made yet
+  transaction: null | { // This can be null until the Pi Platform links the transaction to the payment.
     txid: string, // id of the blockchain transaction
     verified: boolean, // true if the transaction matches the payment, false otherwise
     _link: string, // a link to the operation on the Pi Blockchain API
@@ -394,6 +394,8 @@ To avoid it, run them one after the other (for example, run the scheduled `proce
 **Install complains about `engines`, or the package fails to load.** Check `node -v` and use Node.js 22.12 or later. npm warns with `EBADENGINE` by default, and Yarn 1 refuses the install. The package checks the Node.js version at load time. In ES modules, a dependency can fail to load before the version check runs. Apps on older Node.js can use 0.1.x.
 
 ## Working on this package
+
+Use Node.js 22.13 or later in the 22.x series, or Node.js 24 or later, to install the repository's development dependencies. Apps that install `pi-backend` can use Node.js 22.12 or later.
 
 ```shell
 git clone https://github.com/pi-apps/pi-nodejs.git && cd pi-nodejs
