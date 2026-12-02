@@ -729,6 +729,48 @@ describe("Subscription.process", () => {
         assert.equal(err.firstAttempt?.txid, calls.sent[0].hash().toString("hex"));
       });
 
+      it("doesn't send the retry when its simulation has no readable latestLedger, and names the first attempt", async () => {
+        for (const latestLedger of [undefined, null, "100", 100.5, Number.NaN, -1]) {
+          let simulations = 0;
+          const calls = stubServer({
+            simulate: () => (++simulations === 1 ? rawSimulation() : { ...rawSimulation(), latestLedger }),
+            transaction: () => failedCall("invokeHostFunctionTrapped"),
+          });
+          const err = await rejectsWith(
+            Subscription.process(merchant.secret(), 7, 0, 20, options),
+            "unexpected_response"
+          );
+          assert.equal(calls.simulated.length, 2, String(latestLedger));
+          assert.equal(calls.sent.length, 1, `retry not sent with latestLedger ${String(latestLedger)}`);
+          // Nothing new was sent (no txid), but the first attempt was included and its fee paid.
+          assert.equal(err.txid, undefined);
+          assert.deepEqual(err.firstAttempt, {
+            txid: calls.sent[0].hash().toString("hex"),
+            detail: "txFailed: invokeHostFunctionTrapped",
+          });
+          assert.match(String(err.detail), /^Simulation latestLedger: /);
+          mock.restoreAll();
+        }
+      });
+
+      it("isn't retried when the failed transaction's ledger is missing or unreadable", async () => {
+        for (const ledger of [undefined, null, "100", 100.5, Number.NaN, -1]) {
+          const calls = stubServer({
+            transaction: () => ({ ...failedCall("invokeHostFunctionTrapped"), ledger }),
+          });
+          const err = await rejectsWith(
+            Subscription.process(merchant.secret(), 7, 0, 20, options),
+            "transaction_failed"
+          );
+          assert.equal(calls.sent.length, 1, `no retry with ledger ${String(ledger)}`);
+          assert.equal(calls.simulated.length, 1);
+          assert.equal(err.txid, calls.sent[0].hash().toString("hex"));
+          assert.equal(err.detail, "txFailed: invokeHostFunctionTrapped");
+          assert.equal(err.firstAttempt, undefined);
+          mock.restoreAll();
+        }
+      });
+
       it("names the first attempt even when the retry fails with an error that isn't a PiSubscriptionError", async () => {
         const calls = stubServer({ transaction: () => failedCall("invokeHostFunctionTrapped") });
         // Signing the retry throws a plain Error.

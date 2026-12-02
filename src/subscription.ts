@@ -108,6 +108,10 @@ const toProcessResult = (value: StellarSdk.xdr.ScVal, txid?: string): ProcessRes
   };
 };
 
+// A ledger number as the RPC server reports it, or undefined when it's missing or not a non-negative safe integer.
+const toLedger = (value: unknown): number | undefined =>
+  typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // Rejects when the request hasn't answered within ms. The request itself can't be aborted, but it's no longer waited for.
@@ -251,10 +255,10 @@ const send = async (server: StellarSdk.rpc.Server, transaction: StellarSdk.Trans
 // The ProcessResult a successful transaction returned. The transaction succeeded, so anything missing or
 // unreadable here is unexpected_response, with the txid.
 const successResult = (raw: Record<string, unknown>, txid: string): ProcessSubmitResult => {
-  const ledger = raw.ledger;
-  if (typeof ledger !== "number" || !Number.isSafeInteger(ledger) || ledger < 0) {
+  const ledger = toLedger(raw.ledger);
+  if (ledger === undefined) {
     throw new PiSubscriptionError("unexpected_response", {
-      data: { txid, detail: `Transaction ledger: ${JSON.stringify(ledger)}` },
+      data: { txid, detail: `Transaction ledger: ${JSON.stringify(raw.ledger)}` },
     });
   }
   let returnValue: StellarSdk.xdr.ScVal | null | undefined;
@@ -276,7 +280,8 @@ const successResult = (raw: Record<string, unknown>, txid: string): ProcessSubmi
   return { txid, ledger, result: toProcessResult(returnValue, txid) };
 };
 
-// A transaction that was included in a ledger but failed. Its resultXdr says why.
+// A transaction that was included in a ledger but failed. Its resultXdr says why. ledger is undefined when the RPC
+// server didn't report a readable one; such a failure isn't retried, since the retry must wait for that ledger.
 type FailedOnChain = { failedResultXdr: unknown; ledger: number | undefined };
 
 type FirstAttempt = NonNullable<PiSubscriptionError["firstAttempt"]>;
@@ -327,7 +332,7 @@ const waitForTransaction = async (
     if (isObject(raw)) {
       if (raw.status === "SUCCESS") return successResult(raw, txid);
       if (raw.status === "FAILED") {
-        return { failedResultXdr: raw.resultXdr, ledger: typeof raw.ledger === "number" ? raw.ledger : undefined };
+        return { failedResultXdr: raw.resultXdr, ledger: toLedger(raw.ledger) };
       }
       lastDetail = String(raw.status);
     } else if (raw !== undefined || lastDetail === undefined) {
@@ -456,7 +461,14 @@ async function processSubscriptions(
       const transaction = (retry ? builder.setTimebounds(0, retry.maxTime) : builder.setTimeout(timeoutSecs)).build();
 
       const simulation = await simulate(server, transaction);
-      if (retry && simulation.latestLedger < retry.afterLedger) {
+      // Without a readable ledger there is no proof the server has reached the failed one: don't send.
+      const latestLedger = toLedger(simulation.latestLedger);
+      if (retry && latestLedger === undefined) {
+        throw new PiSubscriptionError("unexpected_response", {
+          data: { detail: `Simulation latestLedger: ${JSON.stringify(simulation.latestLedger)}` },
+        });
+      }
+      if (retry && latestLedger !== undefined && latestLedger < retry.afterLedger) {
         if (Date.now() > waitUntil) {
           throw new PiSubscriptionError("rpc_error", {
             data: {
