@@ -26,7 +26,8 @@ const POLL_INTERVAL_MS = 1000;
 // checked before the retry starts and again right before it is sent (after any wait for the RPC server).
 const MIN_RETRY_WINDOW_SECS = 90;
 // How long a retry waits for an RPC server that hasn't reached the failed transaction's ledger yet. Simulating
-// before then would simulate the state the first attempt failed on.
+// before then would simulate the state the first attempt failed on. It bounds the retry's whole reload-and-simulate
+// phase: each request's timeout is cut to what is left of it, and no request starts once it has run out.
 const RETRY_LEDGER_WAIT_MS = 15_000;
 // Contract-call failures that a fresh simulation can fix. The typical case: a subscription falls due between the
 // simulation and the ledger that includes the transaction, so the contract charges it and touches entries outside
@@ -134,13 +135,17 @@ const withTimeout = <T>(request: Promise<T>, ms: number, method: string): Promis
 // _sendTransaction, _getTransaction) and their answers are checked here, so that a failing RPC server is reported
 // as such (not as a missing account or an unknown outcome), and nothing out of range is ever signed.
 
-const loadAccount = async (server: StellarSdk.rpc.Server, publicKey: string): Promise<StellarSdk.Account> => {
+const loadAccount = async (
+  server: StellarSdk.rpc.Server,
+  publicKey: string,
+  timeoutMs = REQUEST_TIMEOUT_MS
+): Promise<StellarSdk.Account> => {
   const key = StellarSdk.xdr.LedgerKey.account(
     new StellarSdk.xdr.LedgerKeyAccount({ accountId: StellarSdk.Keypair.fromPublicKey(publicKey).xdrPublicKey() })
   );
   let raw: unknown;
   try {
-    raw = await withTimeout(server._getLedgerEntries(key), REQUEST_TIMEOUT_MS, "getLedgerEntries");
+    raw = await withTimeout(server._getLedgerEntries(key), timeoutMs, "getLedgerEntries");
   } catch (err) {
     throw new PiSubscriptionError("rpc_error", { data: { detail: `getLedgerEntries: ${errorText(err)}` } });
   }
@@ -171,11 +176,12 @@ const loadAccount = async (server: StellarSdk.rpc.Server, publicKey: string): Pr
 
 const simulate = async (
   server: StellarSdk.rpc.Server,
-  transaction: StellarSdk.Transaction
+  transaction: StellarSdk.Transaction,
+  timeoutMs = REQUEST_TIMEOUT_MS
 ): Promise<StellarSdk.rpc.Api.SimulateTransactionResponse> => {
   let raw: unknown;
   try {
-    raw = await withTimeout(server._simulateTransaction(transaction), REQUEST_TIMEOUT_MS, "simulateTransaction");
+    raw = await withTimeout(server._simulateTransaction(transaction), timeoutMs, "simulateTransaction");
   } catch (err) {
     throw new PiSubscriptionError("rpc_error", { data: { detail: `simulateTransaction: ${errorText(err)}` } });
   }
@@ -449,8 +455,24 @@ async function processSubscriptions(
   // - its validity window (maxTime), so the retry doesn't extend the call.
   const buildAndSimulate = async (retry?: RetryBasis) => {
     const waitUntil = Date.now() + RETRY_LEDGER_WAIT_MS;
+    let seenLedger: number | undefined;
+    // The timeout for a retry's next request: what is left of the wait, capped at the usual request timeout.
+    // Throws once nothing is left. The first attempt's requests get the usual timeout.
+    const requestTimeoutMs = () => {
+      if (!retry) return REQUEST_TIMEOUT_MS;
+      const left = waitUntil - Date.now();
+      if (left <= 0) {
+        const seen = seenLedger === undefined ? "" : ` (still at ledger ${seenLedger})`;
+        throw new PiSubscriptionError("rpc_error", {
+          data: {
+            detail: `The RPC server did not reach ledger ${retry.afterLedger} within ${RETRY_LEDGER_WAIT_MS / 1000} s${seen}`,
+          },
+        });
+      }
+      return Math.min(REQUEST_TIMEOUT_MS, left);
+    };
     for (;;) {
-      let account = await loadAccount(server, keypair.publicKey());
+      let account = await loadAccount(server, keypair.publicKey(), requestTimeoutMs());
       if (retry && BigInt(account.sequenceNumber()) < BigInt(retry.afterSequence)) {
         account = new StellarSdk.Account(keypair.publicKey(), retry.afterSequence);
       }
@@ -460,7 +482,7 @@ async function processSubscriptions(
       }).addOperation(operation);
       const transaction = (retry ? builder.setTimebounds(0, retry.maxTime) : builder.setTimeout(timeoutSecs)).build();
 
-      const simulation = await simulate(server, transaction);
+      const simulation = await simulate(server, transaction, requestTimeoutMs());
       // Without a readable ledger there is no proof the server has reached the failed one: don't send.
       const latestLedger = toLedger(simulation.latestLedger);
       if (retry && latestLedger === undefined) {
@@ -469,14 +491,9 @@ async function processSubscriptions(
         });
       }
       if (retry && latestLedger !== undefined && latestLedger < retry.afterLedger) {
-        if (Date.now() > waitUntil) {
-          throw new PiSubscriptionError("rpc_error", {
-            data: {
-              detail: `The RPC server is still at ledger ${simulation.latestLedger}, before ${retry.afterLedger}`,
-            },
-          });
-        }
-        await sleep(POLL_INTERVAL_MS);
+        seenLedger = latestLedger;
+        // Not past the end of the wait; the next request's requestTimeoutMs() then gives up.
+        await sleep(Math.max(0, Math.min(POLL_INTERVAL_MS, waitUntil - Date.now())));
         continue;
       }
       if (StellarSdk.rpc.Api.isSimulationError(simulation)) {

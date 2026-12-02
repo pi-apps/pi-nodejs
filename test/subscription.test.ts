@@ -729,6 +729,71 @@ describe("Subscription.process", () => {
         assert.equal(err.firstAttempt?.txid, calls.sent[0].hash().toString("hex"));
       });
 
+      it("waits up to 15 s for the RPC server to reach the failed ledger, and not a moment longer", async () => {
+        for (const [elapsed, retried] of [
+          [14_999, true],
+          [15_000, false],
+        ] as const) {
+          // A frozen clock that only moves when the test says so.
+          let now = Date.now();
+          mock.method(Date, "now", () => now);
+          let simulations = 0;
+          let polls = 0;
+          const calls = stubServer({
+            simulate: () => {
+              // Simulation 2 is the retry's first: the server is still one ledger behind, and by the time it
+              // answers the wait has run this long.
+              if (++simulations === 2) now += elapsed;
+              return { ...rawSimulation(), latestLedger: simulations === 2 ? 99 : 100 };
+            },
+            transaction: () => (++polls === 1 ? failedCall("invokeHostFunctionTrapped") : rawSuccess()),
+          });
+          const pending = Subscription.process(merchant.secret(), 7, 0, 20, options);
+          if (retried) {
+            const result = await pending;
+            assert.equal(calls.simulated.length, 3, "simulated again before the wait ran out");
+            assert.equal(calls.sent.length, 2);
+            assert.equal(result.firstAttempt?.txid, calls.sent[0].hash().toString("hex"));
+          } else {
+            const err = await rejectsWith(pending, "rpc_error");
+            assert.equal(calls.ledgerEntries, 2, "no request once the wait has run out");
+            assert.equal(calls.simulated.length, 2);
+            assert.equal(calls.sent.length, 1);
+            assert.equal(err.detail, "The RPC server did not reach ledger 100 within 15 s (still at ledger 99)");
+            assert.equal(err.firstAttempt?.txid, calls.sent[0].hash().toString("hex"));
+          }
+          mock.restoreAll();
+        }
+      });
+
+      it("cuts a request's timeout during the wait to what is left of the 15 s", { timeout: 5000 }, async () => {
+        for (const stuck of ["ledgerEntries", "simulate"] as const) {
+          let now = Date.now();
+          mock.method(Date, "now", () => now);
+          let simulations = 0;
+          const calls = stubServer({
+            // After the retry's first simulation (behind, 14.9 s into the wait) the next request never answers.
+            ledgerEntries: () =>
+              stuck === "ledgerEntries" && calls.ledgerEntries === 3 ? new Promise(() => {}) : accountEntries(),
+            simulate: () => {
+              if (++simulations === 2) now += 14_900;
+              if (stuck === "simulate" && simulations === 3) return new Promise(() => {});
+              return { ...rawSimulation(), latestLedger: simulations === 2 ? 99 : 100 };
+            },
+            transaction: () => failedCall("invokeHostFunctionTrapped"),
+          });
+          const started = performance.now();
+          const err = await rejectsWith(Subscription.process(merchant.secret(), 7, 0, 20, options), "rpc_error");
+          // The 100 ms left (plus the poll pause, also cut to it), not the usual 30 s.
+          assert.ok(performance.now() - started < 2000, `${stuck}: gave up after ${performance.now() - started} ms`);
+          const method = stuck === "ledgerEntries" ? "getLedgerEntries" : "simulateTransaction";
+          assert.match(String(err.detail), new RegExp(`^${method}: .*no answer within 1 s$`));
+          assert.equal(err.firstAttempt?.txid, calls.sent[0].hash().toString("hex"));
+          assert.equal(calls.sent.length, 1);
+          mock.restoreAll();
+        }
+      });
+
       it("doesn't send the retry when its simulation has no readable latestLedger, and names the first attempt", async () => {
         for (const latestLedger of [undefined, null, "100", 100.5, Number.NaN, -1]) {
           let simulations = 0;
