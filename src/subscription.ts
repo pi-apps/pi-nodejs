@@ -76,13 +76,18 @@ const toHttpUrl = (value: unknown): URL | null => {
 const isObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
-// Even parsed JSON can be too deeply nested to stringify. Diagnostic formatting must preserve the original error.
+// An RPC value as text for a diagnostic detail. It must not throw, so the original error is preserved: even parsed
+// JSON can be too deeply nested to stringify (on some engines), and an object can have no usable toString. A huge
+// value is cut short so the detail stays readable.
+const MAX_VALUE_TEXT = 500;
 const valueText = (value: unknown): string => {
+  let text: string;
   try {
-    return JSON.stringify(value) ?? String(value);
+    text = JSON.stringify(value) ?? String(value);
   } catch {
     return "<unreadable value>";
   }
+  return text.length > MAX_VALUE_TEXT ? `${text.slice(0, MAX_VALUE_TEXT)}... (${text.length} characters)` : text;
 };
 
 // The Stellar SDK throws a JSON-RPC error as the plain { code, message } object, not as an Error.

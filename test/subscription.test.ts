@@ -25,8 +25,12 @@ const processResultScVal = (result: { charged: number; failed: number; skipped: 
 const RESULT = { charged: 2, failed: 1, skipped: 3, total: 6 };
 const { xdr } = StellarSdk;
 
-// JSON.parse accepts this depth, even though formatting the parsed value can exhaust the stack.
-const deeplyNestedJson = () => JSON.parse("[".repeat(20_000) + "null" + "]".repeat(20_000));
+// A value JSON.stringify can't format on any engine (as a very deeply nested RPC payload can't on some).
+const unformattable = () => ({
+  toJSON() {
+    throw new RangeError("Maximum call stack size exceeded");
+  },
+});
 
 // Raw RPC answers, in the shapes the Soroban RPC server sends them (what the _-prefixed Server methods return).
 const accountEntries = (sequence = "41") => ({
@@ -802,11 +806,11 @@ describe("Subscription.process", () => {
         assert.deepEqual(err.firstAttempt, { txid: first, detail: "txFailed: invokeHostFunctionTrapped" });
       });
 
-      it("keeps the retry hash when the send error is too deeply nested to format", async () => {
+      it("keeps the retry hash when the send error can't be formatted", async () => {
         const calls = stubServer({
           send: () => {
             if (calls.sent.length === 2) {
-              throw { code: -32603, data: deeplyNestedJson(), toString: null };
+              throw { code: -32603, data: unformattable(), toString: null };
             }
             return { status: "PENDING" };
           },
@@ -823,12 +827,12 @@ describe("Subscription.process", () => {
         assert.deepEqual(calls.polled, [first]);
       });
 
-      it("keeps the retry hash when a successful retry's ledger is too deeply nested to format", async () => {
+      it("keeps the retry hash when a successful retry's ledger can't be formatted", async () => {
         const calls = stubServer({
           transaction: () =>
             calls.sent.length === 1
               ? failedCall("invokeHostFunctionTrapped")
-              : rawSuccess(undefined, deeplyNestedJson()),
+              : rawSuccess(undefined, unformattable()),
         });
         const err = await rejectsWith(
           Subscription.process(merchant.secret(), 7, 0, 20, options),
@@ -837,6 +841,23 @@ describe("Subscription.process", () => {
         const [first, second] = calls.sent.map((tx) => tx.hash().toString("hex"));
         assert.equal(err.txid, second);
         assert.equal(err.detail, "Transaction ledger: <unreadable value>");
+        assert.deepEqual(err.firstAttempt, { txid: first, detail: "txFailed: invokeHostFunctionTrapped" });
+      });
+
+      it("shortens a huge unreadable value in the detail, and keeps the retry hash", async () => {
+        const huge = Array.from({ length: 20_000 }, (_, i) => i);
+        const calls = stubServer({
+          transaction: () =>
+            calls.sent.length === 1 ? failedCall("invokeHostFunctionTrapped") : rawSuccess(undefined, huge),
+        });
+        const err = await rejectsWith(
+          Subscription.process(merchant.secret(), 7, 0, 20, options),
+          "unexpected_response"
+        );
+        const [first, second] = calls.sent.map((tx) => tx.hash().toString("hex"));
+        assert.equal(err.txid, second);
+        const full = JSON.stringify(huge);
+        assert.equal(err.detail, `Transaction ledger: ${full.slice(0, 500)}... (${full.length} characters)`);
         assert.deepEqual(err.firstAttempt, { txid: first, detail: "txFailed: invokeHostFunctionTrapped" });
       });
 
