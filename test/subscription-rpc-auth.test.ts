@@ -1,0 +1,238 @@
+import { after, before, beforeEach, describe, it } from "node:test";
+import assert from "node:assert/strict";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+import * as StellarSdk from "@stellar/stellar-sdk";
+import { SmartContract } from "../src/subscription.js";
+import { PiSubscriptionError } from "../src/PiSubscriptionError.js";
+
+// Subscription.process against a local Soroban RPC stub that requires HTTP Basic authentication, with the
+// credentials given in rpcUrl (https://user:pass@host/...). They must reach the server as an Authorization header,
+// never as part of the request URL, and never appear in an error.
+
+const { xdr } = StellarSdk;
+const merchant = StellarSdk.Keypair.random();
+const CONTRACT = StellarSdk.StrKey.encodeContract(Buffer.alloc(32, 3));
+const RESULT = { charged: 1, failed: 0, skipped: 2, total: 3 };
+// Synthetic credentials. The password has characters that must be percent-encoded in a URL.
+const USER = "rpc-user";
+const PASSWORD = "s3cr:et@/pw";
+const EXPECTED_AUTH = `Basic ${Buffer.from(`${USER}:${PASSWORD}`).toString("base64")}`;
+
+const processResultScVal = () =>
+  StellarSdk.nativeToScVal(RESULT, {
+    type: {
+      charged: ["symbol", "u32"],
+      failed: ["symbol", "u32"],
+      skipped: ["symbol", "u32"],
+      total: ["symbol", "u32"],
+    },
+  });
+
+const accountEntryXdr = () =>
+  xdr.LedgerEntryData.account(
+    new xdr.AccountEntry({
+      accountId: merchant.xdrAccountId(),
+      balance: xdr.Int64.fromString("1000000000"),
+      seqNum: xdr.Int64.fromString("10"),
+      numSubEntries: 0,
+      inflationDest: null,
+      flags: 0,
+      homeDomain: "",
+      thresholds: Buffer.from([1, 0, 0, 0]),
+      signers: [],
+      ext: new xdr.AccountEntryExt(0),
+    })
+  ).toXDR("base64");
+
+const resultMetaXdr = () =>
+  new xdr.TransactionMeta(
+    3,
+    new xdr.TransactionMetaV3({
+      ext: new xdr.ExtensionPoint(0),
+      txChangesBefore: [],
+      operations: [],
+      txChangesAfter: [],
+      sorobanMeta: new xdr.SorobanTransactionMeta({
+        ext: new xdr.SorobanTransactionMetaExt(0),
+        events: [],
+        returnValue: processResultScVal(),
+        diagnosticEvents: [],
+      }),
+    })
+  ).toXDR("base64");
+
+type Request = { method: string; url: string; authorization: string | undefined; params: Record<string, unknown> };
+
+let server: http.Server;
+let port: number;
+let requests: Request[];
+let failSimulation: boolean;
+
+const reply = (request: Request): Record<string, unknown> => {
+  switch (request.method) {
+    case "getLedgerEntries":
+      return { result: { latestLedger: 100, entries: [{ key: request.params.keys, xdr: accountEntryXdr() }] } };
+    case "simulateTransaction":
+      if (failSimulation) return { error: { code: -32603, message: "internal error" } };
+      return {
+        result: {
+          latestLedger: 100,
+          minResourceFee: "1000",
+          transactionData: new StellarSdk.SorobanDataBuilder().build().toXDR("base64"),
+          results: [{ auth: [], xdr: processResultScVal().toXDR("base64") }],
+        },
+      };
+    case "sendTransaction":
+      return { result: { status: "PENDING", hash: "0".repeat(64), latestLedger: 100 } };
+    case "getTransaction":
+      return { result: { status: "SUCCESS", latestLedger: 101, ledger: 101, resultMetaXdr: resultMetaXdr() } };
+    default:
+      return { error: { code: -32601, message: `method not found: ${request.method}` } };
+  }
+};
+
+before(async () => {
+  server = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (chunk) => (body += chunk));
+    req.on("end", () => {
+      const rpc = JSON.parse(body) as { id: unknown; method: string; params: Record<string, unknown> };
+      const request = {
+        method: rpc.method,
+        url: req.url ?? "",
+        authorization: req.headers.authorization,
+        params: rpc.params,
+      };
+      requests.push(request);
+      if (request.authorization !== EXPECTED_AUTH) {
+        res.writeHead(401, { "Content-Type": "text/plain", "WWW-Authenticate": 'Basic realm="rpc"' });
+        res.end("unauthorized");
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, ...reply(request) }));
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  port = (server.address() as AddressInfo).port;
+});
+
+after(async () => {
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+});
+
+beforeEach(() => {
+  requests = [];
+  failSimulation = false;
+});
+
+const authUrl = (user = USER, password = PASSWORD, path = "/soroban/rpc") =>
+  `http://${encodeURIComponent(user)}:${encodeURIComponent(password)}@127.0.0.1:${port}${path}`;
+const options = (rpcUrl = authUrl()) => ({ rpcUrl, networkPassphrase: "Pi Testnet", contractAddress: CONTRACT });
+
+// Neither the raw nor the percent-encoded credentials may appear anywhere in the error.
+const assertNoCredentials = (err: PiSubscriptionError) => {
+  const text = [err.message, err.detail ?? "", JSON.stringify(err), String(err.stack)].join("\n");
+  for (const secret of [PASSWORD, encodeURIComponent(PASSWORD), `${USER}:`]) {
+    assert.ok(!text.includes(secret), `error contains ${secret}: ${text}`);
+  }
+};
+
+const assertCredentialsInHeaderOnly = () => {
+  assert.ok(requests.length > 0);
+  for (const request of requests) {
+    assert.equal(request.authorization, EXPECTED_AUTH);
+    assert.equal(request.url, "/soroban/rpc");
+    assert.ok(!request.url.includes(USER));
+  }
+};
+
+describe("Subscription.process with credentials in rpcUrl", () => {
+  it("simulate mode sends them as Basic auth", async () => {
+    const result = await SmartContract.Subscription.process(merchant.secret(), 7, 0, 20, {
+      ...options(),
+      mode: "simulate",
+    });
+
+    assert.deepEqual(result, RESULT);
+    assert.deepEqual(
+      requests.map((r) => r.method),
+      ["getLedgerEntries", "simulateTransaction"]
+    );
+    assertCredentialsInHeaderOnly();
+  });
+
+  it("submit mode sends them as Basic auth on every request", async () => {
+    const outcome = await SmartContract.Subscription.process(merchant.secret(), 7, 0, 20, options());
+
+    assert.deepEqual(outcome.result, RESULT);
+    assert.equal(outcome.ledger, 101);
+    assert.deepEqual(
+      requests.map((r) => r.method),
+      ["getLedgerEntries", "simulateTransaction", "sendTransaction", "getTransaction"]
+    );
+    assertCredentialsInHeaderOnly();
+  });
+
+  it("keeps the credentials out of an RPC error", async () => {
+    failSimulation = true;
+
+    await assert.rejects(SmartContract.Subscription.process(merchant.secret(), 7, 0, 20, options()), (err: unknown) => {
+      assert.ok(err instanceof PiSubscriptionError);
+      assert.equal(err.code, "rpc_error");
+      assert.match(err.detail ?? "", /simulateTransaction: .*internal error/);
+      assertNoCredentials(err);
+      return true;
+    });
+    assertCredentialsInHeaderOnly();
+  });
+
+  it("keeps wrong credentials out of the error the server's refusal causes", async () => {
+    await assert.rejects(
+      SmartContract.Subscription.process(merchant.secret(), 7, 0, 20, options(authUrl(USER, `${PASSWORD}x`))),
+      (err: unknown) => {
+        assert.ok(err instanceof PiSubscriptionError);
+        assert.equal(err.code, "rpc_error");
+        assertNoCredentials(err);
+        return true;
+      }
+    );
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].url, "/soroban/rpc");
+  });
+
+  it("keeps an unreachable server's URL credentials out of the error", async () => {
+    const closed = http.createServer();
+    await new Promise<void>((resolve) => closed.listen(0, "127.0.0.1", resolve));
+    const closedPort = (closed.address() as AddressInfo).port;
+    await new Promise<void>((resolve) => closed.close(() => resolve()));
+    const url = `http://${USER}:${encodeURIComponent(PASSWORD)}@127.0.0.1:${closedPort}/`;
+
+    await assert.rejects(
+      SmartContract.Subscription.process(merchant.secret(), 7, 0, 20, options(url)),
+      (err: unknown) => {
+        assert.ok(err instanceof PiSubscriptionError);
+        assert.equal(err.code, "rpc_error");
+        assertNoCredentials(err);
+        return true;
+      }
+    );
+  });
+
+  it("rejects invalid percent-encoding in the credentials as invalid_options without echoing them", async () => {
+    const url = `http://${USER}:bad%zzpw@127.0.0.1:${port}/`;
+
+    await assert.rejects(
+      SmartContract.Subscription.process(merchant.secret(), 7, 0, 20, options(url)),
+      (err: unknown) => {
+        assert.ok(err instanceof PiSubscriptionError);
+        assert.equal(err.code, "invalid_options");
+        const text = [err.message, err.detail ?? "", JSON.stringify(err)].join("\n");
+        assert.ok(!text.includes("bad%zzpw") && !text.includes(USER), text);
+        return true;
+      }
+    );
+    assert.equal(requests.length, 0);
+  });
+});

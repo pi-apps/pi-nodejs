@@ -54,18 +54,43 @@ const toHttpUrl = (value: unknown): URL | null => {
   }
 };
 
+// Splits the credentials off a URL (http://user:pass@host/...). The fetch transport of the Stellar SDK refuses a URL
+// that carries them, so they're sent as an HTTP Basic Authorization header instead. Null when they aren't valid
+// percent-encoding.
+const splitCredentials = (url: URL): { url: URL; headers?: Record<string, string> } | null => {
+  if (url.username === "" && url.password === "") return { url };
+  let credentials: string;
+  try {
+    credentials = `${decodeURIComponent(url.username)}:${decodeURIComponent(url.password)}`;
+  } catch {
+    return null;
+  }
+  const bare = new URL(url.href);
+  bare.username = "";
+  bare.password = "";
+  return { url: bare, headers: { Authorization: `Basic ${Buffer.from(credentials, "utf8").toString("base64")}` } };
+};
+
+// Removes the credentials from any URL in a message, so they can't reach an error's detail.
+const redactUrlCredentials = (text: string): string => text.replace(/([a-z][a-z\d+.-]*:\/\/)[^\s/?#]*@/gi, "$1");
+
 const isObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
 // The Stellar SDK throws a JSON-RPC error as the plain { code, message } object, not as an Error.
+// Any URL credentials in it are removed.
 const errorText = (err: unknown): string => {
-  if (err instanceof Error) return err.message;
-  if (isObject(err) && typeof err.message === "string") return err.message;
-  try {
-    return JSON.stringify(err) ?? String(err);
-  } catch {
-    return String(err);
+  let text: string;
+  if (err instanceof Error) text = err.message;
+  else if (isObject(err) && typeof err.message === "string") text = err.message;
+  else {
+    try {
+      text = JSON.stringify(err) ?? String(err);
+    } catch {
+      text = String(err);
+    }
   }
+  return redactUrlCredentials(text);
 };
 
 // txid is set once the transaction has been sent, so an unreadable result still says which transaction it was.
@@ -325,8 +350,15 @@ async function processSubscriptions(
     throw new PiSubscriptionError("invalid_timeout");
   }
 
-  const rpcUrl = toHttpUrl(options.rpcUrl ?? DEFAULT_RPC_URL);
-  if (!rpcUrl) throw new PiSubscriptionError("invalid_rpc_url");
+  const rpcUrlWithCredentials = toHttpUrl(options.rpcUrl ?? DEFAULT_RPC_URL);
+  if (!rpcUrlWithCredentials) throw new PiSubscriptionError("invalid_rpc_url");
+  const rpcEndpoint = splitCredentials(rpcUrlWithCredentials);
+  if (!rpcEndpoint) {
+    throw new PiSubscriptionError("invalid_options", {
+      data: { detail: "The credentials in rpcUrl are not valid percent-encoding." },
+    });
+  }
+  const rpcUrl = rpcEndpoint.url;
   const networkPassphrase = options.networkPassphrase ?? DEFAULT_NETWORK_PASSPHRASE;
   if (typeof networkPassphrase !== "string" || networkPassphrase === "") {
     throw new PiSubscriptionError("invalid_network_passphrase");
@@ -337,7 +369,10 @@ async function processSubscriptions(
   }
 
   const keypair = StellarSdk.Keypair.fromSecret(merchantSecret);
-  const server = new StellarSdk.rpc.Server(rpcUrl.href, { allowHttp: rpcUrl.protocol === "http:" });
+  const server = new StellarSdk.rpc.Server(rpcUrl.href, {
+    allowHttp: rpcUrl.protocol === "http:",
+    headers: rpcEndpoint.headers,
+  });
   const account = await loadAccount(server, keypair.publicKey());
 
   const operation = new StellarSdk.Contract(contractAddress).call(
