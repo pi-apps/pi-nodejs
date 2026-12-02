@@ -451,7 +451,10 @@ describe("Subscription.process", () => {
         [{ status: "ERROR", errorResultXdr: transactionResultXdr(xdr.TransactionResultResult.txBadSeq()) }, "txBadSeq"],
         [{ status: "ERROR", errorResultXdr: "!!! not base64" }, "ERROR"],
       ] as const) {
-        const calls = stubServer({ send: () => answer });
+        // The rejection names the transaction just sent (in any letter case).
+        const calls = stubServer({
+          send: (tx: StellarSdk.Transaction) => ({ ...answer, hash: tx.hash().toString("hex").toUpperCase() }),
+        });
         const err = await rejectsWith(
           Subscription.process(merchant.secret(), 7, 0, 20, options),
           "transaction_rejected"
@@ -461,6 +464,43 @@ describe("Subscription.process", () => {
         assert.equal(calls.polled.length, 0);
         mock.restoreAll();
       }
+    });
+
+    it("polls for a rejected transaction when the rejection names another hash or none, since it may still land", async () => {
+      const otherHash = "ab".repeat(32);
+      for (const status of ["ERROR", "TRY_AGAIN_LATER"]) {
+        for (const hash of [otherHash, undefined, 42]) {
+          const calls = stubServer({
+            send: () => ({
+              status,
+              hash,
+              errorResultXdr: transactionResultXdr(xdr.TransactionResultResult.txBadSeq()),
+            }),
+          });
+          const result = await Subscription.process(merchant.secret(), 7, 0, 20, options);
+          const txid = calls.sent[0].hash().toString("hex");
+          assert.equal(result.txid, txid, `${status} ${String(hash)}`);
+          assert.deepEqual(result.result, RESULT);
+          assert.deepEqual(calls.polled, [txid]);
+          mock.restoreAll();
+        }
+      }
+    });
+
+    it("reports a rejection for another hash as transaction_not_confirmed when the sent transaction isn't found", async () => {
+      const calls = stubServer({
+        send: () => ({ status: "ERROR", hash: "ab".repeat(32), errorResultXdr: "!!! not base64" }),
+        transaction: expireAfterFirstPoll(),
+      });
+      const err = await rejectsWith(
+        Subscription.process(merchant.secret(), 7, 0, 20, options),
+        "transaction_not_confirmed"
+      );
+      const txid = calls.sent[0].hash().toString("hex");
+      assert.equal(err.txid, txid);
+      assert.equal(err.detail, "NOT_FOUND");
+      assert.deepEqual(calls.polled, [txid]);
+      assert.equal(calls.sent.length, 1);
     });
 
     it("polls for a send status it doesn't know, since the transaction may still land", async () => {
@@ -1154,6 +1194,57 @@ describe("Subscription.process", () => {
         assert.deepEqual(err.firstAttempt, { txid: first, detail: "txFailed: invokeHostFunctionTrapped" });
         assert.equal(err.detail, "TRY_AGAIN_LATER");
         assert.match(err.message, new RegExp(`retried once: the first attempt, ${first}, failed with`));
+      });
+
+      it("polls for the retry when its rejection names the first attempt's hash, since the retry may still land", async () => {
+        const calls = stubServer({
+          send: (tx: StellarSdk.Transaction) =>
+            calls.sent.length === 1
+              ? { status: "PENDING", hash: tx.hash().toString("hex"), latestLedger: 100 }
+              : {
+                  status: "ERROR",
+                  hash: calls.sent[0].hash().toString("hex"),
+                  errorResultXdr: transactionResultXdr(xdr.TransactionResultResult.txBadSeq()),
+                },
+          transaction: (hash: string) =>
+            hash === calls.sent[0].hash().toString("hex") ? failedCall("invokeHostFunctionTrapped") : rawSuccess(),
+        });
+        const result = await Subscription.process(merchant.secret(), 7, 0, 20, options);
+        const [first, second] = calls.sent.map((tx) => tx.hash().toString("hex"));
+        assert.equal(result.txid, second);
+        assert.deepEqual(result.result, RESULT);
+        assert.deepEqual(result.firstAttempt, { txid: first, detail: "txFailed: invokeHostFunctionTrapped" });
+        assert.deepEqual(calls.polled, [first, second]);
+      });
+
+      it("reports a retry rejected under another hash or none as transaction_not_confirmed when it isn't found", async () => {
+        for (const otherHash of ["first", undefined]) {
+          let polls = 0;
+          const expire = expireAfterFirstPoll();
+          const calls = stubServer({
+            send: (tx: StellarSdk.Transaction) =>
+              calls.sent.length === 1
+                ? { status: "PENDING", hash: tx.hash().toString("hex"), latestLedger: 100 }
+                : {
+                    status: "TRY_AGAIN_LATER",
+                    hash: otherHash && calls.sent[0].hash().toString("hex"),
+                    latestLedger: 100,
+                  },
+            transaction: () => (++polls === 1 ? failedCall("invokeHostFunctionTrapped") : expire()),
+          });
+          const err = await rejectsWith(
+            Subscription.process(merchant.secret(), 7, 0, 20, options),
+            "transaction_not_confirmed"
+          );
+          const [first, second] = calls.sent.map((tx) => tx.hash().toString("hex"));
+          assert.equal(err.txid, second, String(otherHash));
+          assert.equal(err.detail, "NOT_FOUND");
+          assert.deepEqual(err.firstAttempt, { txid: first, detail: "txFailed: invokeHostFunctionTrapped" });
+          assert.match(err.message, new RegExp(`retried once: the first attempt, ${first}, failed with`));
+          assert.deepEqual(calls.polled, [first, second]);
+          assert.equal(calls.sent.length, 2);
+          mock.restoreAll();
+        }
       });
 
       it("isn't retried when a new simulation can't help, and names the contract call's result code", async () => {

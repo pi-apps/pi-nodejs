@@ -256,9 +256,11 @@ const send = async (server: StellarSdk.rpc.Server, transaction: StellarSdk.Trans
       data: { txid, detail: "sendTransaction: no result" },
     });
   }
-  // Only these two mean the transaction was not accepted. Anything else (PENDING, DUPLICATE, or a status this
-  // SDK doesn't know) may still land, so it's polled for.
-  if (raw.status === "ERROR" || raw.status === "TRY_AGAIN_LATER") {
+  // Only these two mean the transaction was not accepted, and only when they name it: a rejection under another
+  // hash (e.g. the first attempt's) or none says nothing about this one. Anything else (PENDING, DUPLICATE, a status
+  // this SDK doesn't know, or a rejection that doesn't name this transaction) may still land, so it's polled for.
+  const namesThis = typeof raw.hash === "string" && raw.hash.toLowerCase() === txid;
+  if ((raw.status === "ERROR" || raw.status === "TRY_AGAIN_LATER") && namesThis) {
     throw new PiSubscriptionError("transaction_rejected", {
       data: { txid, detail: resultCode(raw.errorResultXdr) ?? String(raw.status) },
     });
