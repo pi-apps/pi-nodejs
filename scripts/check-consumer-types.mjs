@@ -1,7 +1,5 @@
-// Packs the current build and type-checks a tiny app against it in each common TypeScript setup,
-// with skipLibCheck off and on. Run after `yarn clean && yarn build`, as a publish does, so stale files in dist/ can't hide a
-// broken build (`yarn check:consumers` does all three).
-// Each app also assigns a PiNetwork to a number under @ts-expect-error, so it fails if the types come through as `any`.
+// Checks the installed tarball with Node.js and TypeScript. Run after `yarn clean && yarn build`, as a publish does,
+// so stale files in dist/ can't hide a broken build (`yarn check:consumers` does all three).
 import { execFileSync } from "child_process";
 import fs from "fs";
 import os from "os";
@@ -34,29 +32,62 @@ fs.writeFileSync(
 );
 npm(["install", "--no-audit", "--no-fund", "--ignore-scripts", "--loglevel=error"], tmp);
 
-const source = `import PiNetwork, { PiPaymentError, PiSubscriptionError } from "pi-backend";
+const importBindings = 'import PiNetwork, { PiPaymentError, PiSubscriptionError, SmartContract } from "pi-backend";';
+const requireBindings = 'const { default: PiNetwork, PiPaymentError, PiSubscriptionError, SmartContract }';
+const typeChecks = `
 const pi = new PiNetwork("api-key", "wallet-seed");
-// @ts-expect-error a PiNetwork is not a number; this line only compiles if the types are missing
-const wrong: number = pi;
-export { wrong, PiPaymentError, PiSubscriptionError };
+// @ts-expect-error this directive becomes unused if the declaration loses its type
+const invalidPi: number = pi;
+async function checkPayments() {
+  const payment = await pi.getPayment("payment-id");
+  const amount: number = payment.amount;
+  // @ts-expect-error the payment's amount is a number
+  const invalidAmount: string = payment.amount;
+  await SmartContract.Subscription.process("wallet-seed", 1, 0, 1, { mode: "simulate" });
+  // @ts-expect-error the mode is restricted by the subscription declarations
+  await SmartContract.Subscription.process("wallet-seed", 1, 0, 1, { mode: "invalid" });
+}
 `;
 
 const setups = [
   { name: "cjs-node10", type: "commonjs", module: "commonjs", moduleResolution: "node10" },
   { name: "cjs-node16", type: "commonjs", module: "node16", moduleResolution: "node16" },
   { name: "cjs-nodenext", type: "commonjs", module: "nodenext", moduleResolution: "nodenext" },
+  { name: "cjs-bundler", type: "commonjs", module: "preserve", moduleResolution: "bundler", useRequire: true },
   { name: "esm-node16", type: "module", module: "node16", moduleResolution: "node16" },
   { name: "esm-nodenext", type: "module", module: "nodenext", moduleResolution: "nodenext" },
   { name: "esm-bundler", type: "module", module: "esnext", moduleResolution: "bundler" },
 ];
 
 let failed = 0;
+for (const [type, bindings, resolved, extension] of [
+  ["commonjs", `${requireBindings} = require("pi-backend");`, 'require.resolve("pi-backend")', ".cjs"],
+  ["module", importBindings, 'import.meta.resolve("pi-backend")', ".js"],
+]) {
+  const source = `${bindings}
+if (!${resolved}.endsWith(${JSON.stringify(extension)})) throw new Error("Unexpected entry point");
+for (const exported of [PiNetwork, PiPaymentError, PiSubscriptionError, SmartContract.Subscription.process]) {
+  if (typeof exported !== "function") throw new Error("Expected a function export");
+}
+`;
+  try {
+    run(process.execPath, [`--input-type=${type}`, "-e", source], tmp);
+    console.log(`ok    runtime-${type}`);
+  } catch (error) {
+    failed++;
+    console.log(`FAIL  runtime-${type}\n${error.stdout}${error.stderr}`);
+  }
+}
+
 for (const setup of setups) {
   for (const skipLibCheck of [false, true]) {
     const dir = path.join(tmp, `${setup.name}-skipLibCheck-${skipLibCheck}`);
     fs.mkdirSync(dir);
     fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ type: setup.type }));
-    fs.writeFileSync(path.join(dir, "index.ts"), source);
+    const bindings = setup.useRequire
+      ? `import PiBackend = require("pi-backend");\n${requireBindings} = PiBackend;`
+      : importBindings;
+    fs.writeFileSync(path.join(dir, "index.ts"), `${bindings}\n${typeChecks}`);
     fs.writeFileSync(
       path.join(dir, "tsconfig.json"),
       JSON.stringify({
@@ -83,8 +114,8 @@ for (const setup of setups) {
 }
 
 if (failed) {
-  console.log(`\n${failed} setup(s) failed. Apps kept in ${tmp}`);
+  console.log(`\n${failed} check(s) failed. Apps kept in ${tmp}`);
   process.exit(1);
 }
 fs.rmSync(tmp, { recursive: true, force: true });
-console.log(`\nAll ${setups.length * 2} setups type-check against ${packed.filename}.`);
+console.log(`\nBoth Node.js entry points load and all ${setups.length * 2} setups type-check against ${packed.filename}.`);
