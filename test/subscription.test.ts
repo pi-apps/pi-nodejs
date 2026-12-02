@@ -452,6 +452,9 @@ describe("Subscription.process", () => {
       );
       assert.equal(err.txid, calls.sent[0].hash().toString("hex"));
       assert.equal(err.detail, "NOT_FOUND");
+      // The first transaction may still land: never send another one.
+      assert.equal(calls.sent.length, 1);
+      assert.equal(err.firstAttempt, undefined);
     });
 
     it("retries a failed getTransaction instead of giving up", async () => {
@@ -553,13 +556,16 @@ describe("Subscription.process", () => {
       });
 
       it("rejects a retry option that isn't a boolean, before sending anything", async () => {
-        const calls = stubServer();
-        const err = await rejectsWith(
-          Subscription.process(merchant.secret(), 7, 0, 20, { ...options, retry: "no" as unknown as boolean }),
-          "invalid_options"
-        );
-        assert.equal(err.detail, "retry must be true or false");
-        assert.equal(calls.simulated.length, 0);
+        for (const retry of ["no", null, 1, {}] as unknown as boolean[]) {
+          const calls = stubServer();
+          const err = await rejectsWith(
+            Subscription.process(merchant.secret(), 7, 0, 20, { ...options, retry }),
+            "invalid_options"
+          );
+          assert.equal(err.detail, "retry must be true or false", String(retry));
+          assert.equal(calls.simulated.length, 0, String(retry));
+          mock.restoreAll();
+        }
       });
 
       it("names both transactions when the retry is sent but its outcome isn't known", async () => {

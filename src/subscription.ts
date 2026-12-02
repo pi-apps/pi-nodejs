@@ -21,9 +21,9 @@ const U64_MAX = BigInt("18446744073709551615");
 const SEQUENCE_MAX = BigInt("9223372036854775806");
 const TIMEOUT_MAX = 0xffffffff;
 const POLL_INTERVAL_MS = 1000;
-// A retry shares the first attempt's validity window, so the whole call still ends within timeoutSecs plus a few
-// seconds. It's only tried while this much of the window is left: enough for its RPC requests and inclusion. This is
-// checked before the retry starts and again right before it is sent (after any wait for the RPC server).
+// A retry shares the first attempt's validity window, so it doesn't make the call take longer. It's only tried while
+// this much of the window is left: enough for its RPC requests and inclusion. This is checked before the retry starts
+// and again right before it is sent (after any wait for the RPC server).
 const MIN_RETRY_WINDOW_SECS = 90;
 // How long a retry waits for an RPC server that hasn't reached the failed transaction's ledger yet. Simulating
 // before then would simulate the state the first attempt failed on. It bounds the retry's whole reload-and-simulate
@@ -419,7 +419,8 @@ async function processSubscriptions(
   if (typeof options !== "object" || Array.isArray(options)) throw new PiSubscriptionError("invalid_options");
   const mode = options.mode ?? "submit";
   if (mode !== "simulate" && mode !== "submit") throw new PiSubscriptionError("invalid_mode");
-  const retryEnabled = options.retry ?? true;
+  // Default only when omitted: null and other non-booleans are invalid (?? would turn null into the default).
+  const retryEnabled = options.retry === undefined ? true : options.retry;
   if (typeof retryEnabled !== "boolean") {
     throw new PiSubscriptionError("invalid_options", { data: { detail: "retry must be true or false" } });
   }
