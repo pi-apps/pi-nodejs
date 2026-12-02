@@ -1,5 +1,6 @@
 // Packs the current build and type-checks a tiny app against it in each common TypeScript setup,
-// with skipLibCheck off and on. Run after `yarn build` (`yarn check:consumers` does both).
+// with skipLibCheck off and on. Run after `yarn clean && yarn build`, as a publish does, so stale files in dist/ can't hide a
+// broken build (`yarn check:consumers` does all three).
 // Each app also assigns a PiNetwork to a number under @ts-expect-error, so it fails if the types come through as `any`.
 import { execFileSync } from "child_process";
 import fs from "fs";
