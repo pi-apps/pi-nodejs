@@ -4,7 +4,7 @@
 
 A new major version. Projects on 0.1.x are not affected: their `^0.1.3` range never resolves to 1.x, and 0.1.3 stays published. See "Upgrading from 0.1.x to 1.x" in the README.
 
-Published under the npm `next` tag (`npm install pi-backend@next`). The default `latest` tag stays on 0.1.3 until 1.x is announced as the new default.
+Planned for the npm `next` tag (`npm install pi-backend@next` after release). The default `latest` tag stays on 0.1.3 until 1.x is announced as the new default.
 
 ### Added
 

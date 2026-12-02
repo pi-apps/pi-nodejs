@@ -21,7 +21,7 @@ Full list: [CHANGELOG.md](./CHANGELOG.md).
 
 You need **Node.js 22.12 or later** (check with `node -v`).
 
-1.x is published under npm's `next` tag while it's new, so install it by that tag:
+Once 1.0.0 is published under npm's `next` tag, install it with the commands below. Before publication, [build and install a local tarball](#working-on-this-package).
 
 ```shell
 npm install pi-backend@next
@@ -164,7 +164,7 @@ Use the full path that `which node` prints, and keep the secrets in the app's `.
 
 | Version | npm tag | Node.js | What it includes | Install | Docs |
 | --- | --- | --- | --- | --- | --- |
-| **1.x** | `next` | 22.12 or later | A2U payments, server-side subscription processing | `npm install pi-backend@next` | this README |
+| **1.x** | `next` at release | 22.12 or later | A2U payments, server-side subscription processing | `npm install pi-backend@next` after release | this README |
 | **0.1.x** | `latest` (the default) | older versions supported | A2U payments | `npm install pi-backend` | [0.1.3 README](https://github.com/pi-apps/pi-nodejs/tree/0.1.3) |
 
 **Already using 0.1.x? Nothing changes for you.** npm saved your dependency as `"pi-backend": "^0.1.3"`, and that range never resolves to 1.x, so `npm install`, `npm ci` and `npm update` keep you on 0.1.3. Version 0.1.3 stays published, and stays the default for `npm install pi-backend` until 1.x is announced as the new default. Even then, a `^0.1.3` range keeps you on 0.1.x. Upgrade only when you want the new features.
@@ -172,7 +172,7 @@ Use the full path that `which node` prints, and keep the secrets in the app's `.
 ## Upgrading from 0.1.x to 1.x
 
 1. **Use Node.js 22.12 or later.** 1.x depends on `@stellar/stellar-sdk` 16, which needs Node.js 22 or later. Its CommonJS build loads ES-module-only dependencies with `require()`, which Node.js 22 enables by default from 22.12. Apps that must stay on an older Node.js can use 0.1.x.
-2. **Install 1.x:** `npm install pi-backend@next` (or `yarn add pi-backend@next`). This replaces `"^0.1.3"` with `"^1.0.0"` in your `package.json`.
+2. **Install 1.x after release:** `npm install pi-backend@next` (or `yarn add pi-backend@next`). This replaces `"^0.1.3"` with `"^1.0.0"` in your `package.json`.
 3. **Loading the package:** TypeScript and CommonJS code loads it as before. In plain Node.js ES modules, the default import is now the `PiNetwork` class itself (0.1.x was CommonJS only and gave the whole exports object there), so drop any `.default` you added as a workaround:
    ```javascript
    import PiNetwork from "pi-backend";                // ES modules / TypeScript
