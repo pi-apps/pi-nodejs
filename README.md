@@ -12,7 +12,7 @@
 - **Subscription processing:** `SmartContract.Subscription.process` collects due renewals from your server. [How to use it](#3-collect-subscription-renewals).
 - **Clear errors:** payment methods throw `PiPaymentError` and subscription processing throws `PiSubscriptionError`, each with a `code`.
 - **ES modules and CommonJS:** both `import` and `require()` work.
-- **Up-to-date dependencies:** `@stellar/stellar-sdk` 16 and current `axios`. `npm audit` reported no vulnerabilities at release time.
+- **Updated dependencies:** `@stellar/stellar-sdk` 16 replaces `toml` with `smol-toml`, and Pi Platform API requests use `axios` 1.21.1 or later.
 - **Breaking:** needs **Node.js 22.12 or later**, and the constructor no longer takes a third `options` argument. See [Upgrading from 0.1.x](#upgrading-from-01x-to-1x).
 
 Full list: [CHANGELOG.md](./CHANGELOG.md).
@@ -73,7 +73,7 @@ import PiNetwork from "pi-backend";
 
 const pi = new PiNetwork(process.env.PI_API_KEY, process.env.PI_WALLET_SEED);
 
-// 1. Create the payment. Save paymentId in your database right away, so you never pay the same user twice.
+// 1. Create the payment. Save paymentId against the payout in your database before submitting it.
 const paymentId = await pi.createPayment({
   amount: 0.01,
   memo: "Reward for completing the tutorial", // shown to the user
@@ -89,7 +89,7 @@ const payment = await pi.completePayment(paymentId, txid);
 console.log(payment.status.developer_completed); // true
 ```
 
-That's it: the user sees the Pi in their wallet. If `createPayment` says you have an ongoing payment, see [Troubleshooting](#troubleshooting).
+Use your payout record to prevent duplicate payments. If the flow stops after creation, recover the existing payment before trying again. If it stops during submission, the transaction may already be on chain. Follow the [incomplete payment steps](#getincompleteserverpayments) before submitting again.
 
 ## 3. Collect subscription renewals
 
@@ -134,8 +134,7 @@ for (let offset = 0; offset < total; offset += BATCH) {
     if (!(err instanceof PiSubscriptionError)) throw err;
     process.exitCode = 1; // so cron or your monitoring sees the failure
     console.error(`[${offset}, ${offset + BATCH}) ${err.code}: ${err.message}`, err.detail ?? "", err.txid ?? "");
-    // Sent, but the outcome is unknown: stop this run instead of sending more. The next run collects whatever
-    // is still due. Any other error means this batch didn't run, so go on to the next one.
+    // Stop if the transaction may have succeeded. Otherwise, continue to the next batch.
     if (err.code === "transaction_not_confirmed" || (err.code === "unexpected_response" && err.txid)) break;
   }
 }
@@ -145,7 +144,7 @@ for (let offset = 0; offset < total; offset += BATCH) {
 - **failed:** the contract couldn't charge (low balance, used-up allowance, or more than one period late) and turned that subscription's auto-renew off.
 - **skipped:** not due yet, or not auto-renewing.
 
-Running it again is safe, even after a batch whose outcome was unknown. Each call uses the merchant account's next sequence number, so while an earlier transaction is still pending, a new one gets the same number and only one of the two can land. Once one has landed, the contract only charges subscriptions that are still due, so nothing is charged twice. The worst case is one extra transaction fee. Look up a logged txid only to find out what happened to that batch, or if the same error keeps coming back.
+The next scheduled run collects renewals that are still due. Transactions built with the same merchant account sequence cannot both execute successfully, and the contract only charges subscriptions whose renewal is due. Additional transactions can incur fees. Use the logged `txid` to check the outcome of an earlier attempt.
 
 ### Step 3: run it on a schedule
 
@@ -155,9 +154,7 @@ Save the code above as a script (for example `process-subscriptions.mjs`) and ru
 0 * * * * cd /path/to/your/app && /full/path/to/node --env-file=.env process-subscriptions.mjs >> "$HOME/process-subscriptions.log" 2>&1
 ```
 
-Cron doesn't load your shell's `PATH` or variables, so use the full path that `which node` prints, and keep the secrets in the app's `.env` file. The script exits with status 1 when a batch failed.
-
-For a complete scheduled job (Docker or crontab, with logs and exit codes), see the [Pi Demo App](https://github.com/pi-apps/demo).
+Use the full path that `which node` prints, and keep the secrets in the app's `.env` file. The script exits with status 1 when a call throws. Check the logged `failed` count for individual charges that failed inside a successful transaction. Configure your scheduler so runs for the same merchant wallet do not overlap.
 
 **Costs:** the merchant wallet pays each transaction's fee, about 0.01 to 0.02 Pi per batch on Pi Testnet, so keep it funded.
 
@@ -174,7 +171,7 @@ For a complete scheduled job (Docker or crontab, with logs and exit codes), see 
 
 ## Upgrading from 0.1.x to 1.x
 
-1. **Use Node.js 22.12 or later.** 1.x depends on `@stellar/stellar-sdk` 16, which needs Node.js 22, and `require("pi-backend")` loads some of its ES-module-only dependencies, which Node.js supports from 22.12. On an older Node.js, loading 1.x throws "pi-backend 1.x requires Node.js 22.12 or later" (npm itself only warns about the version at install time). Apps that must stay on an older Node.js stay on 0.1.x.
+1. **Use Node.js 22.12 or later.** 1.x depends on `@stellar/stellar-sdk` 16, which needs Node.js 22 or later. Its CommonJS build loads ES-module-only dependencies with `require()`, which Node.js 22 enables by default from 22.12. Apps that must stay on an older Node.js can use 0.1.x.
 2. **Install 1.x:** `npm install pi-backend@next` (or `yarn add pi-backend@next`). This replaces `"^0.1.3"` with `"^1.0.0"` in your `package.json`.
 3. **Loading the package:** TypeScript and CommonJS code loads it as before. In plain Node.js ES modules, the default import is now the `PiNetwork` class itself (0.1.x was CommonJS only and gave the whole exports object there), so drop any `.default` you added as a workaround:
    ```javascript
@@ -204,7 +201,7 @@ For a complete scheduled job (Docker or crontab, with logs and exit codes), see 
 
 6. **Proxies:** if your server reaches the internet through `HTTP_PROXY`/`HTTPS_PROXY`, note that `@stellar/stellar-sdk` 16 sends Pi Blockchain requests (Horizon for A2U, Soroban RPC for subscriptions) with Node.js's built-in `fetch`, which ignores those variables by default. 0.1.x sent them with axios, which reads the variables. Requests to the Pi Platform API still use axios. To send Pi Blockchain requests through your proxy:
    - **Node.js 22.21+ or 24.5+:** start Node.js with `NODE_USE_ENV_PROXY=1` or `--use-env-proxy`. On Node.js 24.0–24.4 only `NODE_USE_ENV_PROXY=1` works.
-   - **Node.js 22.12–22.20 and 23.x** support neither (`--use-env-proxy` stops Node.js with "bad option", and `NODE_USE_ENV_PROXY` is ignored), so `fetch` goes direct. Upgrade Node.js, or install [undici](https://www.npmjs.com/package/undici) in your app and set it as the global dispatcher before your first Pi Blockchain request. Node.js's built-in `fetch` then uses it, and it reads `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY` (undici 7 logs that `EnvHttpProxyAgent` is experimental):
+   - **Node.js 22.12–22.20 and 23.x:** install `undici@7` in your app and set the global dispatcher before your first Pi Blockchain request. Node.js's built-in `fetch` then uses it, and it reads `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`. You can also upgrade Node.js to a version with built-in proxy support.
 
      ```js
      import { setGlobalDispatcher, EnvHttpProxyAgent } from "undici";
@@ -251,7 +248,7 @@ type PaymentArgs = {
 }
 ```
 
-It is critical that you store the `paymentId` in your database, so that you don't double-pay the same user. For example:
+Store the `paymentId` against the corresponding payout in your database. For example:
 
 | uid | product_id | amount | memo | payment_id | txid |
 | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -259,7 +256,7 @@ It is critical that you store the `paymentId` in your database, so that you don'
 
 #### `submitPayment(paymentId)`
 
-Builds the payment transaction, signs it with your app wallet and submits it to the Pi blockchain. Returns the transaction identifier (`txid: string`). Store it next to the `paymentId`.
+Builds the payment transaction, signs it with your app wallet and submits it to the Pi blockchain. Returns the confirmed transaction identifier (`txid: string`). Store it next to the `paymentId`. If submission throws a `PiPaymentError` with a `txid`, use that hash to check the original transaction before retrying.
 
 #### `completePayment(paymentId, txid)`
 
@@ -282,7 +279,7 @@ payment: PaymentDTO = {
   status: {
     developer_approved: boolean, // Server-Side Approval (automatically approved for A2U payment)
     transaction_verified: boolean, // blockchain transaction verified
-    developer_completed: boolean, // Server-Side Completion (handled by the create_payment! method)
+    developer_completed: boolean, // Server-Side Completion (set by completePayment)
     cancelled: boolean, // cancelled by the developer or by Pi Network
     user_cancelled: boolean, // cancelled by the user
   },
@@ -305,11 +302,11 @@ Cancels the payment on the Pi server and returns the payment object (`PaymentDTO
 
 #### `getIncompleteServerPayments()`
 
-Returns an array with the latest incomplete payment your app created, if there is one (0 or 1 `PaymentDTO`). Use it to fix the error "You need to complete the ongoing payment first to create a new one." If a payment is returned, do one of these:
+Returns the incomplete server payments reported by the Pi Platform. Use it to recover from "You need to complete the ongoing payment first to create a new one."
 
-1. Cancel the payment, if it isn't linked to a blockchain transaction and you don't want to send it anymore.
-2. Submit the transaction and complete the payment.
-3. If a blockchain transaction has been made, complete the payment.
+1. If the payment has a linked transaction or you saved a `txid`, check the transaction on the payment's network. If you lost the hash after a submission attempt, check the app wallet's outgoing transactions for the payment ID in the memo. The payment object can have `transaction: null` until completion.
+2. If the matching payment transaction succeeded, call `completePayment(paymentId, txid)`.
+3. Once you verify that no earlier attempt succeeded and any pending attempt has expired or failed, submit the existing payment if it is still due, or cancel it.
 
 If you don't know what the payment maps to in your business logic, use its `metadata` to find out. That's why `metadata` is required when creating a payment.
 
@@ -357,7 +354,7 @@ What it does, in order:
 1. Checks the arguments. Nothing is sent if one is invalid.
 2. Loads the merchant account and builds `process(merchant, serviceId, offset, limit)`, with the merchant's public key derived from the secret.
 3. Simulates the call. With `mode: "simulate"` it stops here and resolves with the `ProcessResult` the call would produce.
-4. With `mode: "submit"` (the default) it signs the call, sends it and waits for the result (up to `timeoutSecs` plus a few seconds), then resolves with `{ txid, ledger, result }`.
+4. With `mode: "submit"` (the default) it signs the call, sends it and waits for the result, then resolves with `{ txid, ledger, result }`. The confirmation wait uses the transaction's validity window plus time for RPC polling. Account loading and simulation also take time.
 
 The contract charges every auto-renewing subscription in `[offset, offset + limit)` whose renewal is due. A failed charge (low balance, used-up allowance, or more than one period late) doesn't stop the batch: it's counted in `failed` and that subscription's auto-renew is turned off. Run `process` at least once per billing period.
 
@@ -372,7 +369,7 @@ Errors are thrown as `PiSubscriptionError` with a `code`:
 | `fee_too_high` | The fee is larger than a transaction can carry. Use a smaller `limit`. |
 | `transaction_rejected` | The RPC server didn't accept the transaction (e.g. `txInsufficientBalance`); `detail` has the result code. |
 | `transaction_failed` | The transaction was included but failed; `txid` identifies it. |
-| `transaction_not_confirmed` | Sent, but the outcome is unknown: it may still land until its validity window (`timeoutSecs`) ends. Running the batch again is safe (see [Step 2](#step-2-collect-for-real)); look up `txid` to find out whether this one ran. |
+| `transaction_not_confirmed` | Submission was attempted and the outcome is unknown. The transaction may already have landed, or it may still land within its validity window. Look up `txid` to check its status. |
 | `unexpected_response`, `rpc_error` | The RPC server answered with something the SDK couldn't read, or a request to it failed. An `unexpected_response` with a `txid` means the transaction was already sent (it may have succeeded); like `transaction_not_confirmed`, running the batch again is safe, and the `txid` tells you whether it ran. |
 
 **Fees.** The merchant account pays the fee. On the default Pi Testnet contract a call has cost about 0.01 to 0.02 Pi. It grows with the number of subscriptions in the batch, and with rent: the contract extends the lifetime of every entry it touches, which costs more when entries are close to expiring. The SDK adds 50% headroom to the simulated resource fee (the unused part is refunded), so keep more than that available in the merchant account.
@@ -394,7 +391,7 @@ To avoid it, run them one after the other (for example, run the scheduled `proce
 
 **`process` fails with `simulation_failed` and `NotServiceOwner`.** `PI_MERCHANT_SECRET` isn't the wallet that owns the service. Use the secret seed of the wallet that registered it.
 
-**Install complains about `engines`, or the package fails to load.** 1.x needs Node.js 22.12 or later: run `node -v` and upgrade Node. npm only warns (`EBADENGINE`), but Yarn 1 refuses to install (`The engine "node" is incompatible with this module`). If it installs anyway, loading it throws "pi-backend 1.x requires Node.js 22.12 or later". To stay on an older Node.js, use 0.1.x.
+**Install complains about `engines`, or the package fails to load.** Check `node -v` and use Node.js 22.12 or later. npm warns with `EBADENGINE` by default, and Yarn 1 refuses the install. The package checks the Node.js version at load time. In ES modules, a dependency can fail to load before the version check runs. Apps on older Node.js can use 0.1.x.
 
 ## Working on this package
 
