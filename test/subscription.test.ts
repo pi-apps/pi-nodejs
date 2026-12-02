@@ -833,6 +833,26 @@ describe("Subscription.process", () => {
         );
       });
 
+      it("doesn't sign a retry when even the usual fee margin exceeds the transaction limit", async () => {
+        let simulations = 0;
+        const calls = stubServer({
+          simulate: () => rawSimulation(undefined, ++simulations === 1 ? "1000" : "3000000000"),
+          transaction: () => failedCall("invokeHostFunctionInsufficientRefundableFee"),
+        });
+        const sign = mock.method(StellarSdk.Transaction.prototype, "sign");
+
+        const err = await rejectsWith(Subscription.process(merchant.secret(), 7, 0, 20, options), "fee_too_high");
+
+        assert.equal(calls.simulated.length, 2);
+        assert.equal(sign.mock.callCount(), 1);
+        assert.equal(calls.sent.length, 1);
+        assert.equal(err.txid, undefined);
+        assert.deepEqual(err.firstAttempt, {
+          txid: calls.sent[0].hash().toString("hex"),
+          detail: "txFailed: invokeHostFunctionInsufficientRefundableFee",
+        });
+      });
+
       it("waits for an RPC server that hasn't reached the failed transaction's ledger before simulating again", async () => {
         let polls = 0;
         let simulations = 0;
