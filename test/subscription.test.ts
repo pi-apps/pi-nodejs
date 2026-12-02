@@ -892,6 +892,26 @@ describe("Subscription.process", () => {
         }
       });
 
+      it("isn't retried when the transaction failed for a reason other than its contract call", async () => {
+        for (const result of [
+          xdr.TransactionResultResult.txFailed([]),
+          xdr.TransactionResultResult.txInsufficientBalance(),
+        ]) {
+          const calls = stubServer({
+            transaction: () => ({ status: "FAILED", ledger: 100, resultXdr: transactionResultXdr(result) }),
+          });
+          const err = await rejectsWith(
+            Subscription.process(merchant.secret(), 7, 0, 20, options),
+            "transaction_failed"
+          );
+          assert.equal(calls.sent.length, 1);
+          assert.equal(calls.simulated.length, 1);
+          assert.equal(err.detail, result.switch().name);
+          assert.equal(err.firstAttempt, undefined);
+          mock.restoreAll();
+        }
+      });
+
       it("reports the retry's own error when the new simulation fails", async () => {
         let simulations = 0;
         const calls = stubServer({
