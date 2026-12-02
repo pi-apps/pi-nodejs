@@ -7,17 +7,31 @@ import os from "os";
 import path from "path";
 
 const repo = process.cwd();
-const tsc = path.join(repo, "node_modules/typescript/bin/tsc");
+const tsc = path.join(repo, "node_modules", "typescript", "bin", "tsc");
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-backend-consumers-"));
 
 const run = (cmd, args, cwd) => execFileSync(cmd, args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
 
-const [packed] = JSON.parse(run("npm", ["pack", "--json", "--pack-destination", tmp], repo));
+// On Windows `npm` is an npm.cmd shim, which execFileSync can't start without a shell,
+// so run npm's JS entry point with this Node instead. (Under `yarn`, npm_execpath points at yarn, not npm.)
+const findNpmCli = () => {
+  const candidates = [
+    process.env.npm_execpath,
+    path.join(path.dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js"), // Windows
+    path.join(path.dirname(process.execPath), "..", "lib", "node_modules", "npm", "bin", "npm-cli.js"), // Unix
+  ];
+  return candidates.find((file) => file && path.basename(file) === "npm-cli.js" && fs.existsSync(file));
+};
+const npmCli = findNpmCli();
+if (!npmCli && process.platform === "win32") throw new Error("Could not find npm-cli.js next to " + process.execPath);
+const npm = (args, cwd) => (npmCli ? run(process.execPath, [npmCli, ...args], cwd) : run("npm", args, cwd));
+
+const [packed] = JSON.parse(npm(["pack", "--json", "--pack-destination", tmp], repo));
 fs.writeFileSync(
   path.join(tmp, "package.json"),
   JSON.stringify({ private: true, dependencies: { "pi-backend": `file:./${packed.filename}`, "@types/node": "22" } })
 );
-run("npm", ["install", "--no-audit", "--no-fund", "--ignore-scripts", "--loglevel=error"], tmp);
+npm(["install", "--no-audit", "--no-fund", "--ignore-scripts", "--loglevel=error"], tmp);
 
 const source = `import PiNetwork, { PiPaymentError, PiSubscriptionError } from "pi-backend";
 const pi = new PiNetwork("api-key", "wallet-seed");
@@ -58,7 +72,7 @@ for (const setup of setups) {
       })
     );
     try {
-      run("node", [tsc, "-p", dir], dir);
+      run(process.execPath, [tsc, "-p", dir], dir);
       console.log(`ok    ${path.basename(dir)}`);
     } catch (error) {
       failed++;
