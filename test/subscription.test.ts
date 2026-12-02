@@ -409,6 +409,13 @@ describe("Subscription.process", () => {
   });
 
   describe("simulation", () => {
+    it("reports an RPC failure whose error message isn't text as rpc_error", async () => {
+      const failure = Object.assign(new Error(), { message: { toString: null } });
+      stubServer({ simulate: () => Promise.reject(failure) });
+      const err = await rejectsWith(Subscription.process(merchant.secret(), 7, 0, 20, options), "rpc_error");
+      assert.match(err.detail ?? "", /^simulateTransaction: /);
+    });
+
     it("names the contract error when the simulation fails", async () => {
       const calls = stubServer({
         simulate: () => ({ id: "sim", latestLedger: 100, error: "HostError: Error(Contract, #9)" }),
@@ -433,10 +440,14 @@ describe("Subscription.process", () => {
     });
 
     it("never signs a minResourceFee that isn't a non-negative integer", async () => {
-      for (const fee of ["-2000000", "abc", "1.5", undefined]) {
+      for (const fee of ["-2000000", "abc", "1.5", undefined, { toString: null }, ["1"]]) {
         const calls = stubServer({ simulate: () => ({ ...rawSimulation(), minResourceFee: fee }) });
-        await rejectsWith(Subscription.process(merchant.secret(), 7, 0, 20, options), "unexpected_response");
-        assert.equal(calls.sent.length, 0, `fee ${fee}`);
+        const err = await rejectsWith(
+          Subscription.process(merchant.secret(), 7, 0, 20, options),
+          "unexpected_response"
+        );
+        assert.equal(calls.sent.length, 0, JSON.stringify(fee));
+        assert.equal(err.detail, `minResourceFee is not a non-negative integer: ${JSON.stringify(fee) ?? "undefined"}`);
         mock.restoreAll();
       }
     });
@@ -830,9 +841,7 @@ describe("Subscription.process", () => {
       it("keeps the retry hash when a successful retry's ledger can't be formatted", async () => {
         const calls = stubServer({
           transaction: () =>
-            calls.sent.length === 1
-              ? failedCall("invokeHostFunctionTrapped")
-              : rawSuccess(undefined, unformattable()),
+            calls.sent.length === 1 ? failedCall("invokeHostFunctionTrapped") : rawSuccess(undefined, unformattable()),
         });
         const err = await rejectsWith(
           Subscription.process(merchant.secret(), 7, 0, 20, options),

@@ -92,8 +92,7 @@ const valueText = (value: unknown): string => {
 
 // The Stellar SDK throws a JSON-RPC error as the plain { code, message } object, not as an Error.
 const errorText = (err: unknown): string => {
-  if (err instanceof Error) return err.message;
-  if (isObject(err) && typeof err.message === "string") return err.message;
+  if ((err instanceof Error || isObject(err)) && typeof err.message === "string") return err.message;
   return valueText(err);
 };
 
@@ -551,7 +550,7 @@ async function processSubscriptions(
     // A negative or non-integer fee must never be signed.
     if (typeof simulation.minResourceFee !== "string" || !/^\d+$/.test(simulation.minResourceFee)) {
       throw new PiSubscriptionError("unexpected_response", {
-        data: { detail: `minResourceFee is not a non-negative integer: ${String(simulation.minResourceFee)}` },
+        data: { detail: `minResourceFee is not a non-negative integer: ${valueText(simulation.minResourceFee)}` },
       });
     }
     const resourceFee = resourceFeeFor(BigInt(simulation.minResourceFee), feeMarginPercent);
