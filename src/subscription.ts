@@ -76,15 +76,20 @@ const toHttpUrl = (value: unknown): URL | null => {
 const isObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
+// Even parsed JSON can be too deeply nested to stringify. Diagnostic formatting must preserve the original error.
+const valueText = (value: unknown): string => {
+  try {
+    return JSON.stringify(value) ?? String(value);
+  } catch {
+    return "<unreadable value>";
+  }
+};
+
 // The Stellar SDK throws a JSON-RPC error as the plain { code, message } object, not as an Error.
 const errorText = (err: unknown): string => {
   if (err instanceof Error) return err.message;
   if (isObject(err) && typeof err.message === "string") return err.message;
-  try {
-    return JSON.stringify(err) ?? String(err);
-  } catch {
-    return String(err);
-  }
+  return valueText(err);
 };
 
 // txid is set once the transaction has been sent, so an unreadable result still says which transaction it was.
@@ -266,7 +271,7 @@ const successResult = (raw: Record<string, unknown>, txid: string): ProcessSubmi
   const ledger = toLedger(raw.ledger);
   if (ledger === undefined) {
     throw new PiSubscriptionError("unexpected_response", {
-      data: { txid, detail: `Transaction ledger: ${JSON.stringify(raw.ledger)}` },
+      data: { txid, detail: `Transaction ledger: ${valueText(raw.ledger)}` },
     });
   }
   let returnValue: StellarSdk.xdr.ScVal | null | undefined;
@@ -501,7 +506,7 @@ async function processSubscriptions(
       const latestLedger = toLedger(simulation.latestLedger);
       if (retry && latestLedger === undefined) {
         throw new PiSubscriptionError("unexpected_response", {
-          data: { detail: `Simulation latestLedger: ${JSON.stringify(simulation.latestLedger)}` },
+          data: { detail: `Simulation latestLedger: ${valueText(simulation.latestLedger)}` },
         });
       }
       if (retry && latestLedger !== undefined && latestLedger < retry.afterLedger) {

@@ -25,6 +25,9 @@ const processResultScVal = (result: { charged: number; failed: number; skipped: 
 const RESULT = { charged: 2, failed: 1, skipped: 3, total: 6 };
 const { xdr } = StellarSdk;
 
+// JSON.parse accepts this depth, even though formatting the parsed value can exhaust the stack.
+const deeplyNestedJson = () => JSON.parse("[".repeat(20_000) + "null" + "]".repeat(20_000));
+
 // Raw RPC answers, in the shapes the Soroban RPC server sends them (what the _-prefixed Server methods return).
 const accountEntries = (sequence = "41") => ({
   latestLedger: 100,
@@ -756,6 +759,44 @@ describe("Subscription.process", () => {
         const [first, second] = calls.sent.map((tx) => tx.hash().toString("hex"));
         assert.equal(err.txid, second);
         assert.equal(err.detail, "getTransaction: invalid status");
+        assert.deepEqual(err.firstAttempt, { txid: first, detail: "txFailed: invokeHostFunctionTrapped" });
+      });
+
+      it("keeps the retry hash when the send error is too deeply nested to format", async () => {
+        const calls = stubServer({
+          send: () => {
+            if (calls.sent.length === 2) {
+              throw { code: -32603, data: deeplyNestedJson(), toString: null };
+            }
+            return { status: "PENDING" };
+          },
+          transaction: () => failedCall("invokeHostFunctionTrapped"),
+        });
+        const err = await rejectsWith(
+          Subscription.process(merchant.secret(), 7, 0, 20, options),
+          "transaction_not_confirmed"
+        );
+        const [first, second] = calls.sent.map((tx) => tx.hash().toString("hex"));
+        assert.equal(err.txid, second);
+        assert.equal(err.detail, "<unreadable value>");
+        assert.deepEqual(err.firstAttempt, { txid: first, detail: "txFailed: invokeHostFunctionTrapped" });
+        assert.deepEqual(calls.polled, [first]);
+      });
+
+      it("keeps the retry hash when a successful retry's ledger is too deeply nested to format", async () => {
+        const calls = stubServer({
+          transaction: () =>
+            calls.sent.length === 1
+              ? failedCall("invokeHostFunctionTrapped")
+              : rawSuccess(undefined, deeplyNestedJson()),
+        });
+        const err = await rejectsWith(
+          Subscription.process(merchant.secret(), 7, 0, 20, options),
+          "unexpected_response"
+        );
+        const [first, second] = calls.sent.map((tx) => tx.hash().toString("hex"));
+        assert.equal(err.txid, second);
+        assert.equal(err.detail, "Transaction ledger: <unreadable value>");
         assert.deepEqual(err.firstAttempt, { txid: first, detail: "txFailed: invokeHostFunctionTrapped" });
       });
 
