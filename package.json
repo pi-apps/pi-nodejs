@@ -26,6 +26,7 @@
   "author": "Pi Core Team",
   "license": "PiOS",
   "scripts": {
+    "clean": "node -e \"require('fs').rmSync('dist', { recursive: true, force: true })\"",
     "build": "yarn build:types && yarn build:js",
     "build:js": "PI_ENV=production tsx esbuild.ts",
     "build:types": "tsc --outDir dist && yarn build:cjs-types",
@@ -38,7 +39,8 @@
     "lint:fix": "eslint . --ext .ts --fix",
     "format": "prettier --write \"src/**/*.ts\"",
     "type-check": "tsc --noEmit && tsc -p tsconfig.test.json",
-    "test": "PI_ENV=production node --import tsx --test test/*.test.ts"
+    "test": "PI_ENV=production node --import tsx --test test/*.test.ts",
+    "prepublishOnly": "yarn clean && yarn build && yarn type-check"
   },
   "devDependencies": {
     "@types/node": "20",
