@@ -38,6 +38,12 @@ const typeChecks = `
 const pi = new PiNetwork("api-key", "wallet-seed");
 // @ts-expect-error this directive becomes unused if the declaration loses its type
 const invalidPi: number = pi;
+new PiPaymentError("ongoing_payment_found");
+new PiSubscriptionError("transaction_not_confirmed");
+// @ts-expect-error payment errors only accept payment error codes
+new PiPaymentError("transaction_not_confirmed");
+// @ts-expect-error subscription errors only accept subscription error codes
+new PiSubscriptionError("ongoing_payment_found");
 async function checkPayments() {
   const payment = await pi.getPayment("payment-id");
   const amount: number = payment.amount;
