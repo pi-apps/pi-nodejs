@@ -719,7 +719,11 @@ describe("Subscription.process", () => {
       });
 
       it("is retried only once, and the error names both attempts", async () => {
-        const calls = stubServer({ transaction: () => failedCall("invokeHostFunctionTrapped") });
+        let polls = 0;
+        const calls = stubServer({
+          transaction: () =>
+            failedCall(++polls === 1 ? "invokeHostFunctionTrapped" : "invokeHostFunctionResourceLimitExceeded"),
+        });
         const err = await rejectsWith(Subscription.process(merchant.secret(), 7, 0, 20, options), "transaction_failed");
 
         assert.equal(calls.sent.length, 2);
@@ -728,7 +732,7 @@ describe("Subscription.process", () => {
         assert.equal(err.txid, second);
         assert.deepEqual(err.firstAttempt, { txid: first, detail: "txFailed: invokeHostFunctionTrapped" });
         // detail keeps its exact value; the retry is reported in firstAttempt and the message.
-        assert.equal(err.detail, "txFailed: invokeHostFunctionTrapped");
+        assert.equal(err.detail, "txFailed: invokeHostFunctionResourceLimitExceeded");
         assert.equal(
           err.message,
           `The transaction failed on chain. (retried once: the first attempt, ${first}, failed with txFailed: invokeHostFunctionTrapped)`

@@ -79,8 +79,8 @@ export interface PiSubscriptionErrorAdditionalData {
   };
 }
 
-// The first transaction of a process() call that was retried. It was included in a ledger and failed, so it changed
-// nothing but the merchant's balance (its fee).
+// The first transaction of a process() call that was retried. It was included in a ledger and failed. The merchant
+// paid its fee and the account's sequence number advanced.
 export interface PiSubscriptionFirstAttempt {
   txid: string;
   detail: string;

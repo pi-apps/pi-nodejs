@@ -343,7 +343,7 @@ What it does, in order:
 1. Checks the arguments. Nothing is sent if one is invalid.
 2. Loads the merchant account and builds `process(merchant, serviceId, offset, limit)`, with the merchant's public key derived from the secret.
 3. Simulates the call. With `mode: "simulate"` it stops here and resolves with the `ProcessResult` the call would produce.
-4. With `mode: "submit"` (the default) it signs the call, sends it and waits for the result (up to `timeoutSecs` plus a few seconds), then resolves with `{ txid, ledger, result }`.
+4. With `mode: "submit"` (the default) it signs the call, sends it and waits for the result, then resolves with `{ txid, ledger, result }`. It can poll past the inclusion deadline to give the RPC server time to report the outcome.
 5. If the RPC confirms that the submitted transaction was included and its contract call failed with a trap, a resource limit failure or an insufficient refundable fee, the SDK can retry once. These failures can occur when a subscription falls due between simulation and inclusion.
 
    The SDK gives the RPC server up to 15 seconds, including requests, to reach the failed transaction's ledger and return a fresh simulation. A retry requires a readable ledger for both the failed transaction and the new simulation. If only the simulation's ledger is unreadable, the call fails with `unexpected_response`. The retry shares the first transaction's inclusion deadline. The SDK checks that at least 90 seconds remain before preparing the retry and just before sending it. If the window has run short when the retry is ready to send, the SDK reports the original failure without `firstAttempt`. After `insufficient_refundable_fee`, the retry reserves up to 3x the simulated resource fee. The unused refundable fee is returned to the merchant.
@@ -377,7 +377,7 @@ The merchant account pays the fee. On the default Pi Testnet contract a call has
 
 To avoid it, run them one after the other (for example, run the scheduled `process` job when your server isn't sending payouts, or send both through one queue), or use a separate wallet for one of them.
 
-**Don't let scheduled `process` runs overlap either.** Overlapping runs from the same wallet can take the same sequence number. A call can take up to `timeoutSecs` plus about 45 seconds when the RPC server is slow (under 4 minutes by default, retry included), and a run that pages through many batches takes longer, so schedule runs further apart than that (hourly is plenty: renewals are due at most once per billing period), or skip a run while the previous one is still going.
+**Don't let scheduled `process` runs overlap either.** Overlapping runs from the same wallet can take the same sequence number. With a slow RPC server, allow about 95 seconds for a call or `timeoutSecs` plus 45 seconds, whichever is longer (under 4 minutes by default, retry included). The account lookup starts before the validity window, and simulation and submission can each take up to 30 seconds even with a short window. A run that pages through many batches takes longer, so schedule runs further apart or skip a run while the previous one is still going.
 
 ## Troubleshooting
 

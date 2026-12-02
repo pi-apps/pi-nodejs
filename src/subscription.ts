@@ -466,7 +466,7 @@ async function processSubscriptions(
   // Loads the account, builds the call and simulates it. A retry builds on what the failed first attempt left:
   // - its sequence number: an RPC server that hasn't caught up still reports the older one (txBadSeq);
   // - its ledger: the retry waits until the server has reached it, or it would simulate the same stale state;
-  // - its validity window (maxTime), so the retry doesn't extend the call.
+  // - its validity window (maxTime), so the retry shares the first attempt's inclusion deadline.
   const buildAndSimulate = async (retry?: RetryBasis) => {
     const waitUntil = Date.now() + RETRY_LEDGER_WAIT_MS;
     let seenLedger: number | undefined;
