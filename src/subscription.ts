@@ -367,7 +367,8 @@ const waitForTransaction = async (
  * simulated and sent once more, within the first transaction's validity window (so not when less than 90 s of it is
  * left). A failed transaction changes nothing but the fee and the sequence number, so this can't charge anyone twice.
  * The merchant pays the fee of each attempt. Whenever there was a retry, firstAttempt names the first transaction:
- * on the result when the retry succeeds, on the error when it fails too or fails before it is sent.
+ * on the result when the retry succeeds, on the error when it fails too or fails before it is sent. (When too little
+ * of the window is left by the time the retry is ready, it isn't sent and the call fails as if it hadn't retried.)
  * options.retry = false turns this off.
  *
  * The call uses the merchant account's next sequence number. If the same wallet also sends other transactions
