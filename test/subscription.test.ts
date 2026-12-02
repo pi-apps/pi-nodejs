@@ -494,6 +494,32 @@ describe("Subscription.process", () => {
       assert.equal(err.firstAttempt, undefined);
     });
 
+    it("keeps polling until 10 s after the transaction's validity window ends, and no longer", async () => {
+      // Each poll moves the clock: 9.999 s past maxTime (the transaction can't land any more, but the RPC server may
+      // not have ingested it yet), then 10.001 s past it. A third poll would find it, so polling too long fails too.
+      const clockAfterMaxTimeMs = [9_999, 10_001];
+      const realNow = Date.now;
+      let polls = 0;
+      const calls = stubServer({
+        transaction: () => {
+          const offsetMs = clockAfterMaxTimeMs[polls++];
+          if (offsetMs === undefined) return rawSuccess();
+          const maxTimeMs = Number(calls.sent[0].timeBounds?.maxTime) * 1000;
+          assert.ok(maxTimeMs > realNow());
+          mock.method(Date, "now", () => maxTimeMs + offsetMs);
+          return { status: "NOT_FOUND", latestLedger: 100 };
+        },
+      });
+      const err = await rejectsWith(
+        Subscription.process(merchant.secret(), 7, 0, 20, options),
+        "transaction_not_confirmed"
+      );
+      assert.equal(polls, 2);
+      assert.equal(err.txid, calls.sent[0].hash().toString("hex"));
+      assert.equal(err.detail, "NOT_FOUND");
+      assert.equal(calls.sent.length, 1);
+    });
+
     for (const [label, firstPoll] of [
       ["a failed request", () => Promise.reject(new Error("blip"))],
       ["an invalid status", () => ({ status: { toString: null } })],
