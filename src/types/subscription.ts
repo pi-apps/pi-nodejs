@@ -1,4 +1,4 @@
-import type { PiSubscriptionFirstAttempt } from "../PiSubscriptionError";
+import type { PiSubscriptionFirstAttempt } from "../PiSubscriptionError.js";
 
 // The contract's ProcessResult for one batch.
 export interface ProcessResult {
