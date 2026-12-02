@@ -792,6 +792,9 @@ describe("Subscription.process", () => {
           Subscription.process(merchant.secret(), 7, 0, 20, { ...options, timeoutSecs: 20 }),
           "transaction_failed"
         );
+        // Decided before the retry starts: no account reload and no new simulation.
+        assert.equal(calls.ledgerEntries, 1);
+        assert.equal(calls.simulated.length, 1);
         assert.equal(calls.sent.length, 1);
         assert.equal(err.detail, "txFailed: invokeHostFunctionTrapped");
         assert.equal(err.firstAttempt, undefined);
