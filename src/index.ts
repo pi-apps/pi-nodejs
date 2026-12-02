@@ -1,4 +1,5 @@
-// Must stay the first import: it checks the Node.js version before any dependency loads.
+// Must stay the first import: it checks the Node.js version before any dependency loads in the CommonJS build (in
+// the ESM build the dependencies load first; see nodeVersion.ts).
 import "./nodeVersion.js";
 import * as StellarSdk from "@stellar/stellar-sdk";
 import { NetworkPassphrase, PaymentArgs, PaymentDTO, TransactionData } from "./types/index.js";
