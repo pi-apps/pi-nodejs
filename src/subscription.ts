@@ -1,6 +1,6 @@
 import * as StellarSdk from "@stellar/stellar-sdk";
-import { IntegerInput, ProcessOptions, ProcessResult, ProcessSubmitResult } from "./types/subscription";
-import { parseContractError, PiSubscriptionError, PiSubscriptionErrorCode } from "./PiSubscriptionError";
+import { IntegerInput, ProcessOptions, ProcessResult, ProcessSubmitResult } from "./types/subscription.js";
+import { parseContractError, PiSubscriptionError, PiSubscriptionErrorCode } from "./PiSubscriptionError.js";
 
 // Inclusion fee in stroops (0.01 Pi), the same as the client SDK's smart-contract calls.
 const INCLUSION_FEE = "100000";
@@ -15,13 +15,13 @@ const DEFAULT_RPC_URL = "https://rpc.testnet.minepi.com";
 const DEFAULT_NETWORK_PASSPHRASE = "Pi Testnet";
 const DEFAULT_CONTRACT_ADDRESS = "CCUF75B6W3HRJTJD6O7OXNI72HGJ7DERZ5MUNOMFMSK23ME5GUIKPFYV";
 const DEFAULT_TIMEOUT_SECS = 180;
-const U32_MAX_BIGINT = BigInt(0xffffffff);
+const U32_MAX = 0xffffffff;
+const U32_MAX_BIGINT = BigInt(U32_MAX);
 const U64_MAX = BigInt("18446744073709551615");
 // The account sequence is an int64, and the transaction uses the next one.
 const SEQUENCE_MAX = BigInt("9223372036854775806");
-const TIMEOUT_MAX = 0xffffffff;
 const POLL_INTERVAL_MS = 1000;
-// A retry shares the first attempt's validity window, so it doesn't make the call take longer. It's only tried while
+// A retry shares the first attempt's validity window. It's only tried while
 // this much of the window is left: enough for its RPC requests and inclusion. This is checked before the retry starts
 // and again right before it is sent (after any wait for the RPC server).
 const MIN_RETRY_WINDOW_SECS = 90;
@@ -109,9 +109,9 @@ const toProcessResult = (value: StellarSdk.xdr.ScVal, txid?: string): ProcessRes
   };
 };
 
-// A ledger number as the RPC server reports it, or undefined when it's missing or not a non-negative safe integer.
+// A ledger sequence as the RPC server reports it, or undefined when it isn't a positive u32.
 const toLedger = (value: unknown): number | undefined =>
-  typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+  typeof value === "number" && Number.isInteger(value) && value > 0 && value <= U32_MAX ? value : undefined;
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -212,7 +212,9 @@ const invokeFailureCode = (resultXdr: unknown): string | undefined => {
   try {
     const result = StellarSdk.xdr.TransactionResult.fromXDR(resultXdr, "base64").result();
     if (result.switch().name !== "txFailed") return undefined;
-    const op = result.results()[0];
+    const ops = result.results();
+    if (ops.length !== 1) return undefined;
+    const [op] = ops;
     if (!op || op.switch().name !== "opInner" || op.tr().switch().name !== "invokeHostFunction") return undefined;
     return op.tr().invokeHostFunctionResult().switch().name;
   } catch {
@@ -329,18 +331,27 @@ const waitForTransaction = async (
   for (;;) {
     let raw: unknown;
     try {
-      // Never past the deadline (but at least 1 s, so a late poll still gets an answer).
+      // Cap the timeout at the time left, with a 1 s minimum for the final poll.
       const ms = Math.min(REQUEST_TIMEOUT_MS, Math.max(deadlineMs - Date.now(), 1000));
       raw = await withTimeout(server._getTransaction(txid), ms, "getTransaction");
     } catch (err) {
       lastDetail = errorText(err);
     }
     if (isObject(raw)) {
-      if (raw.status === "SUCCESS") return successResult(raw, txid);
-      if (raw.status === "FAILED") {
-        return { failedResultXdr: raw.resultXdr, ledger: toLedger(raw.ledger) };
-      }
       lastDetail = String(raw.status);
+      if (raw.status === "SUCCESS" || raw.status === "FAILED") {
+        if (typeof raw.txHash !== "string" || raw.txHash.toLowerCase() !== txid) {
+          lastDetail = "getTransaction: result hash did not match the requested transaction";
+        } else if (raw.status === "SUCCESS") {
+          return successResult(raw, txid);
+        } else {
+          const code = resultCode(raw.resultXdr);
+          if (code !== "txSuccess" && code !== "txFeeBumpInnerSuccess") {
+            return { failedResultXdr: raw.resultXdr, ledger: toLedger(raw.ledger) };
+          }
+          lastDetail = "getTransaction: FAILED status with a successful transaction result";
+        }
+      }
     } else if (raw !== undefined || lastDetail === undefined) {
       lastDetail = "getTransaction: no result";
     }
@@ -376,8 +387,8 @@ const waitForTransaction = async (
  * process(): two transactions built on the same sequence number can't both land. When process() loses, it fails
  * with transaction_rejected (detail "txBadSeq") if the other transaction had already landed when it was sent, or
  * the RPC server drops it after accepting it and it ends in transaction_not_confirmed (detail "NOT_FOUND") once
- * its validity window has passed. Either way that batch did not run and can be run again. Run them one after the
- * other, or use separate wallets.
+ * the polling deadline has passed. With transaction_not_confirmed, verify the outcome by txid before running the
+ * batch again. Run them one after the other, or use separate wallets.
  */
 function processSubscriptions(
   merchantSecret: string,
@@ -415,28 +426,29 @@ async function processSubscriptions(
   const offsetValue = toU32(offset, "invalid_offset");
   const limitValue = toU32(limit, "invalid_limit");
   // From JavaScript, a mode passed as the 5th argument ("simulate") would otherwise be ignored and submit.
-  if (options === null) options = {};
-  if (typeof options !== "object" || Array.isArray(options)) throw new PiSubscriptionError("invalid_options");
-  const mode = options.mode ?? "submit";
+  if (!isObject(options)) throw new PiSubscriptionError("invalid_options");
+  const {
+    mode = "submit",
+    retry: retryEnabled = true,
+    timeoutSecs = DEFAULT_TIMEOUT_SECS,
+    rpcUrl: rpcUrlInput = DEFAULT_RPC_URL,
+    networkPassphrase = DEFAULT_NETWORK_PASSPHRASE,
+    contractAddress = DEFAULT_CONTRACT_ADDRESS,
+  } = options;
   if (mode !== "simulate" && mode !== "submit") throw new PiSubscriptionError("invalid_mode");
-  // Default only when omitted: null and other non-booleans are invalid (?? would turn null into the default).
-  const retryEnabled = options.retry === undefined ? true : options.retry;
   if (typeof retryEnabled !== "boolean") {
     throw new PiSubscriptionError("invalid_options", { data: { detail: "retry must be true or false" } });
   }
-  const timeoutSecs = options.timeoutSecs ?? DEFAULT_TIMEOUT_SECS;
   // Bounded so the transaction's time bounds (u64) can't wrap around.
-  if (!Number.isInteger(timeoutSecs) || timeoutSecs <= 0 || timeoutSecs > TIMEOUT_MAX) {
+  if (typeof timeoutSecs !== "number" || !Number.isInteger(timeoutSecs) || timeoutSecs <= 0 || timeoutSecs > U32_MAX) {
     throw new PiSubscriptionError("invalid_timeout");
   }
 
-  const rpcUrl = toHttpUrl(options.rpcUrl ?? DEFAULT_RPC_URL);
+  const rpcUrl = toHttpUrl(rpcUrlInput);
   if (!rpcUrl) throw new PiSubscriptionError("invalid_rpc_url");
-  const networkPassphrase = options.networkPassphrase ?? DEFAULT_NETWORK_PASSPHRASE;
   if (typeof networkPassphrase !== "string" || networkPassphrase === "") {
     throw new PiSubscriptionError("invalid_network_passphrase");
   }
-  const contractAddress = options.contractAddress ?? DEFAULT_CONTRACT_ADDRESS;
   if (typeof contractAddress !== "string" || !StellarSdk.StrKey.isValidContract(contractAddress)) {
     throw new PiSubscriptionError("invalid_contract_address");
   }
@@ -498,6 +510,11 @@ async function processSubscriptions(
         await sleep(Math.max(0, Math.min(POLL_INTERVAL_MS, waitUntil - Date.now())));
         continue;
       }
+      if (retry && Date.now() >= waitUntil) {
+        throw new PiSubscriptionError("rpc_error", {
+          data: { detail: `The retry simulation did not complete within ${RETRY_LEDGER_WAIT_MS / 1000} s` },
+        });
+      }
       if (StellarSdk.rpc.Api.isSimulationError(simulation)) {
         throw new PiSubscriptionError("simulation_failed", {
           data: { detail: simulation.error, ...parseContractError(simulation.error) },
@@ -536,8 +553,8 @@ async function processSubscriptions(
     // The wait for the RPC server and the requests above take time: send a retry only if it still has time to land.
     if (retry && windowLeftSecs(retry.maxTime) < MIN_RETRY_WINDOW_SECS) throw new RetryWindowClosed();
     await send(server, prepared, txid);
-    // Poll past the transaction's validity window: once it has passed, a transaction that is still not
-    // found can no longer be included.
+    // Poll past the transaction's validity window to give the RPC server time to ingest the result.
+    // A lookup that still can't find the transaction leaves its outcome unknown.
     const maxTime = Number(prepared.timeBounds?.maxTime);
     const outcome = await waitForTransaction(server, txid, (maxTime + 10) * 1000);
     return { txid, sequence: prepared.sequence, maxTime, outcome };
@@ -554,6 +571,7 @@ async function processSubscriptions(
     firstCode !== undefined &&
     RETRYABLE_INVOKE_FAILURES.has(firstCode) &&
     failedLedger !== undefined &&
+    BigInt(first.sequence) <= SEQUENCE_MAX &&
     windowLeftSecs(first.maxTime) >= MIN_RETRY_WINDOW_SECS;
   if (!canRetry) throw new PiSubscriptionError("transaction_failed", { data: firstAttempt });
 

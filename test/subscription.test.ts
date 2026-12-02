@@ -1,9 +1,9 @@
 import { afterEach, describe, it, mock } from "node:test";
 import assert from "node:assert/strict";
 import * as StellarSdk from "@stellar/stellar-sdk";
-import { SmartContract } from "../src/subscription";
-import { PiSubscriptionError } from "../src/PiSubscriptionError";
-import type { ProcessMode, ProcessResult, ProcessSubmitResult } from "../src/types/subscription";
+import { SmartContract } from "../src/subscription.js";
+import { PiSubscriptionError } from "../src/PiSubscriptionError.js";
+import type { ProcessMode, ProcessResult, ProcessSubmitResult } from "../src/types/subscription.js";
 
 const { Subscription } = SmartContract;
 
@@ -120,7 +120,8 @@ const stubServer = (overrides: Partial<Record<"ledgerEntries" | "simulate" | "se
   });
   mock.method(proto, "_getTransaction", async (hash: string) => {
     calls.polled.push(hash);
-    return overrides.transaction ? overrides.transaction(hash as never) : rawSuccess();
+    const response = overrides.transaction ? await overrides.transaction(hash as never) : rawSuccess();
+    return response && typeof response === "object" ? { txHash: hash, ...response } : response;
   });
   return calls;
 };
@@ -255,6 +256,21 @@ describe("Subscription.process", () => {
       "invalid_mode",
     ],
     [
+      "a null mode",
+      () => Subscription.process(merchant.secret(), 7, 0, 20, { ...options, mode: null as never }),
+      "invalid_mode",
+    ],
+    [
+      "a non-string mode",
+      () => Subscription.process(merchant.secret(), 7, 0, 20, { ...options, mode: false as never }),
+      "invalid_mode",
+    ],
+    [
+      "null options",
+      () => Subscription.process(merchant.secret(), 7, 0, 20, null as never),
+      "invalid_options",
+    ],
+    [
       "the mode as a 5th argument instead of in options",
       () => Subscription.process(merchant.secret(), 7, 0, 20, "simulate" as never),
       "invalid_options",
@@ -275,6 +291,16 @@ describe("Subscription.process", () => {
       "invalid_timeout",
     ],
     [
+      "a null timeout",
+      () => Subscription.process(merchant.secret(), 7, 0, 20, { ...options, timeoutSecs: null as never }),
+      "invalid_timeout",
+    ],
+    [
+      "a null RPC URL",
+      () => Subscription.process(merchant.secret(), 7, 0, 20, { ...options, rpcUrl: null as never }),
+      "invalid_rpc_url",
+    ],
+    [
       "an RPC URL that is not http(s)",
       () => Subscription.process(merchant.secret(), 7, 0, 20, { ...options, rpcUrl: "rpc.example" }),
       "invalid_rpc_url",
@@ -290,8 +316,18 @@ describe("Subscription.process", () => {
       "invalid_network_passphrase",
     ],
     [
+      "a null network passphrase",
+      () => Subscription.process(merchant.secret(), 7, 0, 20, { ...options, networkPassphrase: null as never }),
+      "invalid_network_passphrase",
+    ],
+    [
       "an account address as the contract",
       () => Subscription.process(merchant.secret(), 7, 0, 20, { ...options, contractAddress: merchant.publicKey() }),
+      "invalid_contract_address",
+    ],
+    [
+      "a null contract address",
+      () => Subscription.process(merchant.secret(), 7, 0, 20, { ...options, contractAddress: null as never }),
       "invalid_contract_address",
     ],
   ] as const) {
@@ -300,6 +336,7 @@ describe("Subscription.process", () => {
       await rejectsWith(call(), code);
       assert.equal(calls.ledgerEntries, 0);
       assert.equal(calls.simulated.length, 0);
+      assert.equal(calls.sent.length, 0);
     });
   }
 
@@ -313,9 +350,9 @@ describe("Subscription.process", () => {
     assert.equal(calls.simulated.length, 1);
   });
 
-  it("treats options given as null like no options (submit with the defaults)", async () => {
+  it("uses the submit defaults when options are omitted", async () => {
     const calls = stubServer();
-    const result = await Subscription.process(merchant.secret(), 7, 0, 20, null as unknown as undefined);
+    const result = await Subscription.process(merchant.secret(), 7, 0, 20);
     assert.equal(result.txid, calls.sent[0].hash().toString("hex"));
   });
 
@@ -465,6 +502,17 @@ describe("Subscription.process", () => {
       assert.equal(polls, 2);
     });
 
+    it("looks up the requested transaction again when the RPC returns a different successful transaction", async () => {
+      let polls = 0;
+      const calls = stubServer({
+        transaction: () => (++polls === 1 ? { ...rawSuccess(undefined, 999), txHash: "b".repeat(64) } : rawSuccess()),
+      });
+      const result = await Subscription.process(merchant.secret(), 7, 0, 20, options);
+      assert.equal(result.ledger, 101);
+      assert.deepEqual(calls.polled, [result.txid, result.txid]);
+      assert.equal(calls.sent.length, 1);
+    });
+
     it("reports a failed transaction as transaction_failed with its result code", async () => {
       const calls = stubServer({
         transaction: () => ({
@@ -502,6 +550,65 @@ describe("Subscription.process", () => {
             ),
           ])
         ),
+      });
+
+      it("doesn't retry an apparent failure with a missing or different transaction hash", async () => {
+        for (const txHash of [undefined, "b".repeat(64)]) {
+          let polls = 0;
+          const expire = expireAfterFirstPoll();
+          const calls = stubServer({
+            transaction: () => {
+              if (++polls === 2) expire();
+              return { ...failedCall("invokeHostFunctionTrapped"), txHash };
+            },
+          });
+          const err = await rejectsWith(
+            Subscription.process(merchant.secret(), 7, 0, 20, options),
+            "transaction_not_confirmed"
+          );
+          assert.equal(calls.sent.length, 1);
+          assert.equal(calls.simulated.length, 1);
+          assert.equal(err.txid, calls.sent[0].hash().toString("hex"));
+          assert.deepEqual(calls.polled, [err.txid, err.txid]);
+          assert.match(String(err.detail), /hash did not match/);
+          assert.equal(err.firstAttempt, undefined);
+          mock.restoreAll();
+        }
+      });
+
+      it("doesn't report a confirmed failure when the result XDR says the transaction succeeded", async () => {
+        const expire = expireAfterFirstPoll();
+        const calls = stubServer({
+          transaction: () => ({
+            ...expire(),
+            status: "FAILED",
+            ledger: 100,
+            resultXdr: transactionResultXdr(xdr.TransactionResultResult.txSuccess([])),
+          }),
+        });
+        const err = await rejectsWith(
+          Subscription.process(merchant.secret(), 7, 0, 20, options),
+          "transaction_not_confirmed"
+        );
+        assert.equal(calls.sent.length, 1);
+        assert.equal(err.txid, calls.sent[0].hash().toString("hex"));
+        assert.match(String(err.detail), /FAILED status with a successful transaction result/);
+      });
+
+      it("doesn't retry a failure result with more operations than the submitted transaction", async () => {
+        const { resultXdr } = failedCall("invokeHostFunctionTrapped");
+        const [op] = xdr.TransactionResult.fromXDR(resultXdr, "base64").result().results();
+        const calls = stubServer({
+          transaction: () => ({
+            status: "FAILED",
+            ledger: 100,
+            resultXdr: transactionResultXdr(xdr.TransactionResultResult.txFailed([op, op])),
+          }),
+        });
+        const err = await rejectsWith(Subscription.process(merchant.secret(), 7, 0, 20, options), "transaction_failed");
+        assert.equal(calls.sent.length, 1);
+        assert.equal(err.detail, "txFailed");
+        assert.equal(err.firstAttempt, undefined);
       });
 
       for (const code of [
@@ -592,13 +699,16 @@ describe("Subscription.process", () => {
         const realNow = Date.now;
         const calls = stubServer({
           simulate: () => {
-            // The retry's simulation (after any wait for the RPC server) ends 100 s later: under 90 s of 180 left.
-            if (++simulations === 2) mock.method(Date, "now", () => realNow() + 100_000);
+            // The retry's simulation ends 11 s later, leaving under 90 s of the 100 s validity window.
+            if (++simulations === 2) mock.method(Date, "now", () => realNow() + 11_000);
             return rawSimulation();
           },
           transaction: () => failedCall("invokeHostFunctionTrapped"),
         });
-        const err = await rejectsWith(Subscription.process(merchant.secret(), 7, 0, 20, options), "transaction_failed");
+        const err = await rejectsWith(
+          Subscription.process(merchant.secret(), 7, 0, 20, { ...options, timeoutSecs: 100 }),
+          "transaction_failed"
+        );
         assert.equal(calls.simulated.length, 2, "the retry got as far as simulating");
         assert.equal(calls.sent.length, 1, "but wasn't sent");
         // Reported like a call that wasn't retried.
@@ -646,6 +756,18 @@ describe("Subscription.process", () => {
         });
         await Subscription.process(merchant.secret(), 7, 0, 20, options);
         assert.equal(calls.sent[1].sequence, "51");
+      });
+
+      it("doesn't retry when the first transaction used the last representable sequence number", async () => {
+        const calls = stubServer({
+          ledgerEntries: () => accountEntries("9223372036854775806"),
+          transaction: () => failedCall("invokeHostFunctionTrapped"),
+        });
+        const err = await rejectsWith(Subscription.process(merchant.secret(), 7, 0, 20, options), "transaction_failed");
+        assert.deepEqual(calls.sent.map((tx) => tx.sequence), ["9223372036854775807"]);
+        assert.equal(calls.simulated.length, 1);
+        assert.equal(err.txid, calls.sent[0].hash().toString("hex"));
+        assert.equal(err.firstAttempt, undefined);
       });
 
       it("keeps the retry within the first transaction's validity window", async () => {
@@ -800,8 +922,25 @@ describe("Subscription.process", () => {
         }
       });
 
+      it("doesn't send when a caught-up simulation is returned at the wait deadline", async () => {
+        let now = Date.now();
+        mock.method(Date, "now", () => now);
+        let simulations = 0;
+        const calls = stubServer({
+          simulate: () => {
+            if (++simulations === 2) now += 15_000;
+            return rawSimulation();
+          },
+          transaction: () => failedCall("invokeHostFunctionTrapped"),
+        });
+        const err = await rejectsWith(Subscription.process(merchant.secret(), 7, 0, 20, options), "rpc_error");
+        assert.equal(calls.simulated.length, 2);
+        assert.equal(calls.sent.length, 1);
+        assert.equal(err.firstAttempt?.txid, calls.sent[0].hash().toString("hex"));
+      });
+
       it("doesn't send the retry when its simulation has no readable latestLedger, and names the first attempt", async () => {
-        for (const latestLedger of [undefined, null, "100", 100.5, Number.NaN, -1]) {
+        for (const latestLedger of [undefined, null, "100", 100.5, Number.NaN, -1, 0, 2 ** 32]) {
           let simulations = 0;
           const calls = stubServer({
             simulate: () => (++simulations === 1 ? rawSimulation() : { ...rawSimulation(), latestLedger }),
@@ -825,7 +964,7 @@ describe("Subscription.process", () => {
       });
 
       it("isn't retried when the failed transaction's ledger is missing or unreadable", async () => {
-        for (const ledger of [undefined, null, "100", 100.5, Number.NaN, -1]) {
+        for (const ledger of [undefined, null, "100", 100.5, Number.NaN, -1, 0, 2 ** 32]) {
           const calls = stubServer({
             transaction: () => ({ ...failedCall("invokeHostFunctionTrapped"), ledger }),
           });
