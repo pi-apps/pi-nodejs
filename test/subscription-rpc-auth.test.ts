@@ -68,6 +68,7 @@ let server: http.Server;
 let port: number;
 let requests: Request[];
 let failSimulation: boolean;
+let simulationError: string | undefined;
 
 const reply = (request: Request): Record<string, unknown> => {
   switch (request.method) {
@@ -75,6 +76,7 @@ const reply = (request: Request): Record<string, unknown> => {
       return { result: { latestLedger: 100, entries: [{ key: request.params.keys, xdr: accountEntryXdr() }] } };
     case "simulateTransaction":
       if (failSimulation) return { error: { code: -32603, message: "internal error" } };
+      if (simulationError) return { result: { latestLedger: 100, error: simulationError } };
       return {
         result: {
           latestLedger: 100,
@@ -125,6 +127,7 @@ after(async () => {
 beforeEach(() => {
   requests = [];
   failSimulation = false;
+  simulationError = undefined;
 });
 
 const authUrl = (user = USER, password = PASSWORD, path = "/soroban/rpc") =>
@@ -185,6 +188,25 @@ describe("Subscription.process with credentials in rpcUrl", () => {
       assertNoCredentials(err);
       return true;
     });
+    assertCredentialsInHeaderOnly();
+  });
+
+  it("removes URL credentials from a failed simulation result", async () => {
+    simulationError = `Error(Contract, #9) from ${authUrl()}`;
+
+    await assert.rejects(SmartContract.Subscription.process(merchant.secret(), 7, 0, 20, options()), (err: unknown) => {
+      assert.ok(err instanceof PiSubscriptionError);
+      assert.equal(err.code, "simulation_failed");
+      assert.equal(err.contractErrorCode, 9);
+      assert.equal(err.contractErrorName, "NotServiceOwner");
+      assertNoCredentials(err);
+      assert.equal(err.detail, `Error(Contract, #9) from http://127.0.0.1:${port}/soroban/rpc`);
+      return true;
+    });
+    assert.deepEqual(
+      requests.map((request) => request.method),
+      ["getLedgerEntries", "simulateTransaction"]
+    );
     assertCredentialsInHeaderOnly();
   });
 

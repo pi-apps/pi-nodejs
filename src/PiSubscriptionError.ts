@@ -72,7 +72,7 @@ export interface PiSubscriptionErrorAdditionalData {
     // The contract error behind simulation_failed, when the contract raised one.
     contractErrorCode?: number;
     contractErrorName?: string;
-    // The raw error text from the RPC server.
+    // Error text from the RPC server, with URL user information removed.
     detail?: string;
   };
 }
@@ -101,7 +101,9 @@ export class PiSubscriptionError extends Error implements IPiSubscriptionError {
     this.txid = data?.data?.txid;
     this.contractErrorCode = data?.data?.contractErrorCode;
     this.contractErrorName = data?.data?.contractErrorName;
-    this.detail = data?.data?.detail;
+    // Diagnostic text can come from either an RPC exception or a response field.
+    const detail = data?.data?.detail;
+    this.detail = typeof detail === "string" ? detail.replace(/([a-z][a-z\d+.-]*:\/\/)[^\s/?#]*@/gi, "$1") : detail;
   }
 }
 
