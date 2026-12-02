@@ -202,7 +202,14 @@ For a complete scheduled job (Docker or crontab, with logs and exit codes), see 
    ```
    Invalid arguments are reported the same way, e.g. `missing_api_key`, `invalid_wallet_private_seed`, `amount_not_number`.
 
-6. **Proxies:** if your server reaches the internet through `HTTP_PROXY`/`HTTPS_PROXY`, note that `@stellar/stellar-sdk` 16 sends Pi Blockchain requests (Horizon for A2U, Soroban RPC for subscriptions) with Node.js's built-in `fetch`, which ignores those variables unless Node.js is started with `NODE_USE_ENV_PROXY=1` or `--use-env-proxy` (on Node.js versions that support them). 0.1.x sent them with axios, which reads the variables. Requests to the Pi Platform API still use axios.
+6. **Proxies:** if your server reaches the internet through `HTTP_PROXY`/`HTTPS_PROXY`, note that `@stellar/stellar-sdk` 16 sends Pi Blockchain requests (Horizon for A2U, Soroban RPC for subscriptions) with Node.js's built-in `fetch`, which ignores those variables by default. 0.1.x sent them with axios, which reads the variables. Requests to the Pi Platform API still use axios. To send Pi Blockchain requests through your proxy:
+   - **Node.js 22.21+ or 24.5+:** start Node.js with `NODE_USE_ENV_PROXY=1` or `--use-env-proxy`. On Node.js 24.0–24.4 only `NODE_USE_ENV_PROXY=1` works.
+   - **Node.js 22.12–22.20 and 23.x** support neither (`--use-env-proxy` stops Node.js with "bad option", and `NODE_USE_ENV_PROXY` is ignored), so `fetch` goes direct. Upgrade Node.js, or install [undici](https://www.npmjs.com/package/undici) in your app and set it as the global dispatcher before your first Pi Blockchain request. Node.js's built-in `fetch` then uses it, and it reads `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY` (undici 7 logs that `EnvHttpProxyAgent` is experimental):
+
+     ```js
+     import { setGlobalDispatcher, EnvHttpProxyAgent } from "undici";
+     setGlobalDispatcher(new EnvHttpProxyAgent());
+     ```
 
 The payment methods themselves (`createPayment`, `submitPayment`, `completePayment`, `getPayment`, `cancelPayment`, `getIncompleteServerPayments`), their arguments and their return values are unchanged.
 

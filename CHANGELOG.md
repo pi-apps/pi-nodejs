@@ -17,7 +17,7 @@ Published under the npm `next` tag (`npm install pi-backend@next`). The default 
 ### Breaking changes
 
 - **Node.js 22.12 or later** is required: `@stellar/stellar-sdk` 16 needs Node.js 22, and `require("pi-backend")` loads ES-module-only dependencies, which Node.js supports from 22.12. Loading the package on an older Node.js throws an error that says so. Apps on Node.js 20 or 22.0–22.11 must stay on 0.1.x.
-- Pi Blockchain requests (Horizon and Soroban RPC) go through `@stellar/stellar-sdk` 16's `fetch`-based client instead of axios, so they no longer follow `HTTP_PROXY`/`HTTPS_PROXY` by default. Start Node.js with `NODE_USE_ENV_PROXY=1` or `--use-env-proxy` to route them through a proxy. Pi Platform API requests still use axios.
+- Pi Blockchain requests (Horizon and Soroban RPC) go through `@stellar/stellar-sdk` 16's `fetch`-based client instead of axios, so they no longer follow `HTTP_PROXY`/`HTTPS_PROXY` by default. To route them through a proxy, start Node.js 22.21+ or 24.5+ with `NODE_USE_ENV_PROXY=1` or `--use-env-proxy` (24.0–24.4: only `NODE_USE_ENV_PROXY=1`). Node.js 22.12–22.20 and 23.x support neither; there, upgrade Node.js or set undici's `EnvHttpProxyAgent` as the global dispatcher in your app (see the README's upgrade notes). Pi Platform API requests still use axios.
 - The `PiNetwork` constructor no longer takes a third `options` argument (`{ baseUrl }`); the Platform API URL is always `https://api.minepi.com`.
 - Payment methods throw `PiPaymentError` (with a `code`) instead of plain `Error`s or raw axios errors, and validate their arguments up front (e.g. `missing_api_key`, `invalid_wallet_private_seed`).
 
