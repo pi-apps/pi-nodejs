@@ -387,7 +387,7 @@ To avoid it, run them one after the other (for example, run the scheduled `proce
 
 **`process` fails with `simulation_failed` and `NotServiceOwner`.** `PI_MERCHANT_SECRET` isn't the wallet that owns the service. Use the secret seed of the wallet that registered it.
 
-**Install complains about `engines`, or the package fails to load.** 1.x needs Node.js 22.12 or later: run `node -v` and upgrade Node. npm only warns (`EBADENGINE`), but Yarn 1 refuses to install (`The engine "node" is incompatible with this module`). On 22.0 to 22.11, `require("pi-backend")` fails with `ERR_REQUIRE_ESM`.
+**Install complains about `engines`, or the package fails to load.** 1.x needs Node.js 22.12 or later: run `node -v` and upgrade Node. npm only warns (`EBADENGINE`), but Yarn 1 refuses to install (`The engine "node" is incompatible with this module`). If it installs anyway, loading it throws "pi-backend 1.x requires Node.js 22.12 or later". To stay on an older Node.js, use 0.1.x.
 
 ## Working on this package
 
