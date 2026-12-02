@@ -17,5 +17,5 @@
     "emitDeclarationOnly": true,
     "skipLibCheck": true
   },
-  "exclude": ["esbuild.ts", "dist", "test"]
+  "include": ["src"]
 }
