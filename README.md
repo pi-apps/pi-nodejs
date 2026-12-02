@@ -316,12 +316,14 @@ type ProcessOptions = {
   networkPassphrase?: string;  // default: "Pi Testnet"
   contractAddress?: string;    // default: the Pi Testnet Subscription contract
   timeoutSecs?: number;        // how long the transaction stays valid (1..4294967295), default 180
+  retry?: boolean;             // retry once after a contract call that failed on chain (see step 5), default true
 };
 
 type ProcessSubmitResult = {
   txid: string;
   ledger: number;
   result: ProcessResult;
+  firstAttempt?: { txid: string; detail: string }; // set when the call was retried (see step 5)
 };
 
 type ProcessResult = {
@@ -340,7 +342,7 @@ What it does, in order:
 2. Loads the merchant account and builds `process(merchant, serviceId, offset, limit)`, with the merchant's public key derived from the secret.
 3. Simulates the call. With `mode: "simulate"` it stops here and resolves with the `ProcessResult` the call would produce.
 4. With `mode: "submit"` (the default) it signs the call, sends it and waits for the result (up to `timeoutSecs` plus a few seconds), then resolves with `{ txid, ledger, result }`.
-5. If the transaction is included but the contract call fails because something changed after the simulation (most often a subscription that fell due in the few seconds before the transaction landed), it waits until the RPC server has reached that ledger, simulates again and sends once more. The retry shares the first transaction's validity window, so the call still ends within `timeoutSecs` plus a few seconds; with less than 90 seconds of the window left, it doesn't retry. After `insufficient_refundable_fee`, the retry reserves 3x the simulated resource fee instead of 1.5x (unused fee is refunded). A failed transaction changes nothing but the fee, so this can't charge anyone twice; the merchant pays the fee of both attempts. If the retry fails too, or fails before it's sent, the error's `firstAttempt` (`{ txid, detail }`) names the first transaction, and its `message` says it was retried; `detail` keeps the exact value for the failure itself. The retry can occasionally hit the same race again (another subscription falling due just before it lands); it then fails with `transaction_failed`, and the next run collects that batch.
+5. If the transaction is included but the contract call fails because something changed after the simulation (most often a subscription that fell due in the few seconds before the transaction landed), it waits until the RPC server has reached that ledger, simulates again and sends once more. The retry shares the first transaction's validity window, so the call still ends within `timeoutSecs` plus a few seconds; with less than 90 seconds of the window left, it doesn't retry. After `insufficient_refundable_fee`, the retry reserves 3x the simulated resource fee instead of 1.5x (unused fee is refunded). The window is checked again right before the retry is sent; if it has run short by then (for example after waiting for the RPC server), the retry isn't sent and the call fails as if it hadn't retried. A failed transaction changes nothing but the fee, so this can't charge anyone twice; the merchant pays the fee of both attempts. Whenever there was a retry, `firstAttempt` (`{ txid, detail }`) names the first transaction: on the result when the retry succeeds, and on the error when it fails too or fails before it's sent (the error's `message` also says it was retried; `detail` keeps the exact value for the failure itself). Pass `retry: false` to turn the retry off. The retry can occasionally hit the same race again (another subscription falling due just before it lands); it then fails with `transaction_failed`, and the next run collects that batch.
 
 The contract charges every auto-renewing subscription in `[offset, offset + limit)` whose renewal is due. A failed charge (low balance, used-up allowance, or more than one period late) doesn't stop the batch: it's counted in `failed` and that subscription's auto-renew is turned off. Run `process` at least once per billing period.
 
@@ -358,7 +360,7 @@ Errors are thrown as `PiSubscriptionError` with a `code`:
 | `transaction_not_confirmed` | Sent, but the outcome is unknown. Look up `txid` before sending again. |
 | `unexpected_response`, `rpc_error` | The RPC server answered with something the SDK couldn't read, or a request to it failed (or, before a retry, it stayed behind the failed transaction's ledger for 15 s). An `unexpected_response` with a `txid` means the transaction was already sent (it may have succeeded): look it up before running the batch again. |
 
-The merchant account pays the fee. On the default Pi Testnet contract a call has cost about 0.01 to 0.02 Pi. It grows with the number of subscriptions in the batch, and with rent: the contract extends the lifetime of every entry it touches, which costs more when entries are close to expiring. The SDK adds 50% headroom to the simulated resource fee (the unused part is refunded), so keep more than that available in the merchant account.
+The merchant account pays the fee. On the default Pi Testnet contract a call has cost about 0.01 to 0.02 Pi. It grows with the number of subscriptions in the batch, and with rent: the contract extends the lifetime of every entry it touches, which costs more when entries are close to expiring. The SDK adds 50% headroom to the simulated resource fee (the unused part is refunded). A call that retries pays the fee of two transactions, and a retry after `insufficient_refundable_fee` reserves 3x the simulated resource fee, so keep at least 3x a typical call's fee available in the merchant account, plus what the first attempt costs. With less, the retry fails with `transaction_rejected` (`txInsufficientBalance`).
 
 **Don't run `process` at the same time as A2U payments from the same wallet.** Every transaction uses the sending account's next sequence number. If the merchant secret is also your app wallet's seed (the one you pass to `new PiNetwork(apiKey, walletPrivateSeed)`), a `process` call and an A2U payment built at the same moment get the same sequence number, and only one of them lands. On Pi Testnet both outcomes happen:
 
@@ -366,6 +368,8 @@ The merchant account pays the fee. On the default Pi Testnet contract a call has
 - `process` lands and the payment's `submitPayment` fails or times out.
 
 To avoid it, run them one after the other (for example, run the scheduled `process` job when your server isn't sending payouts, or send both through one queue), or use a separate wallet for one of them.
+
+**Don't let scheduled `process` runs overlap either.** Two runs from the same wallet collide on the sequence number in the same way. A call can take up to `timeoutSecs` plus a few seconds (about 3 minutes by default, retry included), and a run that pages through many batches takes longer, so schedule runs further apart than that (hourly is plenty: renewals are due at most once per billing period), or skip a run while the previous one is still going.
 
 ## Troubleshooting
 
