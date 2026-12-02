@@ -494,12 +494,33 @@ describe("Subscription.process", () => {
       assert.equal(err.firstAttempt, undefined);
     });
 
-    it("retries a failed getTransaction instead of giving up", async () => {
-      let polls = 0;
-      stubServer({ transaction: () => (++polls === 1 ? Promise.reject(new Error("blip")) : rawSuccess()) });
-      const result = await Subscription.process(merchant.secret(), 7, 0, 20, options);
-      assert.deepEqual(result.result, RESULT);
-      assert.equal(polls, 2);
+    for (const [label, firstPoll] of [
+      ["a failed request", () => Promise.reject(new Error("blip"))],
+      ["an invalid status", () => ({ status: { toString: null } })],
+    ] as const) {
+      it(`polls getTransaction again after ${label}`, async () => {
+        let polls = 0;
+        const calls = stubServer({ transaction: () => (++polls === 1 ? firstPoll() : rawSuccess()) });
+        const result = await Subscription.process(merchant.secret(), 7, 0, 20, options);
+        assert.deepEqual(result.result, RESULT);
+        assert.deepEqual(calls.polled, [result.txid, result.txid]);
+        assert.equal(calls.sent.length, 1);
+      });
+    }
+
+    it("keeps the txid when the RPC returns an invalid status at the deadline", async () => {
+      const expire = expireAfterFirstPoll();
+      const calls = stubServer({
+        transaction: () => ({ ...expire(), status: { toString: null } }),
+      });
+      const err = await rejectsWith(
+        Subscription.process(merchant.secret(), 7, 0, 20, options),
+        "transaction_not_confirmed"
+      );
+      assert.equal(calls.sent.length, 1);
+      assert.equal(err.txid, calls.sent[0].hash().toString("hex"));
+      assert.equal(err.detail, "getTransaction: invalid status");
+      assert.equal(err.firstAttempt, undefined);
     });
 
     it("looks up the requested transaction again when the RPC returns a different successful transaction", async () => {
@@ -692,6 +713,24 @@ describe("Subscription.process", () => {
         assert.equal(err.detail, "NOT_FOUND");
         assert.deepEqual(err.firstAttempt, { txid: first, detail: "txFailed: invokeHostFunctionTrapped" });
         assert.match(err.message, new RegExp(`retried once: the first attempt, ${first}, failed with`));
+      });
+
+      it("names both transactions when the retry lookup returns an invalid status at the deadline", async () => {
+        let polls = 0;
+        const expire = expireAfterFirstPoll();
+        const calls = stubServer({
+          transaction: () =>
+            ++polls === 1 ? failedCall("invokeHostFunctionTrapped") : { ...expire(), status: { toString: null } },
+        });
+        const err = await rejectsWith(
+          Subscription.process(merchant.secret(), 7, 0, 20, options),
+          "transaction_not_confirmed"
+        );
+        assert.equal(calls.sent.length, 2);
+        const [first, second] = calls.sent.map((tx) => tx.hash().toString("hex"));
+        assert.equal(err.txid, second);
+        assert.equal(err.detail, "getTransaction: invalid status");
+        assert.deepEqual(err.firstAttempt, { txid: first, detail: "txFailed: invokeHostFunctionTrapped" });
       });
 
       it("doesn't send the retry when the window has run short by the time it's ready", async () => {

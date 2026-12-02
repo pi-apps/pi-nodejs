@@ -338,7 +338,7 @@ const waitForTransaction = async (
       lastDetail = errorText(err);
     }
     if (isObject(raw)) {
-      lastDetail = String(raw.status);
+      lastDetail = typeof raw.status === "string" ? raw.status : "getTransaction: invalid status";
       if (raw.status === "SUCCESS" || raw.status === "FAILED") {
         if (typeof raw.txHash !== "string" || raw.txHash.toLowerCase() !== txid) {
           lastDetail = "getTransaction: result hash did not match the requested transaction";
