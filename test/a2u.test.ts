@@ -56,10 +56,11 @@ type Reply = { status: number; body: unknown };
 
 let server: http.Server;
 let requests: Request[];
+let platformPayment: PaymentDTO;
 let submitReply: (body: string) => Reply;
 
 const route = (req: Request): Reply => {
-  if (req.method === "GET" && req.path === `/v2/payments/${PAYMENT_ID}`) return { status: 200, body: payment() };
+  if (req.method === "GET" && req.path === `/v2/payments/${PAYMENT_ID}`) return { status: 200, body: platformPayment };
   if (req.method === "GET" && req.path === `/accounts/${appWallet.publicKey()}`) {
     return {
       status: 200,
@@ -132,6 +133,7 @@ after(async () => {
 
 beforeEach(() => {
   requests = [];
+  platformPayment = payment();
   submitReply = () => ({
     status: 200,
     body: {
@@ -257,5 +259,23 @@ describe("A2U submitPayment against a Horizon stub", () => {
       return true;
     });
     assert.ok(!requests.some((r) => r.path.startsWith("/accounts/")));
+  });
+
+  it("refuses to resubmit a payment with an unverified linked transaction", async () => {
+    const txid = "ab".repeat(32);
+    platformPayment.transaction = { txid, verified: false, _link: `https://example.test/transactions/${txid}` };
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+
+    await assert.rejects(pi.submitPayment(PAYMENT_ID), (err: unknown) => {
+      assert.ok(err instanceof PiPaymentError);
+      assert.equal(err.code, "payment_already_has_linked_txid");
+      assert.equal(err.paymentId, PAYMENT_ID);
+      assert.equal(err.txid, txid);
+      return true;
+    });
+    assert.deepEqual(
+      requests.map((r) => `${r.method} ${r.path}`),
+      [`GET /v2/payments/${PAYMENT_ID}`]
+    );
   });
 });

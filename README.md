@@ -306,7 +306,7 @@ Returns the incomplete server payments reported by the Pi Platform. Use it to re
 
 1. If the payment has a linked transaction or you saved a `txid`, check the transaction on the payment's network. If you lost the hash after a submission attempt, check the app wallet's outgoing transactions for the payment ID in the memo. The payment object can have `transaction: null` until completion.
 2. If the matching payment transaction succeeded, call `completePayment(paymentId, txid)`.
-3. Once you verify that no earlier attempt succeeded and any pending attempt has expired or failed, submit the existing payment if it is still due, or cancel it.
+3. If the payment has no linked transaction, verify that no earlier attempt succeeded and any pending attempt has expired or failed. Then submit the existing payment if it is still due, or cancel it. If a transaction is already linked, `submitPayment` throws `PiPaymentError` with code `payment_already_has_linked_txid` even when the linked transaction is unverified. Keep that payment for reconciliation if you cannot complete it.
 
 If you don't know what the payment maps to in your business logic, use its `metadata` to find out. That's why `metadata` is required when creating a payment.
 
