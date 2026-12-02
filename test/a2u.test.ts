@@ -3,9 +3,9 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import * as StellarSdk from "@stellar/stellar-sdk";
-import PiNetwork, { PiPaymentError } from "../src/index";
-import { config } from "../src/config";
-import type { PaymentDTO } from "../src/types";
+import PiNetwork, { PiPaymentError } from "../src/index.js";
+import { config } from "../src/config.js";
+import type { PaymentDTO } from "../src/types/index.js";
 
 // A2U end to end against a local HTTP stub that stands in for both the Pi Platform API and Horizon, so the path
 // through @stellar/stellar-sdk's Horizon client (loadAccount, fetchBaseFee, fetchTimebounds, submitTransaction) runs
