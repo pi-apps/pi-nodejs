@@ -210,6 +210,23 @@ describe("Subscription.process with credentials in rpcUrl", () => {
     assertCredentialsInHeaderOnly();
   });
 
+  it("redacts URL credentials promptly in a long simulation diagnostic", async () => {
+    const diagnostic = Buffer.alloc(96 * 1024, 0x61).toString("base64");
+    const bareUrl = `http://127.0.0.1:${port}/soroban/rpc`;
+    const suffix = `; see ${bareUrl}/trace@1`;
+    simulationError = `${diagnostic} from ${authUrl()}${suffix}`;
+
+    const start = performance.now();
+    await assert.rejects(SmartContract.Subscription.process(merchant.secret(), 7, 0, 20, options()), (err: unknown) => {
+      assert.ok(err instanceof PiSubscriptionError);
+      assert.equal(err.code, "simulation_failed");
+      assert.ok(err.detail === `${diagnostic} from ${bareUrl}${suffix}`);
+      return true;
+    });
+    const elapsed = performance.now() - start;
+    assert.ok(elapsed < 2_000, `processing the simulation diagnostic took ${Math.round(elapsed)} ms`);
+  });
+
   it("keeps wrong credentials out of the error the server's refusal causes", async () => {
     await assert.rejects(
       SmartContract.Subscription.process(merchant.secret(), 7, 0, 20, options(authUrl(USER, `${PASSWORD}x`))),
