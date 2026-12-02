@@ -40,6 +40,7 @@
     "format": "prettier --write \"src/**/*.ts\"",
     "type-check": "tsc --noEmit && tsc -p tsconfig.test.json",
     "test": "PI_ENV=production node --import tsx --test test/*.test.ts",
+    "check:consumers": "yarn build && node scripts/check-consumer-types.mjs",
     "prepublishOnly": "yarn clean && yarn build && yarn type-check"
   },
   "devDependencies": {
