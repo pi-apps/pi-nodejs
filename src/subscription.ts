@@ -452,33 +452,6 @@ const readLookup = (raw: Record<string, unknown>, txid: string): Outcome | { kin
   };
 };
 
-type FirstAttempt = NonNullable<PiSubscriptionError["firstAttempt"]>;
-
-// What a retry builds on, from the failed first attempt (see buildAndSimulate in processSubscriptions).
-type RetryBasis = { afterSequence: string; afterLedger: number; maxTime: number };
-
-// Thrown inside a retry, before anything is sent, when too little of the validity window is left to send it.
-class RetryWindowClosed extends Error {}
-
-const windowLeftSecs = (maxTime: number) => maxTime - Date.now() / 1000;
-
-const retriedNote = (firstAttempt: FirstAttempt) =>
-  ` (retried once: the first attempt, ${firstAttempt.txid}, failed with ${firstAttempt.detail})`;
-
-// An error after a retry, with the first attempt added: it was included and its fee was paid, so the caller must
-// learn about it whatever happened next. It goes in firstAttempt and the message; detail keeps its exact value
-// (e.g. "NOT_FOUND") for callers that compare it. An error that isn't a PiSubscriptionError becomes
-// unexpected_response.
-const withFirstAttempt = (err: unknown, firstAttempt: FirstAttempt): PiSubscriptionError => {
-  const error =
-    err instanceof PiSubscriptionError
-      ? err
-      : new PiSubscriptionError("unexpected_response", { data: { detail: errorText(err) } });
-  error.firstAttempt = firstAttempt;
-  error.message += retriedNote(firstAttempt);
-  return error;
-};
-
 // Polls getTransaction until the transaction's outcome is confirmed, or throws transaction_not_confirmed once the
 // deadline has passed. A failed request or an answer that confirms nothing is polled again, so one network blip
 // doesn't end the wait early. A failure on chain is returned, not thrown, so the caller can decide whether to retry.
@@ -509,6 +482,30 @@ const waitForTransaction = async (
     }
     await sleep(POLL_INTERVAL_MS);
   }
+};
+
+type FirstAttempt = NonNullable<PiSubscriptionError["firstAttempt"]>;
+
+// What a retry builds on, from the failed first attempt (see buildAndSimulate in processSubscriptions).
+type RetryBasis = { afterSequence: string; afterLedger: number; maxTime: number };
+
+// Thrown inside a retry, before anything is sent, when too little of the validity window is left to send it.
+class RetryWindowClosed extends Error {}
+
+const windowLeftSecs = (maxTime: number) => maxTime - Date.now() / 1000;
+
+// An error after a retry, with the first attempt added: it was included and its fee was paid, so the caller must
+// learn about it whatever happened next. It goes in firstAttempt and the message; detail keeps its exact value
+// (e.g. "NOT_FOUND") for callers that compare it. An error that isn't a PiSubscriptionError becomes
+// unexpected_response.
+const withFirstAttempt = (err: unknown, firstAttempt: FirstAttempt): PiSubscriptionError => {
+  const error =
+    err instanceof PiSubscriptionError
+      ? err
+      : new PiSubscriptionError("unexpected_response", { data: { detail: errorText(err) } });
+  error.firstAttempt = firstAttempt;
+  error.message += ` (retried once: the first attempt, ${firstAttempt.txid}, failed with ${firstAttempt.detail})`;
+  return error;
 };
 
 /**
