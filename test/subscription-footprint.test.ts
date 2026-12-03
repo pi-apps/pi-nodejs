@@ -273,6 +273,9 @@ const trapped = (events: StellarSdk.xdr.DiagnosticEvent[] = []) => ({
 
 type LedgerReply = (keys: StellarSdk.xdr.LedgerKey[]) => unknown;
 
+// The most keys Pi's RPC server (like the reference Soroban RPC) accepts in one getLedgerEntries request.
+const MAX_KEYS_PER_REQUEST = 200;
+
 // The ledger: the merchant account, every entry of a non-config key unless listed in missing, and the cost settings.
 const ledger =
   ({
@@ -280,6 +283,10 @@ const ledger =
     costs = costEntries() as StellarSdk.xdr.LedgerEntryData[],
   } = {}): LedgerReply =>
   (keys) => {
+    // As Pi's RPC server answers a request for too many keys.
+    if (keys.length > MAX_KEYS_PER_REQUEST) {
+      throw new Error(`key count (${keys.length}) exceeds maximum supported (${MAX_KEYS_PER_REQUEST})`);
+    }
     const missingIds = new Set(missing.map((key) => key.toXDR("base64")));
     const settings = new Map(
       NETWORK_COST_KEYS.map((key, i) => [key.toXDR("base64"), i] as const).filter(([, i]) => costs[i] !== undefined)
@@ -589,6 +596,68 @@ describe("footprint guard", () => {
       });
       await Subscription.process(merchant.secret(), 7, 0, 20, options);
       assert.equal(sorobanData(calls.sent[0]).toXDR("base64"), asSimulated(60000));
+    });
+
+    describe("with a footprint larger than one getLedgerEntries request", () => {
+      // 150 subscriber accounts that are only read, and 60 more subscriptions that are written: 213 keys to read,
+      // more than the RPC server accepts in one request. Pi Testnet allows 400 footprint entries per transaction.
+      const manyRo = () => [
+        ...Array.from({ length: 150 }, (_, i) =>
+          accountKey(StellarSdk.Keypair.fromRawEd25519Seed(Buffer.alloc(32, i + 10)))
+        ),
+        instanceKey(),
+        codeKey(),
+      ];
+      const manyRw = () => [...rwKeys(), ...Array.from({ length: 60 }, (_, i) => dataKey("Sub", 1000 + i))];
+      const simulateMany = () => rawSimulation(1, manyRo(), manyRw());
+
+      it("splits the entries request and sends as simulated when the widened transaction would write too many entries", async () => {
+        const calls = stubServer({ simulate: simulateMany });
+        await Subscription.process(merchant.secret(), 7, 0, 20, options);
+        assert.ok(calls.ledgerRequests.every((keys) => keys.length <= MAX_KEYS_PER_REQUEST));
+        assert.equal(calls.ledgerRequests.length, 3, "the account, then the 213 keys in two requests");
+        const data = sorobanData(calls.sent[0]);
+        assert.equal(data.resources().footprint().readWrite().length, manyRw().length);
+        assert.equal(data.resources().writeBytes(), SIM_WRITE_BYTES);
+      });
+
+      it("widens across split requests when the network allows that many written entries", async () => {
+        const calls = stubServer({
+          simulate: simulateMany,
+          entries: ledger({ costs: costEntries({ ...COSTS, txMaxWriteEntries: 400 }) }),
+        });
+        await Subscription.process(merchant.secret(), 7, 0, 20, options);
+        assert.ok(calls.ledgerRequests.every((keys) => keys.length <= MAX_KEYS_PER_REQUEST));
+        const requested = calls.ledgerRequests.slice(1).flat();
+        assert.equal(new Set(ids(requested)).size, requested.length, "no key requested twice");
+        assert.equal(requested.length, 150 + manyRw().length + NETWORK_COST_KEYS.length);
+        const promoted = manyRo().slice(0, 150);
+        const footprint = sorobanData(calls.sent[0]).resources().footprint();
+        assert.deepEqual(ids(footprint.readWrite()), ids([...manyRw(), ...promoted]));
+        assert.deepEqual(ids(footprint.readOnly()), ids([instanceKey(), codeKey()]));
+      });
+
+      it("rejects an entry returned twice across the split requests", async () => {
+        const base = ledger();
+        const repeated = manyRo()[0];
+        let entriesRequests = 0;
+        const calls = stubServer({
+          simulate: simulateMany,
+          entries: (keys) => {
+            if (keys.length === 1) return base(keys);
+            const reply = base(keys) as { latestLedger: number; entries: unknown[] };
+            // The second request's reply also holds an entry the first one returned.
+            if (++entriesRequests === 2) reply.entries.push(...(base([repeated]) as typeof reply).entries);
+            return reply;
+          },
+        });
+        const err = await rejectsWith(
+          Subscription.process(merchant.secret(), 7, 0, 20, options),
+          "unexpected_response"
+        );
+        assert.match(String(err.detail), /^getLedgerEntries: /);
+        assert.equal(calls.sent.length, 0);
+      });
     });
 
     it("sends as simulated when the network lacks a cost setting", async () => {

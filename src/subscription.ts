@@ -192,45 +192,53 @@ const loadAccount = async (
   return new StellarSdk.Account(publicKey, sequence.toString());
 };
 
-// Reads ledger entries for the footprint guard, keyed by their base64 LedgerKey. A key the server doesn't have is
-// absent. Every returned entry must be one of the requested keys, readable, and of its key's type.
+// The most keys one getLedgerEntries request may hold: the limit of the reference Soroban RPC server, which Pi's
+// RPC server enforces too. A transaction's footprint can be larger (400 entries on Pi Testnet).
+const MAX_LEDGER_KEYS_PER_REQUEST = 200;
+
+// Reads ledger entries for the footprint guard, keyed by their base64 LedgerKey, in as many requests as the keys
+// need. A key the server doesn't have is absent. Every returned entry must be one of the requested keys (of that
+// request), returned once, readable, and of its key's type.
 const fetchLedgerEntries = async (
   server: StellarSdk.rpc.Server,
   keys: StellarSdk.xdr.LedgerKey[]
 ): Promise<Map<string, FetchedEntry>> => {
-  let raw: unknown;
-  try {
-    raw = await withTimeout(server._getLedgerEntries(...keys), REQUEST_TIMEOUT_MS, "getLedgerEntries");
-  } catch (err) {
-    throw new PiSubscriptionError("rpc_error", { data: { detail: `getLedgerEntries: ${errorText(err)}` } });
-  }
-  if (!isObject(raw) || typeof raw.latestLedger !== "number") {
-    throw new PiSubscriptionError("rpc_error", { data: { detail: "getLedgerEntries: no result" } });
-  }
-  const list = raw.entries ?? [];
-  const requested = new Map(keys.map((key) => [key.toXDR("base64"), key]));
   const entries = new Map<string, FetchedEntry>();
-  try {
-    if (!Array.isArray(list)) throw new Error("entries is not a list");
-    for (const item of list) {
-      if (!isObject(item)) throw new Error(`entry is not an object: ${valueText(item)}`);
-      const key = decodeXdr("entry key", item.key, (text) => StellarSdk.xdr.LedgerKey.fromXDR(text, "base64"));
-      const id = key.toXDR("base64");
-      if (!requested.has(id)) throw new Error("an entry for a key that wasn't requested");
-      if (entries.has(id)) throw new Error("the same entry twice");
-      const data = decodeXdr("entry xdr", item.xdr, (text) => StellarSdk.xdr.LedgerEntryData.fromXDR(text, "base64"));
-      if (data.switch().value !== key.switch().value) throw new Error("an entry of another type than its key");
-      // The network counts a written entry as its whole LedgerEntry: the data, lastModifiedLedgerSeq and ext.
-      const extSize =
-        item.extXdr === undefined
-          ? 4
-          : decodeXdr("entry extXdr", item.extXdr, (text) =>
-              StellarSdk.xdr.LedgerEntryExt.fromXDR(text, "base64")
-            ).toXDR().length;
-      entries.set(id, { data, size: data.toXDR().length + 4 + extSize });
+  for (let start = 0; start < keys.length; start += MAX_LEDGER_KEYS_PER_REQUEST) {
+    const chunk = keys.slice(start, start + MAX_LEDGER_KEYS_PER_REQUEST);
+    let raw: unknown;
+    try {
+      raw = await withTimeout(server._getLedgerEntries(...chunk), REQUEST_TIMEOUT_MS, "getLedgerEntries");
+    } catch (err) {
+      throw new PiSubscriptionError("rpc_error", { data: { detail: `getLedgerEntries: ${errorText(err)}` } });
     }
-  } catch (err) {
-    throw new PiSubscriptionError("unexpected_response", { data: { detail: `getLedgerEntries: ${errorText(err)}` } });
+    if (!isObject(raw) || typeof raw.latestLedger !== "number") {
+      throw new PiSubscriptionError("rpc_error", { data: { detail: "getLedgerEntries: no result" } });
+    }
+    const list = raw.entries ?? [];
+    const requested = new Set(chunk.map((key) => key.toXDR("base64")));
+    try {
+      if (!Array.isArray(list)) throw new Error("entries is not a list");
+      for (const item of list) {
+        if (!isObject(item)) throw new Error(`entry is not an object: ${valueText(item)}`);
+        const key = decodeXdr("entry key", item.key, (text) => StellarSdk.xdr.LedgerKey.fromXDR(text, "base64"));
+        const id = key.toXDR("base64");
+        if (!requested.has(id)) throw new Error("an entry for a key that wasn't requested");
+        if (entries.has(id)) throw new Error("the same entry twice");
+        const data = decodeXdr("entry xdr", item.xdr, (text) => StellarSdk.xdr.LedgerEntryData.fromXDR(text, "base64"));
+        if (data.switch().value !== key.switch().value) throw new Error("an entry of another type than its key");
+        // The network counts a written entry as its whole LedgerEntry: the data, lastModifiedLedgerSeq and ext.
+        const extSize =
+          item.extXdr === undefined
+            ? 4
+            : decodeXdr("entry extXdr", item.extXdr, (text) =>
+                StellarSdk.xdr.LedgerEntryExt.fromXDR(text, "base64")
+              ).toXDR().length;
+        entries.set(id, { data, size: data.toXDR().length + 4 + extSize });
+      }
+    } catch (err) {
+      throw new PiSubscriptionError("unexpected_response", { data: { detail: `getLedgerEntries: ${errorText(err)}` } });
+    }
   }
   return entries;
 };
