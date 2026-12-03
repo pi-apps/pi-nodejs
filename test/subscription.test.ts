@@ -439,6 +439,22 @@ describe("Subscription.process", () => {
       await rejectsWith(Subscription.process(merchant.secret(), 7, 0, 20, options), "unexpected_response");
     });
 
+    it("rejects a raw simulation that claims it has already been parsed", async () => {
+      const calls = stubServer({ simulate: () => ({ _parsed: true, latestLedger: 100, error: { toString: null } }) });
+      const err = await rejectsWith(Subscription.process(merchant.secret(), 7, 0, 20, options), "unexpected_response");
+      assert.match(err.detail ?? "", /parsed/);
+      assert.equal(calls.sent.length, 0);
+    });
+
+    it("doesn't submit when a simulation contains a non-text error alongside success fields", async () => {
+      const calls = stubServer({ simulate: () => ({ ...rawSimulation(), error: { message: "simulation failed" } }) });
+      const sign = mock.method(StellarSdk.Transaction.prototype, "sign");
+      const err = await rejectsWith(Subscription.process(merchant.secret(), 7, 0, 20, options), "unexpected_response");
+      assert.match(err.detail ?? "", /error/);
+      assert.equal(sign.mock.callCount(), 0);
+      assert.equal(calls.sent.length, 0);
+    });
+
     it("never signs a minResourceFee that isn't a non-negative integer", async () => {
       for (const fee of ["-2000000", "abc", "1.5", undefined, { toString: null }, ["1"]]) {
         const calls = stubServer({ simulate: () => ({ ...rawSimulation(), minResourceFee: fee }) });
@@ -1179,6 +1195,27 @@ describe("Subscription.process", () => {
           assert.match(String(err.detail), /^Simulation latestLedger: /);
           mock.restoreAll();
         }
+      });
+
+      it("doesn't sign a retry when its fresh simulation omits transaction data", async () => {
+        let simulations = 0;
+        const calls = stubServer({
+          simulate: () => (++simulations === 1 ? rawSimulation() : { ...rawSimulation(), transactionData: undefined }),
+          transaction: () => failedCall("invokeHostFunctionTrapped"),
+        });
+        const sign = mock.method(StellarSdk.Transaction.prototype, "sign");
+        const err = await rejectsWith(
+          Subscription.process(merchant.secret(), 7, 0, 20, options),
+          "unexpected_response"
+        );
+        assert.match(err.detail ?? "", /transactionData/);
+        assert.equal(sign.mock.callCount(), 1);
+        assert.equal(calls.sent.length, 1);
+        assert.equal(err.txid, undefined);
+        assert.deepEqual(err.firstAttempt, {
+          txid: calls.sent[0].hash().toString("hex"),
+          detail: "txFailed: invokeHostFunctionTrapped",
+        });
       });
 
       it("isn't retried when the failed transaction's ledger is missing or unreadable", async () => {

@@ -198,7 +198,23 @@ const simulate = async (
     throw new PiSubscriptionError("rpc_error", { data: { detail: "simulateTransaction: no result" } });
   }
   try {
-    return StellarSdk.rpc.parseRawSimulation(raw as unknown as StellarSdk.rpc.Api.RawSimulateTransactionResponse);
+    // Only the SDK's parsed response should carry this marker. It makes the parser skip XDR decoding.
+    if (raw._parsed) throw new Error("Raw response was marked as parsed.");
+    if (raw.error !== undefined && typeof raw.error !== "string") throw new Error("Simulation error is not text.");
+
+    const simulation = StellarSdk.rpc.parseRawSimulation(
+      raw as unknown as StellarSdk.rpc.Api.RawSimulateTransactionResponse
+    );
+    // The SDK substitutes an empty footprint and zero resource limits when transactionData is missing.
+    if (
+      StellarSdk.rpc.Api.isSimulationSuccess(simulation) &&
+      simulation.result &&
+      !StellarSdk.rpc.Api.isSimulationRestore(simulation) &&
+      (typeof raw.transactionData !== "string" || raw.transactionData.length === 0)
+    ) {
+      throw new Error("Simulation returned a result without transactionData.");
+    }
+    return simulation;
   } catch (err) {
     throw new PiSubscriptionError("unexpected_response", { data: { detail: `Simulation: ${errorText(err)}` } });
   }
