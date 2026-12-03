@@ -205,14 +205,20 @@ const simulate = async (
     const simulation = StellarSdk.rpc.parseRawSimulation(
       raw as unknown as StellarSdk.rpc.Api.RawSimulateTransactionResponse
     );
-    // The SDK substitutes an empty footprint and zero resource limits when transactionData is missing.
     if (
       StellarSdk.rpc.Api.isSimulationSuccess(simulation) &&
       simulation.result &&
-      !StellarSdk.rpc.Api.isSimulationRestore(simulation) &&
-      (typeof raw.transactionData !== "string" || raw.transactionData.length === 0)
+      !StellarSdk.rpc.Api.isSimulationRestore(simulation)
     ) {
-      throw new Error("Simulation returned a result without transactionData.");
+      // The SDK substitutes an empty footprint and zero resource limits when transactionData is missing.
+      if (typeof raw.transactionData !== "string" || raw.transactionData.length === 0) {
+        throw new Error("Simulation returned a result without transactionData.");
+      }
+      // The SDK takes the first result and substitutes void for missing XDR. This call has exactly one invocation.
+      const results = raw.results;
+      if (!Array.isArray(results) || results.length !== 1 || typeof results[0].xdr !== "string" || !results[0].xdr) {
+        throw new Error("Simulation did not return exactly one invocation result with return value XDR.");
+      }
     }
     return simulation;
   } catch (err) {
@@ -372,14 +378,17 @@ const waitForTransaction = async (
       if (raw.status === "SUCCESS" || raw.status === "FAILED") {
         if (typeof raw.txHash !== "string" || raw.txHash.toLowerCase() !== txid) {
           lastDetail = "getTransaction: result hash did not match the requested transaction";
-        } else if (raw.status === "SUCCESS") {
-          return successResult(raw, txid);
         } else {
           const code = resultCode(raw.resultXdr);
-          if (!isSuccessCode(code)) {
-            return { failedResultXdr: raw.resultXdr, ledger: toLedger(raw.ledger) };
+          if (raw.status === "SUCCESS") {
+            if (code === undefined || isSuccessCode(code)) return successResult(raw, txid);
+            lastDetail = "getTransaction: SUCCESS status with a failed transaction result";
+          } else {
+            if (!isSuccessCode(code)) {
+              return { failedResultXdr: raw.resultXdr, ledger: toLedger(raw.ledger) };
+            }
+            lastDetail = "getTransaction: FAILED status with a successful transaction result";
           }
-          lastDetail = "getTransaction: FAILED status with a successful transaction result";
         }
       }
     } else if (raw !== undefined || lastDetail === undefined) {

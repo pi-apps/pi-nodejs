@@ -649,6 +649,23 @@ describe("Subscription.process", () => {
       assert.equal(calls.sent.length, 1);
     });
 
+    it("polls again when a successful lookup contains a failed transaction result", async () => {
+      let polls = 0;
+      const calls = stubServer({
+        transaction: () =>
+          ++polls === 1
+            ? {
+                ...rawSuccess(undefined, 100),
+                resultXdr: transactionResultXdr(xdr.TransactionResultResult.txFailed([])),
+              }
+            : { ...rawSuccess(), resultXdr: transactionResultXdr(xdr.TransactionResultResult.txSuccess([])) },
+      });
+      const result = await Subscription.process(merchant.secret(), 7, 0, 20, options);
+      assert.equal(result.ledger, 101);
+      assert.deepEqual(calls.polled, [result.txid, result.txid]);
+      assert.equal(calls.sent.length, 1);
+    });
+
     it("reports a failed transaction as transaction_failed with its result code", async () => {
       const calls = stubServer({
         transaction: () => ({
@@ -846,6 +863,28 @@ describe("Subscription.process", () => {
         assert.equal(err.txid, second);
         assert.equal(err.detail, "getTransaction: invalid status");
         assert.deepEqual(err.firstAttempt, { txid: first, detail: "txFailed: invokeHostFunctionTrapped" });
+      });
+
+      it("keeps the retry unconfirmed when its successful lookup contradicts the result XDR", async () => {
+        const expire = expireAfterFirstPoll();
+        const calls = stubServer({
+          transaction: () => {
+            const failed = failedCall("invokeHostFunctionTrapped");
+            if (calls.sent.length === 1) return failed;
+            expire();
+            return { ...rawSuccess(), resultXdr: failed.resultXdr };
+          },
+        });
+        const err = await rejectsWith(
+          Subscription.process(merchant.secret(), 7, 0, 20, options),
+          "transaction_not_confirmed"
+        );
+        assert.equal(calls.sent.length, 2);
+        const [first, second] = calls.sent.map((tx) => tx.hash().toString("hex"));
+        assert.equal(err.txid, second);
+        assert.equal(err.detail, "getTransaction: SUCCESS status with a failed transaction result");
+        assert.deepEqual(err.firstAttempt, { txid: first, detail: "txFailed: invokeHostFunctionTrapped" });
+        assert.deepEqual(calls.polled, [first, second]);
       });
 
       it("keeps the retry hash when the send error can't be formatted", async () => {
@@ -1221,6 +1260,34 @@ describe("Subscription.process", () => {
           mock.restoreAll();
         }
       });
+
+      const [invocationResult] = rawSimulation().results;
+      for (const [label, results] of [
+        ["a missing return value", [{ auth: [] }]],
+        ["an empty return value", [{ auth: [], xdr: "" }]],
+        ["multiple invocation results", [invocationResult, invocationResult]],
+      ] as const) {
+        it(`doesn't sign a retry when its simulation has ${label}`, async () => {
+          let simulations = 0;
+          const calls = stubServer({
+            simulate: () => (++simulations === 1 ? rawSimulation() : { ...rawSimulation(), results }),
+            transaction: () => failedCall("invokeHostFunctionTrapped"),
+          });
+          const sign = mock.method(StellarSdk.Transaction.prototype, "sign");
+          const err = await rejectsWith(
+            Subscription.process(merchant.secret(), 7, 0, 20, options),
+            "unexpected_response"
+          );
+          assert.match(err.detail ?? "", /invocation result/);
+          assert.equal(sign.mock.callCount(), 1);
+          assert.equal(calls.sent.length, 1);
+          assert.equal(err.txid, undefined);
+          assert.deepEqual(err.firstAttempt, {
+            txid: calls.sent[0].hash().toString("hex"),
+            detail: "txFailed: invokeHostFunctionTrapped",
+          });
+        });
+      }
 
       it("isn't retried when the failed transaction's ledger is missing or unreadable", async () => {
         for (const ledger of [undefined, null, "100", 100.5, Number.NaN, -1, 0, 2 ** 32]) {
