@@ -1198,24 +1198,28 @@ describe("Subscription.process", () => {
       });
 
       it("doesn't sign a retry when its fresh simulation omits transaction data", async () => {
-        let simulations = 0;
-        const calls = stubServer({
-          simulate: () => (++simulations === 1 ? rawSimulation() : { ...rawSimulation(), transactionData: undefined }),
-          transaction: () => failedCall("invokeHostFunctionTrapped"),
-        });
-        const sign = mock.method(StellarSdk.Transaction.prototype, "sign");
-        const err = await rejectsWith(
-          Subscription.process(merchant.secret(), 7, 0, 20, options),
-          "unexpected_response"
-        );
-        assert.match(err.detail ?? "", /transactionData/);
-        assert.equal(sign.mock.callCount(), 1);
-        assert.equal(calls.sent.length, 1);
-        assert.equal(err.txid, undefined);
-        assert.deepEqual(err.firstAttempt, {
-          txid: calls.sent[0].hash().toString("hex"),
-          detail: "txFailed: invokeHostFunctionTrapped",
-        });
+        // The SDK substitutes an empty footprint for an empty string just as for a missing value.
+        for (const transactionData of [undefined, ""]) {
+          let simulations = 0;
+          const calls = stubServer({
+            simulate: () => (++simulations === 1 ? rawSimulation() : { ...rawSimulation(), transactionData }),
+            transaction: () => failedCall("invokeHostFunctionTrapped"),
+          });
+          const sign = mock.method(StellarSdk.Transaction.prototype, "sign");
+          const err = await rejectsWith(
+            Subscription.process(merchant.secret(), 7, 0, 20, options),
+            "unexpected_response"
+          );
+          assert.match(err.detail ?? "", /transactionData/, JSON.stringify(transactionData));
+          assert.equal(sign.mock.callCount(), 1, JSON.stringify(transactionData));
+          assert.equal(calls.sent.length, 1);
+          assert.equal(err.txid, undefined);
+          assert.deepEqual(err.firstAttempt, {
+            txid: calls.sent[0].hash().toString("hex"),
+            detail: "txFailed: invokeHostFunctionTrapped",
+          });
+          mock.restoreAll();
+        }
       });
 
       it("isn't retried when the failed transaction's ledger is missing or unreadable", async () => {
