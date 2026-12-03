@@ -383,7 +383,7 @@ The merchant account pays the fee. On the default Pi Testnet contract a call has
 
 To avoid it, run them one after the other (for example, run the scheduled `process` job when your server isn't sending payouts, or send both through one queue), or use a separate wallet for one of them.
 
-**Don't let scheduled `process` runs overlap either.** Overlapping runs from the same wallet can take the same sequence number. With a slow RPC server, allow about 95 seconds for a call or `timeoutSecs` plus 45 seconds, whichever is longer (under 4 minutes by default, retry included). The account lookup starts before the validity window, and simulation and submission can each take up to 30 seconds even with a short window. A run that pages through many batches takes longer, so schedule runs further apart or skip a run while the previous one is still going.
+**Don't let scheduled `process` runs overlap either.** Overlapping runs from the same wallet can take the same sequence number. Wait for the previous run to finish before starting another, including all batches if it processes multiple pages. On Pi Testnet, allow roughly the greater of `timeoutSecs` plus 45 seconds or 185 seconds when the RPC server is slow. The account lookup, simulation and submission can each take up to 30 seconds, and the footprint guard can make up to three additional 30-second requests before the first submission. A short transaction validity window does not shorten these requests.
 
 ## Troubleshooting
 
