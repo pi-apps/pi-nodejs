@@ -358,7 +358,9 @@ What it does, in order:
 3. Simulates the call. With `mode: "simulate"` it stops here and resolves with the `ProcessResult` the call would produce.
 4. With `mode: "submit"` (the default) it signs the call, sends it and waits for the result, then resolves with `{ txid, ledger, result }`. The confirmation wait uses the transaction's validity window plus time for RPC polling. Account loading and simulation also take time.
 
-The contract charges every auto-renewing subscription in `[offset, offset + limit)` whose renewal is due. A failed charge (low balance, used-up allowance, or more than one period late) doesn't stop the batch: it's counted in `failed` and that subscription's auto-renew is turned off. Run `process` at least once per billing period.
+The contract charges every auto-renewing subscription in `[offset, offset + limit)` whose renewal is due. A failed charge (low balance, used-up allowance, or more than one period late) doesn't stop the batch (except in the known issue below): it's counted in `failed` and that subscription's auto-renew is turned off. Run `process` at least once per billing period.
+
+**Known issue: a subscriber just above the minimum balance fails the whole batch.** Pi's RPC currently simulates with a higher minimum account balance (1 Pi for an account without subentries) than the network enforces (0.98 Pi). If a subscriber's balance after the charge would fall between the two, the simulation counts that charge as `failed`, but the network lets it go through. The transaction wasn't prepared for that write, so the whole call fails on chain (`transaction_failed` with `txFailed: invokeHostFunctionTrapped`). Nobody in the batch is charged, and the merchant pays the transaction fees. Running the same batch again fails the same way until that subscriber's balance changes. To get the rest of the batch charged, preview it with `limit: 1` for each subscription and send the ranges around the one that fails. Subscribers who keep at least 1 Pi plus the price aren't affected.
 
 Errors are thrown as `PiSubscriptionError` with a `code`:
 
