@@ -904,6 +904,58 @@ describe("Subscription.process", () => {
         assert.match(String(err.detail), /FAILED status with a successful transaction result/);
       });
 
+      it("polls the first hash again when a retryable failure carries successful contract metadata", async () => {
+        let polls = 0;
+        const failed = failedCall("invokeHostFunctionTrapped");
+        const success = rawSuccess();
+        const calls = stubServer({
+          transaction: () => (++polls === 1 ? { ...failed, resultMetaXdr: success.resultMetaXdr } : success),
+        });
+        const result = await Subscription.process(merchant.secret(), 7, 0, 20, options);
+        const firstHash = calls.sent[0].hash().toString("hex");
+        assert.equal(calls.sent.length, 1);
+        assert.equal(calls.simulated.length, 1);
+        assert.deepEqual(calls.polled, [firstHash, firstHash]);
+        assert.equal(result.txid, firstHash);
+        assert.equal(result.firstAttempt, undefined);
+      });
+
+      it("keeps a retry unconfirmed when its failed lookup carries successful contract metadata", async () => {
+        const failed = failedCall("invokeHostFunctionTrapped");
+        const successfulMeta = new xdr.TransactionMeta(
+          4,
+          new xdr.TransactionMetaV4({
+            ext: new xdr.ExtensionPoint(0),
+            txChangesBefore: [],
+            operations: [],
+            txChangesAfter: [],
+            sorobanMeta: new xdr.SorobanTransactionMetaV2({
+              ext: new xdr.SorobanTransactionMetaExt(0),
+              returnValue: processResultScVal(RESULT),
+            }),
+            events: [],
+            diagnosticEvents: [],
+          })
+        ).toXDR("base64");
+        const expire = expireAfterFirstPoll();
+        let polls = 0;
+        const calls = stubServer({
+          transaction: () => {
+            if (++polls === 1) return failed;
+            expire();
+            return { ...failed, resultMetaXdr: successfulMeta };
+          },
+        });
+        const err = await rejectsWith(
+          Subscription.process(merchant.secret(), 7, 0, 20, options),
+          "transaction_not_confirmed"
+        );
+        assert.equal(calls.sent.length, 2);
+        assert.equal(err.txid, calls.sent[1].hash().toString("hex"));
+        assert.equal(err.firstAttempt?.txid, calls.sent[0].hash().toString("hex"));
+        assert.equal(err.detail, "getTransaction: FAILED status with a contract return value");
+      });
+
       it("doesn't retry a failure result with more operations than the submitted transaction", async () => {
         const { resultXdr } = failedCall("invokeHostFunctionTrapped");
         const [op] = xdr.TransactionResult.fromXDR(resultXdr, "base64").result().results();
@@ -930,7 +982,10 @@ describe("Subscription.process", () => {
           // The first attempt used sequence 42, so the RPC server now reports 42.
           const calls = stubServer({
             ledgerEntries: () => accountEntries(calls.ledgerEntries === 1 ? "41" : "42"),
-            transaction: () => (++polls === 1 ? failedCall(code) : rawSuccess()),
+            transaction: () =>
+              ++polls === 1
+                ? { ...failedCall(code), resultMetaXdr: resultMetaXdr(xdr.ScVal.scvBool(false)) }
+                : rawSuccess(),
           });
           const result = await Subscription.process(merchant.secret(), 7, 0, 20, options);
 

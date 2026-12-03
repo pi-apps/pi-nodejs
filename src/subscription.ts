@@ -382,6 +382,24 @@ const send = async (server: StellarSdk.rpc.Server, transaction: StellarSdk.Trans
   }
 };
 
+const readSorobanReturnValue = (metaXdr: unknown): StellarSdk.xdr.ScVal | null | undefined => {
+  if (typeof metaXdr !== "string") throw new Error("Missing transaction metadata XDR.");
+  const meta = StellarSdk.xdr.TransactionMeta.fromXDR(metaXdr, "base64");
+  const sorobanMeta = meta.switch() === 3 ? meta.v3().sorobanMeta() : meta.switch() === 4 ? meta.v4().sorobanMeta() : null;
+  return sorobanMeta?.returnValue();
+};
+
+const hasProcessReturnValue = (metaXdr: unknown): boolean => {
+  if (typeof metaXdr !== "string") return false;
+  try {
+    // Core only writes the invocation return value on success. V3 failure metadata can still have a default
+    // value; the process() return value is a map.
+    return readSorobanReturnValue(metaXdr)?.switch().name === "scvMap";
+  } catch {
+    return false;
+  }
+};
+
 // The ProcessResult a successful transaction returned. The transaction succeeded, so anything missing or
 // unreadable here is unexpected_response, with the txid.
 const successResult = (raw: Record<string, unknown>, txid: string): ProcessSubmitResult => {
@@ -393,10 +411,7 @@ const successResult = (raw: Record<string, unknown>, txid: string): ProcessSubmi
   }
   let returnValue: StellarSdk.xdr.ScVal | null | undefined;
   try {
-    const meta = StellarSdk.xdr.TransactionMeta.fromXDR(raw.resultMetaXdr as string, "base64");
-    const sorobanMeta =
-      meta.switch() === 3 ? meta.v3().sorobanMeta() : meta.switch() === 4 ? meta.v4().sorobanMeta() : null;
-    returnValue = sorobanMeta?.returnValue();
+    returnValue = readSorobanReturnValue(raw.resultMetaXdr);
   } catch (err) {
     throw new PiSubscriptionError("unexpected_response", {
       data: { txid, detail: `Transaction result: ${errorText(err)}` },
@@ -472,11 +487,12 @@ const waitForTransaction = async (
             // a retry, so this can't cause a second charge. A readable failure code contradicts the status.
             if (code === undefined || isSuccessCode(code)) return successResult(raw, txid);
             lastDetail = "getTransaction: SUCCESS status with a failed transaction result";
-          } else {
-            if (!isSuccessCode(code)) {
-              return { failedResultXdr: raw.resultXdr, ledger: toLedger(raw.ledger) };
-            }
+          } else if (isSuccessCode(code)) {
             lastDetail = "getTransaction: FAILED status with a successful transaction result";
+          } else if (hasProcessReturnValue(raw.resultMetaXdr)) {
+            lastDetail = "getTransaction: FAILED status with a contract return value";
+          } else {
+            return { failedResultXdr: raw.resultXdr, ledger: toLedger(raw.ledger) };
           }
         }
       }
