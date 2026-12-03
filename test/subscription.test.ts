@@ -272,11 +272,7 @@ describe("Subscription.process", () => {
       () => Subscription.process(merchant.secret(), 7, 0, 20, { ...options, mode: false as never }),
       "invalid_mode",
     ],
-    [
-      "null options",
-      () => Subscription.process(merchant.secret(), 7, 0, 20, null as never),
-      "invalid_options",
-    ],
+    ["null options", () => Subscription.process(merchant.secret(), 7, 0, 20, null as never), "invalid_options"],
     [
       "the mode as a 5th argument instead of in options",
       () => Subscription.process(merchant.secret(), 7, 0, 20, "simulate" as never),
@@ -463,7 +459,10 @@ describe("Subscription.process", () => {
           "unexpected_response"
         );
         assert.equal(calls.sent.length, 0, JSON.stringify(fee));
-        assert.equal(err.detail, `minResourceFee is not a non-negative integer: ${JSON.stringify(fee) ?? "undefined"}`);
+        assert.equal(
+          err.detail,
+          `Simulation: minResourceFee is not a non-negative integer: ${JSON.stringify(fee) ?? "undefined"}`
+        );
         mock.restoreAll();
       }
     });
@@ -703,6 +702,119 @@ describe("Subscription.process", () => {
             ),
           ])
         ),
+      });
+
+      // Every simulateTransaction reply outside the shapes the call accepts (error, restore needed, success with
+      // exactly one readable result) is unexpected_response before anything is signed, on either attempt.
+      describe("malformed simulation replies", () => {
+        const good = rawSimulation();
+        const [invocation] = good.results;
+        const withoutKey = (key: string) => () => {
+          const reply: Record<string, unknown> = rawSimulation();
+          delete reply[key];
+          return reply;
+        };
+        const malformed: [string, () => unknown][] = [
+          ["missing transactionData", withoutKey("transactionData")],
+          ["empty transactionData", () => ({ ...good, transactionData: "" })],
+          ["undecodable transactionData", () => ({ ...good, transactionData: "YWI=" })],
+          ["non-string transactionData", () => ({ ...good, transactionData: 7 })],
+          ["missing results", withoutKey("results")],
+          ["empty results", () => ({ ...good, results: [] })],
+          ["results that aren't a list", () => ({ ...good, results: invocation })],
+          ["a result that isn't an object", () => ({ ...good, results: [invocation.xdr] })],
+          ["a result without xdr", () => ({ ...good, results: [{ auth: [] }] })],
+          ["a result with empty xdr", () => ({ ...good, results: [{ auth: [], xdr: "" }] })],
+          ["a result with undecodable xdr", () => ({ ...good, results: [{ auth: [], xdr: "YWI=" }] })],
+          ["multiple results", () => ({ ...good, results: [invocation, invocation] })],
+          ["auth that isn't a list", () => ({ ...good, results: [{ ...invocation, auth: "" }] })],
+          ["a non-string auth entry", () => ({ ...good, results: [{ ...invocation, auth: [1] }] })],
+          ["an undecodable auth entry", () => ({ ...good, results: [{ ...invocation, auth: ["YWI="] }] })],
+          ["a non-string error", () => ({ id: "sim", latestLedger: 100, error: { message: "failed" } })],
+          ["an empty error", () => ({ id: "sim", latestLedger: 100, error: "" })],
+          ["an error alongside success fields", () => ({ ...good, error: "HostError: Error(Contract, #9)" })],
+          ["_parsed on a success", () => ({ ...good, _parsed: true })],
+          ["_parsed: false", () => ({ ...good, _parsed: false })],
+          ["missing minResourceFee", withoutKey("minResourceFee")],
+          ["missing latestLedger", withoutKey("latestLedger")],
+          ["a non-integer latestLedger", () => ({ ...good, latestLedger: 100.5 })],
+          ["a string latestLedger", () => ({ ...good, latestLedger: "100" })],
+          ["events that aren't a list", () => ({ ...good, events: "AAAA" })],
+          ["an undecodable event", () => ({ ...good, events: ["YWI="] })],
+          [
+            "a restorePreamble alongside an error",
+            () => ({
+              id: "sim",
+              latestLedger: 100,
+              error: "HostError",
+              restorePreamble: { minResourceFee: "10", transactionData: good.transactionData },
+            }),
+          ],
+          ["a restorePreamble that isn't an object", () => ({ ...good, restorePreamble: "yes" })],
+          [
+            "a restorePreamble with empty transactionData",
+            () => ({ ...good, restorePreamble: { minResourceFee: "10", transactionData: "" } }),
+          ],
+          [
+            "a restorePreamble without minResourceFee",
+            () => ({ ...good, restorePreamble: { transactionData: good.transactionData } }),
+          ],
+        ];
+
+        for (const [label, reply] of malformed) {
+          it(`${label}: unexpected_response, nothing signed or sent, on the first attempt and on the retry`, async () => {
+            // simulate mode
+            let calls = stubServer({ simulate: reply });
+            let err = await rejectsWith(
+              Subscription.process(merchant.secret(), 7, 0, 20, { ...options, mode: "simulate" }),
+              "unexpected_response"
+            );
+            assert.match(err.detail ?? "", /^Simulation: /);
+            mock.restoreAll();
+
+            // first attempt
+            calls = stubServer({ simulate: reply });
+            let sign = mock.method(StellarSdk.Transaction.prototype, "sign");
+            err = await rejectsWith(Subscription.process(merchant.secret(), 7, 0, 20, options), "unexpected_response");
+            assert.match(err.detail ?? "", /^Simulation: /);
+            assert.equal(err.firstAttempt, undefined);
+            assert.equal(sign.mock.callCount(), 0);
+            assert.equal(calls.sent.length, 0);
+            mock.restoreAll();
+
+            // retry: the first attempt failed on chain, the retry's simulation is malformed
+            let simulations = 0;
+            calls = stubServer({
+              simulate: () => (++simulations === 1 ? rawSimulation() : reply()),
+              transaction: () => failedCall("invokeHostFunctionTrapped"),
+            });
+            sign = mock.method(StellarSdk.Transaction.prototype, "sign");
+            err = await rejectsWith(Subscription.process(merchant.secret(), 7, 0, 20, options), "unexpected_response");
+            assert.match(err.detail ?? "", /^Simulation: /);
+            assert.equal(calls.simulated.length, 2);
+            assert.equal(sign.mock.callCount(), 1, "only the first attempt was signed");
+            assert.equal(calls.sent.length, 1, "only the first attempt was sent");
+            assert.equal(err.txid, undefined);
+            assert.deepEqual(err.firstAttempt, {
+              txid: calls.sent[0].hash().toString("hex"),
+              detail: "txFailed: invokeHostFunctionTrapped",
+            });
+          });
+        }
+
+        it("accepts a success reply without auth and with an empty events list, in both modes", async () => {
+          const reply = () => ({ ...good, events: [], results: [{ xdr: invocation.xdr }] });
+          stubServer({ simulate: reply });
+          assert.deepEqual(
+            await Subscription.process(merchant.secret(), 7, 0, 20, { ...options, mode: "simulate" }),
+            RESULT
+          );
+          mock.restoreAll();
+          const calls = stubServer({ simulate: reply });
+          const result = await Subscription.process(merchant.secret(), 7, 0, 20, options);
+          assert.deepEqual(result.result, RESULT);
+          assert.equal(calls.sent.length, 1);
+        });
       });
 
       it("doesn't retry an apparent failure with a missing or different transaction hash", async () => {
@@ -1014,7 +1126,10 @@ describe("Subscription.process", () => {
           transaction: () => failedCall("invokeHostFunctionTrapped"),
         });
         const err = await rejectsWith(Subscription.process(merchant.secret(), 7, 0, 20, options), "transaction_failed");
-        assert.deepEqual(calls.sent.map((tx) => tx.sequence), ["9223372036854775807"]);
+        assert.deepEqual(
+          calls.sent.map((tx) => tx.sequence),
+          ["9223372036854775807"]
+        );
         assert.equal(calls.simulated.length, 1);
         assert.equal(err.txid, calls.sent[0].hash().toString("hex"));
         assert.equal(err.firstAttempt, undefined);
@@ -1231,7 +1346,7 @@ describe("Subscription.process", () => {
             txid: calls.sent[0].hash().toString("hex"),
             detail: "txFailed: invokeHostFunctionTrapped",
           });
-          assert.match(String(err.detail), /^Simulation latestLedger: /);
+          assert.match(String(err.detail), /^Simulation: latestLedger is not a ledger number: /);
           mock.restoreAll();
         }
       });

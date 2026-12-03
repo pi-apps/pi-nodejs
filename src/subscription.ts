@@ -183,11 +183,113 @@ const loadAccount = async (
   return new StellarSdk.Account(publicKey, sequence.toString());
 };
 
+// The simulateTransaction replies this call can legitimately get. Each is checked in full before anything is used:
+// the SDK's parseRawSimulation doesn't reject a malformed reply but fills in defaults (an empty footprint and zero
+// resource limits for missing transactionData, void for a missing return value, the first of several results), and
+// skips decoding altogether when the reply carries _parsed.
+type CheckedSimulation =
+  | { kind: "error"; latestLedger: number; error: string }
+  | { kind: "restore"; latestLedger: number }
+  | {
+      kind: "success";
+      latestLedger: number;
+      minResourceFee: bigint;
+      retval: StellarSdk.xdr.ScVal;
+      response: StellarSdk.rpc.Api.SimulateTransactionSuccessResponse;
+    };
+
+const isDigits = (value: unknown): value is string => typeof value === "string" && /^\d+$/.test(value);
+const isNonEmptyString = (value: unknown): value is string => typeof value === "string" && value.length > 0;
+
+// Decodes base64 XDR, naming the field when it can't be read.
+const decodeXdr = <T>(field: string, value: unknown, decode: (text: string) => T): T => {
+  if (!isNonEmptyString(value)) throw new Error(`${field} is missing or empty: ${valueText(value)}`);
+  try {
+    return decode(value);
+  } catch (err) {
+    throw new Error(`${field} is not readable: ${errorText(err)}`);
+  }
+};
+
+// Says which of the three shapes a raw reply is, or throws:
+// - error: error is a non-empty string, with none of the fields of a usable simulation;
+// - restore: restorePreamble holds the restore's transactionData and minResourceFee (the rest isn't used);
+// - success: transactionData, minResourceFee and exactly one invocation result with its return value.
+// Every shape has a readable latestLedger, and none may carry _parsed (only the SDK's parsed response does).
+const checkRawSimulation = (raw: Record<string, unknown>): CheckedSimulation => {
+  if ("_parsed" in raw) throw new Error("Raw response was marked as parsed.");
+  const latestLedger = toLedger(raw.latestLedger);
+  if (latestLedger === undefined)
+    throw new Error(`latestLedger is not a ledger number: ${valueText(raw.latestLedger)}`);
+  if (raw.events !== undefined && (!Array.isArray(raw.events) || !raw.events.every(isNonEmptyString))) {
+    throw new Error(`events is not a list of XDR strings: ${valueText(raw.events)}`);
+  }
+
+  if (raw.error !== undefined) {
+    if (!isNonEmptyString(raw.error)) throw new Error(`Simulation error is not text: ${valueText(raw.error)}`);
+    for (const field of ["transactionData", "results", "restorePreamble"]) {
+      if (raw[field] !== undefined) throw new Error(`An error reply also has ${field}.`);
+    }
+    return { kind: "error", latestLedger, error: raw.error };
+  }
+
+  if (raw.restorePreamble !== undefined) {
+    const preamble = raw.restorePreamble;
+    if (!isObject(preamble)) throw new Error(`restorePreamble is not an object: ${valueText(preamble)}`);
+    decodeXdr("restorePreamble.transactionData", preamble.transactionData, (text) =>
+      StellarSdk.xdr.SorobanTransactionData.fromXDR(text, "base64")
+    );
+    if (!isDigits(preamble.minResourceFee)) {
+      throw new Error(
+        `restorePreamble.minResourceFee is not a non-negative integer: ${valueText(preamble.minResourceFee)}`
+      );
+    }
+    return { kind: "restore", latestLedger };
+  }
+
+  if (!isDigits(raw.minResourceFee)) {
+    throw new Error(`minResourceFee is not a non-negative integer: ${valueText(raw.minResourceFee)}`);
+  }
+  decodeXdr("transactionData", raw.transactionData, (text) =>
+    StellarSdk.xdr.SorobanTransactionData.fromXDR(text, "base64")
+  );
+  // This call has exactly one invocation.
+  const results = raw.results;
+  if (!Array.isArray(results) || results.length !== 1 || !isObject(results[0])) {
+    throw new Error(`Expected exactly one invocation result, got: ${valueText(results)}`);
+  }
+  const [result] = results;
+  const retval = decodeXdr("invocation result xdr", result.xdr, (text) => StellarSdk.xdr.ScVal.fromXDR(text, "base64"));
+  // Absent auth is allowed by the spec.
+  if (result.auth !== undefined) {
+    if (!Array.isArray(result.auth)) throw new Error(`invocation result auth is not a list: ${valueText(result.auth)}`);
+    result.auth.forEach((entry, i) =>
+      decodeXdr(`invocation result auth[${i}]`, entry, (text) =>
+        StellarSdk.xdr.SorobanAuthorizationEntry.fromXDR(text, "base64")
+      )
+    );
+  }
+
+  // Everything the SDK reads is present and readable, so it fills in no defaults. It still decodes events and state
+  // changes, and throws on unreadable ones.
+  const response = StellarSdk.rpc.parseRawSimulation(
+    raw as unknown as StellarSdk.rpc.Api.RawSimulateTransactionResponse
+  );
+  if (
+    !StellarSdk.rpc.Api.isSimulationSuccess(response) ||
+    StellarSdk.rpc.Api.isSimulationRestore(response) ||
+    !response.result
+  ) {
+    throw new Error("The SDK did not read the reply as a successful simulation.");
+  }
+  return { kind: "success", latestLedger, minResourceFee: BigInt(raw.minResourceFee), retval, response };
+};
+
 const simulate = async (
   server: StellarSdk.rpc.Server,
   transaction: StellarSdk.Transaction,
   timeoutMs = REQUEST_TIMEOUT_MS
-): Promise<StellarSdk.rpc.Api.SimulateTransactionResponse> => {
+): Promise<CheckedSimulation> => {
   let raw: unknown;
   try {
     raw = await withTimeout(server._simulateTransaction(transaction), timeoutMs, "simulateTransaction");
@@ -198,29 +300,7 @@ const simulate = async (
     throw new PiSubscriptionError("rpc_error", { data: { detail: "simulateTransaction: no result" } });
   }
   try {
-    // Only the SDK's parsed response should carry this marker. It makes the parser skip XDR decoding.
-    if (raw._parsed) throw new Error("Raw response was marked as parsed.");
-    if (raw.error !== undefined && typeof raw.error !== "string") throw new Error("Simulation error is not text.");
-
-    const simulation = StellarSdk.rpc.parseRawSimulation(
-      raw as unknown as StellarSdk.rpc.Api.RawSimulateTransactionResponse
-    );
-    if (
-      StellarSdk.rpc.Api.isSimulationSuccess(simulation) &&
-      simulation.result &&
-      !StellarSdk.rpc.Api.isSimulationRestore(simulation)
-    ) {
-      // The SDK substitutes an empty footprint and zero resource limits when transactionData is missing.
-      if (typeof raw.transactionData !== "string" || raw.transactionData.length === 0) {
-        throw new Error("Simulation returned a result without transactionData.");
-      }
-      // The SDK takes the first result and substitutes void for missing XDR. This call has exactly one invocation.
-      const results = raw.results;
-      if (!Array.isArray(results) || results.length !== 1 || typeof results[0].xdr !== "string" || !results[0].xdr) {
-        throw new Error("Simulation did not return exactly one invocation result with return value XDR.");
-      }
-    }
-    return simulation;
+    return checkRawSimulation(raw);
   } catch (err) {
     throw new PiSubscriptionError("unexpected_response", { data: { detail: `Simulation: ${errorText(err)}` } });
   }
@@ -536,14 +616,8 @@ async function processSubscriptions(
       const transaction = (retry ? builder.setTimebounds(0, retry.maxTime) : builder.setTimeout(timeoutSecs)).build();
 
       const simulation = await simulate(server, transaction, requestTimeoutMs());
-      // Without a readable ledger there is no proof the server has reached the failed one: don't send.
-      const latestLedger = toLedger(simulation.latestLedger);
-      if (retry && latestLedger === undefined) {
-        throw new PiSubscriptionError("unexpected_response", {
-          data: { detail: `Simulation latestLedger: ${valueText(simulation.latestLedger)}` },
-        });
-      }
-      if (retry && latestLedger !== undefined && latestLedger < retry.afterLedger) {
+      const { latestLedger } = simulation;
+      if (retry && latestLedger < retry.afterLedger) {
         seenLedger = latestLedger;
         // Not past the end of the wait; the next request's requestTimeoutMs() then gives up.
         await sleep(Math.max(0, Math.min(POLL_INTERVAL_MS, waitUntil - Date.now())));
@@ -554,38 +628,30 @@ async function processSubscriptions(
           data: { detail: `The retry simulation did not complete within ${RETRY_LEDGER_WAIT_MS / 1000} s` },
         });
       }
-      if (StellarSdk.rpc.Api.isSimulationError(simulation)) {
+      if (simulation.kind === "error") {
         throw new PiSubscriptionError("simulation_failed", {
           data: { detail: simulation.error, ...parseContractError(simulation.error) },
         });
       }
-      if (StellarSdk.rpc.Api.isSimulationRestore(simulation)) throw new PiSubscriptionError("state_archived");
-      if (!simulation.result) {
-        throw new PiSubscriptionError("simulation_failed", { data: { detail: "The simulation returned no result." } });
-      }
-      return { transaction, simulation, retval: simulation.result.retval };
+      if (simulation.kind === "restore") throw new PiSubscriptionError("state_archived");
+      return { transaction, simulation };
     }
   };
 
   if (mode === "simulate") {
-    return toProcessResult((await buildAndSimulate()).retval);
+    return toProcessResult((await buildAndSimulate()).simulation.retval);
   }
 
   // Simulates, signs, sends and waits for one transaction.
   const submitOnce = async (feeMarginPercent: bigint, retry?: RetryBasis) => {
     const { transaction, simulation } = await buildAndSimulate(retry);
 
-    // A negative or non-integer fee must never be signed.
-    if (typeof simulation.minResourceFee !== "string" || !/^\d+$/.test(simulation.minResourceFee)) {
-      throw new PiSubscriptionError("unexpected_response", {
-        data: { detail: `minResourceFee is not a non-negative integer: ${valueText(simulation.minResourceFee)}` },
-      });
-    }
-    const resourceFee = resourceFeeFor(BigInt(simulation.minResourceFee), feeMarginPercent);
+    // checkRawSimulation has made sure the fee is a non-negative integer.
+    const resourceFee = resourceFeeFor(simulation.minResourceFee, feeMarginPercent);
     const fee = BigInt(INCLUSION_FEE) + resourceFee;
     if (fee > U32_MAX_BIGINT) throw new PiSubscriptionError("fee_too_high", { data: { detail: `${fee} stroops` } });
-    simulation.transactionData.setResourceFee(resourceFee);
-    const prepared = StellarSdk.rpc.assembleTransaction(transaction, simulation).build();
+    simulation.response.transactionData.setResourceFee(resourceFee);
+    const prepared = StellarSdk.rpc.assembleTransaction(transaction, simulation.response).build();
     prepared.sign(keypair);
     const txid = prepared.hash().toString("hex");
 
