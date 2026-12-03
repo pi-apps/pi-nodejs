@@ -1,6 +1,14 @@
 import * as StellarSdk from "@stellar/stellar-sdk";
 import { IntegerInput, ProcessOptions, ProcessResult, ProcessSubmitResult } from "./types/subscription.js";
 import { parseContractError, PiSubscriptionError, PiSubscriptionErrorCode } from "./PiSubscriptionError.js";
+import {
+  FetchedEntry,
+  keysToPromote,
+  NETWORK_COST_KEYS,
+  NetworkCosts,
+  planWidening,
+  readNetworkCosts,
+} from "./footprintGuard.js";
 
 // Inclusion fee in stroops (0.01 Pi), the same as the client SDK's smart-contract calls.
 const INCLUSION_FEE = "100000";
@@ -181,6 +189,49 @@ const loadAccount = async (
     });
   }
   return new StellarSdk.Account(publicKey, sequence.toString());
+};
+
+// Reads ledger entries for the footprint guard, keyed by their base64 LedgerKey. A key the server doesn't have is
+// absent. Every returned entry must be one of the requested keys, readable, and of its key's type.
+const fetchLedgerEntries = async (
+  server: StellarSdk.rpc.Server,
+  keys: StellarSdk.xdr.LedgerKey[]
+): Promise<Map<string, FetchedEntry>> => {
+  let raw: unknown;
+  try {
+    raw = await withTimeout(server._getLedgerEntries(...keys), REQUEST_TIMEOUT_MS, "getLedgerEntries");
+  } catch (err) {
+    throw new PiSubscriptionError("rpc_error", { data: { detail: `getLedgerEntries: ${errorText(err)}` } });
+  }
+  if (!isObject(raw) || typeof raw.latestLedger !== "number") {
+    throw new PiSubscriptionError("rpc_error", { data: { detail: "getLedgerEntries: no result" } });
+  }
+  const list = raw.entries ?? [];
+  const requested = new Map(keys.map((key) => [key.toXDR("base64"), key]));
+  const entries = new Map<string, FetchedEntry>();
+  try {
+    if (!Array.isArray(list)) throw new Error("entries is not a list");
+    for (const item of list) {
+      if (!isObject(item)) throw new Error(`entry is not an object: ${valueText(item)}`);
+      const key = decodeXdr("entry key", item.key, (text) => StellarSdk.xdr.LedgerKey.fromXDR(text, "base64"));
+      const id = key.toXDR("base64");
+      if (!requested.has(id)) throw new Error("an entry for a key that wasn't requested");
+      if (entries.has(id)) throw new Error("the same entry twice");
+      const data = decodeXdr("entry xdr", item.xdr, (text) => StellarSdk.xdr.LedgerEntryData.fromXDR(text, "base64"));
+      if (data.switch().value !== key.switch().value) throw new Error("an entry of another type than its key");
+      // The network counts a written entry as its whole LedgerEntry: the data, lastModifiedLedgerSeq and ext.
+      const extSize =
+        item.extXdr === undefined
+          ? 4
+          : decodeXdr("entry extXdr", item.extXdr, (text) =>
+              StellarSdk.xdr.LedgerEntryExt.fromXDR(text, "base64")
+            ).toXDR().length;
+      entries.set(id, { data, size: data.toXDR().length + 4 + extSize });
+    }
+  } catch (err) {
+    throw new PiSubscriptionError("unexpected_response", { data: { detail: `getLedgerEntries: ${errorText(err)}` } });
+  }
+  return entries;
 };
 
 // The simulateTransaction replies this call can legitimately get. Each is checked in full before anything is used:
@@ -676,12 +727,52 @@ async function processSubscriptions(
     return (await buildAndSimulate()).result;
   }
 
+  // The network's ConfigSetting values, read at most once per call (null: the network doesn't have them all).
+  let networkCosts: NetworkCosts | null | undefined;
+
+  // The footprint guard (see footprintGuard.ts): plans the widening of a simulated transaction for failedCharges
+  // charges that the network may allow, or returns null when there is nothing to widen or it wouldn't fit.
+  const planGuard = async (data: StellarSdk.SorobanDataBuilder, failedCharges: number) => {
+    const candidates = keysToPromote(data);
+    if (candidates.length === 0 || networkCosts === null) return null;
+    const entries = await fetchLedgerEntries(
+      server,
+      networkCosts === undefined
+        ? [...candidates, ...data.getReadWrite(), ...NETWORK_COST_KEYS]
+        : [...candidates, ...data.getReadWrite()]
+    );
+    if (networkCosts === undefined) {
+      try {
+        networkCosts = readNetworkCosts(entries);
+      } catch (err) {
+        throw new PiSubscriptionError("unexpected_response", {
+          data: { detail: `Network settings: ${errorText(err)}` },
+        });
+      }
+    }
+    return networkCosts && planWidening(data, candidates, entries, networkCosts, failedCharges);
+  };
+
   // Simulates, signs, sends and waits for one transaction.
   const submitOnce = async (feeMarginPercent: bigint, retry?: RetryBasis) => {
-    const { transaction, simulation } = await buildAndSimulate(retry);
+    const { transaction, simulation, result } = await buildAndSimulate(retry);
 
     // checkRawSimulation has made sure the fee is a non-negative integer.
-    const resourceFee = resourceFeeFor(simulation.minResourceFee, feeMarginPercent);
+    let minResourceFee = simulation.minResourceFee;
+    // A charge the simulation counted as failed may go through on chain: prepare the transaction so such a charge
+    // can be written. The added resources' fee goes in before the margin. If the widened fee can't be carried, it is
+    // sent as simulated.
+    if (result.failed > 0) {
+      const widening = await planGuard(simulation.response.transactionData, result.failed);
+      if (
+        widening &&
+        BigInt(INCLUSION_FEE) + resourceFeeFor(minResourceFee + widening.addedFee, feeMarginPercent) <= U32_MAX_BIGINT
+      ) {
+        widening.apply();
+        minResourceFee += widening.addedFee;
+      }
+    }
+    const resourceFee = resourceFeeFor(minResourceFee, feeMarginPercent);
     const fee = BigInt(INCLUSION_FEE) + resourceFee;
     if (fee > U32_MAX_BIGINT) throw new PiSubscriptionError("fee_too_high", { data: { detail: `${fee} stroops` } });
     simulation.response.transactionData.setResourceFee(resourceFee);
