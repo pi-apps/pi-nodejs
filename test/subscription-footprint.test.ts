@@ -574,6 +574,34 @@ describe("footprint guard", () => {
       assert.deepEqual(ids(calls.ledgerRequests[1]), ids([...promoted, ...rwKeys(), ...NETWORK_COST_KEYS]));
     });
 
+    it("includes the ledger entry extension of a sponsored account in the write byte budget", async () => {
+      const sponsoredKey = accountKey(subscriber);
+      const ext = new xdr.LedgerEntryExt(
+        1,
+        new xdr.LedgerEntryExtensionV1({
+          sponsoringId: merchant.xdrAccountId(),
+          ext: new xdr.LedgerEntryExtensionV1Ext(0),
+        })
+      );
+      const base = ledger();
+      const calls = stubServer({
+        simulate: () => rawSimulation(1),
+        entries: (keys) => {
+          const reply = base(keys) as { latestLedger: number; entries: { key: string; extXdr?: string }[] };
+          const sponsoredEntry = reply.entries.find((entry) => entry.key === sponsoredKey.toXDR("base64"));
+          if (sponsoredEntry) sponsoredEntry.extXdr = ext.toXDR("base64");
+          return reply;
+        },
+      });
+
+      await Subscription.process(merchant.secret(), 7, 0, 20, options);
+
+      const entry = new xdr.LedgerEntry({ lastModifiedLedgerSeq: 90, data: accountData(subscriber), ext });
+      const otherWritableKeys = [...rwKeys(), ...promotedKeys().slice(1)];
+      const writeBytes = sorobanData(calls.sent[0]).resources().writeBytes();
+      assert.equal(writeBytes, SIM_WRITE_BYTES + sizes(otherWritableKeys) + entry.toXDR().length);
+    });
+
     it("sends a batch without failed charges as simulated, with no extra request", async () => {
       const calls = stubServer({ simulate: () => rawSimulation(0) });
       await Subscription.process(merchant.secret(), 7, 0, 20, options);
