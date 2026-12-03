@@ -312,34 +312,35 @@ const simulate = async (
   }
 };
 
-// The result code of a TransactionResult (e.g. "txBadSeq"), or undefined when it can't be read.
-const resultCode = (resultXdr: unknown): string | undefined => {
-  if (typeof resultXdr !== "string") return undefined;
+// What a TransactionResult says: its result code (e.g. "txBadSeq") and, when the transaction failed because its one
+// contract call failed, that call's result code (e.g. "invokeHostFunctionTrapped"). Each is undefined when it can't
+// be read.
+type TxResult = { code: string | undefined; invokeCode: string | undefined };
+
+const readTxResult = (resultXdr: unknown): TxResult => {
+  let code: string | undefined;
+  let invokeCode: string | undefined;
+  if (typeof resultXdr !== "string") return { code, invokeCode };
   try {
-    return StellarSdk.xdr.TransactionResult.fromXDR(resultXdr, "base64").result().switch().name;
+    const result = StellarSdk.xdr.TransactionResult.fromXDR(resultXdr, "base64").result();
+    code = result.switch().name;
+    const ops = code === "txFailed" ? result.results() : [];
+    const op = ops.length === 1 ? ops[0] : undefined;
+    if (op?.switch().name === "opInner" && op.tr().switch().name === "invokeHostFunction") {
+      invokeCode = op.tr().invokeHostFunctionResult().switch().name;
+    }
   } catch {
-    return undefined;
+    // Whatever was read before the failure stands.
   }
+  return { code, invokeCode };
 };
 
 const isSuccessCode = (code: string | undefined): boolean => code === "txSuccess" || code === "txFeeBumpInnerSuccess";
 
-// For a transaction that failed on chain because its contract call failed: that call's result code
-// (e.g. "invokeHostFunctionTrapped"). Undefined for any other failure, or when it can't be read.
-const invokeFailureCode = (resultXdr: unknown): string | undefined => {
-  if (typeof resultXdr !== "string") return undefined;
-  try {
-    const result = StellarSdk.xdr.TransactionResult.fromXDR(resultXdr, "base64").result();
-    if (result.switch().name !== "txFailed") return undefined;
-    const ops = result.results();
-    if (ops.length !== 1) return undefined;
-    const [op] = ops;
-    if (!op || op.switch().name !== "opInner" || op.tr().switch().name !== "invokeHostFunction") return undefined;
-    return op.tr().invokeHostFunctionResult().switch().name;
-  } catch {
-    return undefined;
-  }
-};
+// The detail of a transaction that failed on chain: "txFailed: <contract call result>" when its contract call
+// failed, else the transaction's result code.
+const failureDetail = ({ code, invokeCode }: TxResult): string =>
+  invokeCode ? `txFailed: ${invokeCode}` : (code ?? "unreadable transaction result");
 
 // The resource fee to sign: the simulated minimum plus a margin. A retry's larger margin is cut back to what a
 // transaction can carry, but never below the usual margin (which fee_too_high reports instead).
@@ -348,13 +349,6 @@ const resourceFeeFor = (minResourceFee: bigint, marginPercent: bigint): bigint =
   const usual = (minResourceFee * RESOURCE_FEE_MARGIN_PERCENT) / BigInt(100);
   const cap = U32_MAX_BIGINT - BigInt(INCLUSION_FEE);
   return wanted > cap && usual <= cap ? cap : wanted;
-};
-
-// The detail of a transaction that failed on chain: "txFailed: <contract call result>" when its contract call
-// failed, else the transaction's result code.
-const failureDetail = (resultXdr: unknown): string => {
-  const invokeCode = invokeFailureCode(resultXdr);
-  return invokeCode ? `txFailed: ${invokeCode}` : (resultCode(resultXdr) ?? "unreadable transaction result");
 };
 
 const send = async (server: StellarSdk.rpc.Server, transaction: StellarSdk.Transaction, txid: string) => {
@@ -374,7 +368,7 @@ const send = async (server: StellarSdk.rpc.Server, transaction: StellarSdk.Trans
   // using the locally computed hash.
   const namesThis = typeof raw.hash === "string" && raw.hash.toLowerCase() === txid;
   if ((raw.status === "ERROR" || raw.status === "TRY_AGAIN_LATER") && namesThis) {
-    const code = resultCode(raw.errorResultXdr);
+    const { code } = readTxResult(raw.errorResultXdr);
     if (isSuccessCode(code)) return;
     throw new PiSubscriptionError("transaction_rejected", {
       data: { txid, detail: code ?? raw.status },
@@ -480,7 +474,7 @@ const waitForTransaction = async (
         if (typeof raw.txHash !== "string" || raw.txHash.toLowerCase() !== txid) {
           lastDetail = "getTransaction: result hash did not match the requested transaction";
         } else {
-          const code = resultCode(raw.resultXdr);
+          const { code } = readTxResult(raw.resultXdr);
           if (raw.status === "SUCCESS") {
             // An unreadable result code is accepted: successResult still requires the result meta to hold a
             // ProcessResult return value, which only a successful contract call produces. A success never leads to
@@ -701,8 +695,9 @@ async function processSubscriptions(
   if (!("failedResultXdr" in first.outcome)) return first.outcome;
 
   const { failedResultXdr, ledger: failedLedger } = first.outcome;
-  const firstCode = invokeFailureCode(failedResultXdr);
-  const firstAttempt = { txid: first.txid, detail: failureDetail(failedResultXdr) };
+  const firstResult = readTxResult(failedResultXdr);
+  const firstCode = firstResult.invokeCode;
+  const firstAttempt = { txid: first.txid, detail: failureDetail(firstResult) };
   const canRetry =
     retryEnabled &&
     firstCode !== undefined &&
@@ -732,7 +727,7 @@ async function processSubscriptions(
   if (!("failedResultXdr" in retry.outcome)) return { ...retry.outcome, firstAttempt };
   throw withFirstAttempt(
     new PiSubscriptionError("transaction_failed", {
-      data: { txid: retry.txid, detail: failureDetail(retry.outcome.failedResultXdr) },
+      data: { txid: retry.txid, detail: failureDetail(readTxResult(retry.outcome.failedResultXdr)) },
     }),
     firstAttempt
   );
