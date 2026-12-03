@@ -74,7 +74,16 @@ export interface PiSubscriptionErrorAdditionalData {
     contractErrorName?: string;
     // The raw error text from the RPC server.
     detail?: string;
+    // Set when process() retried: the first transaction, which was included and failed.
+    firstAttempt?: PiSubscriptionFirstAttempt;
   };
+}
+
+// The first transaction of a process() call that was retried. It was included in a ledger and failed. The merchant
+// paid its fee and the account's sequence number advanced.
+export interface PiSubscriptionFirstAttempt {
+  txid: string;
+  detail: string;
 }
 
 export interface IPiSubscriptionError {
@@ -83,6 +92,7 @@ export interface IPiSubscriptionError {
   contractErrorCode?: number;
   contractErrorName?: string;
   detail?: string;
+  firstAttempt?: PiSubscriptionFirstAttempt;
 }
 
 export class PiSubscriptionError extends Error implements IPiSubscriptionError {
@@ -91,6 +101,7 @@ export class PiSubscriptionError extends Error implements IPiSubscriptionError {
   public contractErrorCode?: number;
   public contractErrorName?: string;
   public detail?: string;
+  public firstAttempt?: PiSubscriptionFirstAttempt;
 
   constructor(code: PiSubscriptionErrorCode, data?: PiSubscriptionErrorAdditionalData) {
     const contractError = data?.data?.contractErrorName
@@ -102,6 +113,7 @@ export class PiSubscriptionError extends Error implements IPiSubscriptionError {
     this.contractErrorCode = data?.data?.contractErrorCode;
     this.contractErrorName = data?.data?.contractErrorName;
     this.detail = data?.data?.detail;
+    this.firstAttempt = data?.data?.firstAttempt;
   }
 }
 

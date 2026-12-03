@@ -244,4 +244,4 @@ export type {
   ProcessResult,
   ProcessSubmitResult,
 } from "./types/subscription";
-export type { PiSubscriptionErrorCode } from "./PiSubscriptionError";
+export type { PiSubscriptionErrorCode, PiSubscriptionFirstAttempt } from "./PiSubscriptionError.js";

@@ -316,12 +316,14 @@ type ProcessOptions = {
   networkPassphrase?: string;  // default: "Pi Testnet"
   contractAddress?: string;    // default: the Pi Testnet Subscription contract
   timeoutSecs?: number;        // how long the transaction stays valid (1..4294967295), default 180
+  retry?: boolean;             // retry once after a contract call that failed on chain (see step 5), default true
 };
 
 type ProcessSubmitResult = {
   txid: string;
   ledger: number;
   result: ProcessResult;
+  firstAttempt?: { txid: string; detail: string }; // set when the call was retried (see step 5)
 };
 
 type ProcessResult = {
@@ -334,12 +336,25 @@ type ProcessResult = {
 
 The return type follows `mode`, so TypeScript code can read `preview.total` or `outcome.txid` without narrowing. All of these types are exported from `pi-backend`.
 
+Omitting options or an option value uses its default. Passing `null` for options or any option value is an argument error before any RPC request.
+
 What it does, in order:
 
 1. Checks the arguments. Nothing is sent if one is invalid.
 2. Loads the merchant account and builds `process(merchant, serviceId, offset, limit)`, with the merchant's public key derived from the secret.
 3. Simulates the call. With `mode: "simulate"` it stops here and resolves with the `ProcessResult` the call would produce.
-4. With `mode: "submit"` (the default) it signs the call, sends it and waits for the result (up to `timeoutSecs` plus a few seconds), then resolves with `{ txid, ledger, result }`.
+4. With `mode: "submit"` (the default) it signs the call, sends it and waits for the result, then resolves with `{ txid, ledger, result }`. It can poll past the inclusion deadline to give the RPC server time to report the outcome.
+5. If the RPC confirms that the submitted transaction was included and its contract call failed with a trap, a resource limit failure or an insufficient refundable fee, the SDK can retry once. These failures can occur when a subscription falls due between simulation and inclusion.
+
+   The SDK gives the RPC server up to 15 seconds, including requests, to reach the failed transaction's ledger and return a fresh simulation. A retry requires a readable ledger for both the failed transaction and the new simulation. If only the simulation's ledger is unreadable, the call fails with `unexpected_response`. The retry shares the first transaction's inclusion deadline. The SDK checks that at least 90 seconds remain before preparing the retry and just before sending it. If the window has run short when the retry is ready to send, the SDK reports the original failure without `firstAttempt`. After `insufficient_refundable_fee`, the retry reserves up to 3x the simulated resource fee. The unused refundable fee is returned to the merchant.
+
+   The first transaction incurred a fee and advanced the merchant's sequence number. Any subscription charges it attempted were rolled back. The retry's result or error carries the first transaction's `{ txid, detail }` as `firstAttempt`, including on errors while preparing the retry. The error's `message` also identifies the first attempt and its `detail` describes the failure that ended the call. Pass `retry: false` to turn the retry off.
+
+6. Before signing (the first transaction in step 4 and the retry in step 5), the SDK prepares the transaction for charges that the simulation counted as `failed` but the network may allow. Pi's RPC currently simulates with a higher minimum account balance (1 Pi for an account without subentries) than the network enforces (0.98 Pi), so a charge that leaves a subscriber between the two fails in simulation and goes through on chain. A subscriber can also top up or approve again between simulation and inclusion. A transaction that wasn't prepared for such a charge can't write it, and the whole call fails on chain (`txFailed: invokeHostFunctionTrapped`) with nobody in the batch charged.
+
+   So whenever the simulation reports `failed` > 0, the SDK makes the entries that the simulation only read writable: accounts, trustlines and contract data, but not contract instances or contract code. It reserves 600,000 more CPU instructions for each failed charge and, in write bytes, the current size of every entry the transaction can write (a charge that goes through also rewrites entries the simulation left unchanged, such as the subscriber's allowance), and adds the fee for those resources, computed from the network's ConfigSetting entries, before the 50% headroom. It reads the entry sizes and the network settings with `getLedgerEntries` (one request, or one per 200 keys for a larger footprint), and a failure of those requests is reported like any other RPC failure before signing (`rpc_error` or `unexpected_response`). On Pi Testnet this added about 0.0015 Pi to the fee of a two-subscriber batch with one failed charge. The retry in step 5 does the same with its own simulation, and also when the first transaction's diagnostics show that it accessed an entry outside its footprint, even if the new simulation counts no failed charge.
+
+   The transaction is sent as simulated, without this preparation, when the prepared transaction would exceed a per-transaction network limit (CPU instructions, written entries or written bytes), when its fee would be larger than a transaction can carry, or when the network doesn't publish the fee settings. If such a batch then fails with `transaction_failed`, process it in smaller ranges (a smaller `limit`).
 
 The contract charges every auto-renewing subscription in `[offset, offset + limit)` whose renewal is due. A failed charge (low balance, used-up allowance, or more than one period late) doesn't stop the batch: it's counted in `failed` and that subscription's auto-renew is turned off. Run `process` at least once per billing period.
 
@@ -349,22 +364,26 @@ Errors are thrown as `PiSubscriptionError` with a `code`:
 | --- | --- |
 | `invalid_merchant_secret`, `invalid_service_id`, `invalid_offset`, `invalid_limit`, `invalid_mode`, `invalid_options`, `invalid_timeout`, `invalid_rpc_url`, `invalid_network_passphrase`, `invalid_contract_address` | An argument is invalid. Nothing was sent. |
 | `account_not_found` | The merchant account doesn't exist on the network. |
-| `simulation_failed` | The contract refused the call; `contractErrorName` says why (e.g. `NotServiceOwner`, `ServiceNotFound`). Nothing was sent. |
+| `simulation_failed` | The RPC could not simulate the call. `detail` contains the simulation error. If the contract refused the call with a recognized error, `contractErrorName` names it (e.g. `NotServiceOwner`, `ServiceNotFound`). Nothing was sent, unless the error has `firstAttempt` (see below the table). |
 | `state_archived` | Contract state the call needs is archived and must be restored first. |
 | `fee_too_high` | The fee is larger than a transaction can carry. Use a smaller `limit`. |
-| `transaction_rejected` | The RPC server didn't accept the transaction (e.g. `txInsufficientBalance`); `detail` has the result code. |
-| `transaction_failed` | The transaction was included but failed; `txid` identifies it. |
-| `transaction_not_confirmed` | Sent, but the outcome is unknown. Look up `txid` before sending again. |
-| `unexpected_response`, `rpc_error` | The RPC server answered with something the SDK couldn't read, or a request to it failed. An `unexpected_response` with a `txid` means the transaction was already sent (it may have succeeded): look it up before running the batch again. |
+| `transaction_rejected` | The RPC server didn't accept the transaction. `detail` contains the decoded result code (e.g. `txInsufficientBalance`) when available, or the send status (`ERROR` or `TRY_AGAIN_LATER`). A definitive rejection names the sent transaction's hash and has no contradictory success result. The SDK polls for the sent transaction if the rejection has a missing or different hash or contains a success result. |
+| `transaction_failed` | The transaction was included but failed. `txid` identifies the last attempt and `firstAttempt` identifies the first one when there was a retry. `detail` contains the result code (e.g. `txFailed: invokeHostFunctionTrapped`) when available, or `unreadable transaction result`. No subscriber was charged (the merchant paid the transaction fees), so the batch can be run again. |
+| `transaction_not_confirmed` | A send was attempted and the outcome is unknown. This includes cases where the polling deadline passes after a send rejection or lookup with a missing or different hash, or a lookup status that contradicts its decoded transaction result or contract return value. Look up `txid` before sending again. |
+| `unexpected_response`, `rpc_error` | The RPC server answered with something the SDK couldn't read, or a request to it failed (or, before a retry, it didn't reach the failed transaction's ledger within 15 s, or didn't report which ledger it was at). An `unexpected_response` with a `txid` means the transaction was already sent (it may have succeeded): look it up before running the batch again. |
 
-The merchant account pays the fee. On the default Pi Testnet contract a call has cost about 0.01 to 0.02 Pi. It grows with the number of subscriptions in the batch, and with rent: the contract extends the lifetime of every entry it touches, which costs more when entries are close to expiring. The SDK adds 50% headroom to the simulated resource fee (the unused part is refunded), so keep more than that available in the merchant account.
+An error with `firstAttempt` comes from a call that retried: its first transaction was included and failed (no subscriber was charged), and the merchant paid its fee. That holds whatever the error, including those that otherwise mean nothing was sent (`simulation_failed`, `state_archived`, `fee_too_high`, `account_not_found`, `rpc_error`, or `unexpected_response` without a `txid`): they then come from preparing the retry, which wasn't sent. If the SDK attempted to send the retry, `txid` identifies that transaction even when the send request's outcome is unknown.
 
-**Don't run `process` at the same time as A2U payments from the same wallet.** Every transaction uses the sending account's next sequence number. If the merchant secret is also your app wallet's seed (the one you pass to `new PiNetwork(apiKey, walletPrivateSeed)`), a `process` call and an A2U payment built at the same moment get the same sequence number, and only one of them lands. On Pi Testnet both outcomes happen:
+The merchant account pays the fee. On the default Pi Testnet contract a call has cost about 0.01 to 0.02 Pi. It grows with the number of subscriptions in the batch, and with rent: the contract extends the lifetime of every entry it touches, which costs more when entries are close to expiring. The SDK normally adds 50% headroom to the simulated resource fee (the unused refundable part is returned). The merchant pays a fee for each attempt included in a ledger. A retry after `insufficient_refundable_fee` can reserve up to 3x the simulated resource fee, plus the inclusion fee. If the balance cannot cover the amount reserved for a transaction, the RPC server can reject it with `transaction_rejected` (`txInsufficientBalance`).
 
-- The payment lands first and `process` fails. If the payment had already landed when `process` was sent, that's right away, with `transaction_rejected` and `detail` `"txBadSeq"`. Otherwise the RPC server accepts `process` and then drops it, and it ends in `transaction_not_confirmed` with `detail` `"NOT_FOUND"` after its validity window (`timeoutSecs`, about 3 minutes by default). Either way it was never included: that batch didn't run and can be run again.
+**Don't run `process` at the same time as A2U payments from the same wallet.** Every transaction uses the sending account's next sequence number. If the merchant secret is also your app wallet's seed (the one you pass to `new PiNetwork(apiKey, walletPrivateSeed)`), a `process` call and an A2U payment can be built with the same sequence number. When that happens, only one can land. On Pi Testnet both outcomes happen:
+
+- The payment lands first and `process` fails. If the payment had already landed when `process` was sent, that's right away, with `transaction_rejected` and `detail` `"txBadSeq"`. The RPC server can also accept the transaction while the sequence is still available and later drop it. When the polling deadline passes without confirmation, `process` reports `transaction_not_confirmed`. Verify the outcome by `txid` before running the batch again.
 - `process` lands and the payment's `submitPayment` fails or times out.
 
 To avoid it, run them one after the other (for example, run the scheduled `process` job when your server isn't sending payouts, or send both through one queue), or use a separate wallet for one of them.
+
+**Don't let scheduled `process` runs overlap either.** Overlapping runs from the same wallet can take the same sequence number. Wait for the previous run to finish before starting another, including all batches if it processes multiple pages. On Pi Testnet, allow roughly the greater of `timeoutSecs` plus 45 seconds or 185 seconds when the RPC server is slow. The account lookup, simulation and submission can each take up to 30 seconds, and the footprint guard can make up to three additional 30-second requests before the first submission. A short transaction validity window does not shorten these requests.
 
 ## Troubleshooting
 
