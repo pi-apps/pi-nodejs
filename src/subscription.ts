@@ -461,6 +461,9 @@ const waitForTransaction = async (
         } else {
           const code = resultCode(raw.resultXdr);
           if (raw.status === "SUCCESS") {
+            // An unreadable result code is accepted: successResult still requires the result meta to hold a
+            // ProcessResult return value, which only a successful contract call produces. A success never leads to
+            // a retry, so this can't cause a second charge. A readable failure code contradicts the status.
             if (code === undefined || isSuccessCode(code)) return successResult(raw, txid);
             lastDetail = "getTransaction: SUCCESS status with a failed transaction result";
           } else {
