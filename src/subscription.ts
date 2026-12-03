@@ -337,11 +337,6 @@ const readTxResult = (resultXdr: unknown): TxResult => {
 
 const isSuccessCode = (code: string | undefined): boolean => code === "txSuccess" || code === "txFeeBumpInnerSuccess";
 
-// The detail of a transaction that failed on chain: "txFailed: <contract call result>" when its contract call
-// failed, else the transaction's result code.
-const failureDetail = ({ code, invokeCode }: TxResult): string =>
-  invokeCode ? `txFailed: ${invokeCode}` : (code ?? "unreadable transaction result");
-
 // The resource fee to sign: the simulated minimum plus a margin. A retry's larger margin is cut back to what a
 // transaction can carry, but never below the usual margin (which fee_too_high reports instead).
 const resourceFeeFor = (minResourceFee: bigint, marginPercent: bigint): bigint => {
@@ -376,22 +371,14 @@ const send = async (server: StellarSdk.rpc.Server, transaction: StellarSdk.Trans
   }
 };
 
-const readSorobanReturnValue = (metaXdr: unknown): StellarSdk.xdr.ScVal | null | undefined => {
+// The return value of a Soroban transaction's contract call, from its result metadata. Throws when the metadata is
+// missing or unreadable.
+const readReturnValue = (metaXdr: unknown): StellarSdk.xdr.ScVal | null | undefined => {
   if (typeof metaXdr !== "string") throw new Error("Missing transaction metadata XDR.");
   const meta = StellarSdk.xdr.TransactionMeta.fromXDR(metaXdr, "base64");
-  const sorobanMeta = meta.switch() === 3 ? meta.v3().sorobanMeta() : meta.switch() === 4 ? meta.v4().sorobanMeta() : null;
+  const sorobanMeta =
+    meta.switch() === 3 ? meta.v3().sorobanMeta() : meta.switch() === 4 ? meta.v4().sorobanMeta() : null;
   return sorobanMeta?.returnValue();
-};
-
-const hasProcessReturnValue = (metaXdr: unknown): boolean => {
-  if (typeof metaXdr !== "string") return false;
-  try {
-    // Core only writes the invocation return value on success. V3 failure metadata can still have a default
-    // value; the process() return value is a map.
-    return readSorobanReturnValue(metaXdr)?.switch().name === "scvMap";
-  } catch {
-    return false;
-  }
 };
 
 // The ProcessResult a successful transaction returned. The transaction succeeded, so anything missing or
@@ -405,7 +392,7 @@ const successResult = (raw: Record<string, unknown>, txid: string): ProcessSubmi
   }
   let returnValue: StellarSdk.xdr.ScVal | null | undefined;
   try {
-    returnValue = readSorobanReturnValue(raw.resultMetaXdr);
+    returnValue = readReturnValue(raw.resultMetaXdr);
   } catch (err) {
     throw new PiSubscriptionError("unexpected_response", {
       data: { txid, detail: `Transaction result: ${errorText(err)}` },
@@ -419,9 +406,51 @@ const successResult = (raw: Record<string, unknown>, txid: string): ProcessSubmi
   return { txid, ledger, result: toProcessResult(returnValue, txid) };
 };
 
-// A transaction that was included in a ledger but failed. Its resultXdr says why. ledger is undefined when the RPC
-// server didn't report a readable one; such a failure isn't retried, since the retry must wait for that ledger.
-type FailedOnChain = { failedResultXdr: unknown; ledger: number | undefined };
+// A sent transaction's outcome, as getTransaction confirmed it. A failure says why (detail), its contract call's
+// result code when that call failed, and its ledger; a failure without a readable ledger isn't retried, since the
+// retry must wait for that ledger.
+type Outcome =
+  | { kind: "success"; result: ProcessSubmitResult }
+  | { kind: "failed"; detail: string; invokeCode: string | undefined; ledger: number | undefined };
+
+// A getTransaction reply for txid as the outcome it confirms, or as unknown (with the reason) when it confirms none:
+// still pending, about another transaction, or contradicting itself. Throws unexpected_response when the
+// transaction succeeded but its result can't be read.
+const readLookup = (raw: Record<string, unknown>, txid: string): Outcome | { kind: "unknown"; detail: string } => {
+  const unknown = (detail: string) => ({ kind: "unknown" as const, detail });
+  if (raw.status !== "SUCCESS" && raw.status !== "FAILED") {
+    return unknown(typeof raw.status === "string" ? raw.status : "getTransaction: invalid status");
+  }
+  if (typeof raw.txHash !== "string" || raw.txHash.toLowerCase() !== txid) {
+    return unknown("getTransaction: result hash did not match the requested transaction");
+  }
+  const { code, invokeCode } = readTxResult(raw.resultXdr);
+  if (raw.status === "SUCCESS") {
+    // An unreadable result code is accepted: successResult still requires the result meta to hold a ProcessResult
+    // return value, which only a successful contract call produces. A success never leads to a retry, so this
+    // can't cause a second charge. A readable failure code contradicts the status.
+    if (code !== undefined && !isSuccessCode(code)) {
+      return unknown("getTransaction: SUCCESS status with a failed transaction result");
+    }
+    return { kind: "success", result: successResult(raw, txid) };
+  }
+  if (isSuccessCode(code)) return unknown("getTransaction: FAILED status with a successful transaction result");
+  // Core only writes the contract call's return value on success. V3 failure metadata can still hold a default
+  // value; process() returns a map.
+  let returnsMap = false;
+  try {
+    returnsMap = readReturnValue(raw.resultMetaXdr)?.switch().name === "scvMap";
+  } catch {
+    // No readable return value.
+  }
+  if (returnsMap) return unknown("getTransaction: FAILED status with a contract return value");
+  return {
+    kind: "failed",
+    detail: invokeCode ? `txFailed: ${invokeCode}` : (code ?? "unreadable transaction result"),
+    invokeCode,
+    ledger: toLedger(raw.ledger),
+  };
+};
 
 type FirstAttempt = NonNullable<PiSubscriptionError["firstAttempt"]>;
 
@@ -450,14 +479,14 @@ const withFirstAttempt = (err: unknown, firstAttempt: FirstAttempt): PiSubscript
   return error;
 };
 
-// Polls getTransaction until the deadline. A failed request or an answer without a result is retried, so one
-// network blip doesn't end the wait early. A transaction that failed on chain is returned, not thrown, so the
-// caller can decide whether to retry it.
+// Polls getTransaction until the transaction's outcome is confirmed, or throws transaction_not_confirmed once the
+// deadline has passed. A failed request or an answer that confirms nothing is polled again, so one network blip
+// doesn't end the wait early. A failure on chain is returned, not thrown, so the caller can decide whether to retry.
 const waitForTransaction = async (
   server: StellarSdk.rpc.Server,
   txid: string,
   deadlineMs: number
-): Promise<ProcessSubmitResult | FailedOnChain> => {
+): Promise<Outcome> => {
   let lastDetail: string | undefined;
   for (;;) {
     let raw: unknown;
@@ -469,27 +498,9 @@ const waitForTransaction = async (
       lastDetail = errorText(err);
     }
     if (isObject(raw)) {
-      lastDetail = typeof raw.status === "string" ? raw.status : "getTransaction: invalid status";
-      if (raw.status === "SUCCESS" || raw.status === "FAILED") {
-        if (typeof raw.txHash !== "string" || raw.txHash.toLowerCase() !== txid) {
-          lastDetail = "getTransaction: result hash did not match the requested transaction";
-        } else {
-          const { code } = readTxResult(raw.resultXdr);
-          if (raw.status === "SUCCESS") {
-            // An unreadable result code is accepted: successResult still requires the result meta to hold a
-            // ProcessResult return value, which only a successful contract call produces. A success never leads to
-            // a retry, so this can't cause a second charge. A readable failure code contradicts the status.
-            if (code === undefined || isSuccessCode(code)) return successResult(raw, txid);
-            lastDetail = "getTransaction: SUCCESS status with a failed transaction result";
-          } else if (isSuccessCode(code)) {
-            lastDetail = "getTransaction: FAILED status with a successful transaction result";
-          } else if (hasProcessReturnValue(raw.resultMetaXdr)) {
-            lastDetail = "getTransaction: FAILED status with a contract return value";
-          } else {
-            return { failedResultXdr: raw.resultXdr, ledger: toLedger(raw.ledger) };
-          }
-        }
-      }
+      const lookup = readLookup(raw, txid);
+      if (lookup.kind !== "unknown") return lookup;
+      lastDetail = lookup.detail;
     } else if (raw !== undefined || lastDetail === undefined) {
       lastDetail = "getTransaction: no result";
     }
@@ -692,23 +703,21 @@ async function processSubscriptions(
   };
 
   const first = await submitOnce(RESOURCE_FEE_MARGIN_PERCENT);
-  if (!("failedResultXdr" in first.outcome)) return first.outcome;
+  if (first.outcome.kind === "success") return first.outcome.result;
 
-  const { failedResultXdr, ledger: failedLedger } = first.outcome;
-  const firstResult = readTxResult(failedResultXdr);
-  const firstCode = firstResult.invokeCode;
-  const firstAttempt = { txid: first.txid, detail: failureDetail(firstResult) };
+  const { invokeCode, ledger: failedLedger } = first.outcome;
+  const firstAttempt = { txid: first.txid, detail: first.outcome.detail };
   const canRetry =
     retryEnabled &&
-    firstCode !== undefined &&
-    RETRYABLE_INVOKE_FAILURES.has(firstCode) &&
+    invokeCode !== undefined &&
+    RETRYABLE_INVOKE_FAILURES.has(invokeCode) &&
     failedLedger !== undefined &&
     BigInt(first.sequence) <= SEQUENCE_MAX &&
     windowLeftSecs(first.maxTime) >= MIN_RETRY_WINDOW_SECS;
   if (!canRetry) throw new PiSubscriptionError("transaction_failed", { data: firstAttempt });
 
   const feeMargin =
-    firstCode === "invokeHostFunctionInsufficientRefundableFee"
+    invokeCode === "invokeHostFunctionInsufficientRefundableFee"
       ? RETRY_RESOURCE_FEE_MARGIN_PERCENT
       : RESOURCE_FEE_MARGIN_PERCENT;
   let retry: Awaited<ReturnType<typeof submitOnce>>;
@@ -724,11 +733,9 @@ async function processSubscriptions(
     throw withFirstAttempt(err, firstAttempt);
   }
   // The first attempt's fee was paid too, so the result names it.
-  if (!("failedResultXdr" in retry.outcome)) return { ...retry.outcome, firstAttempt };
+  if (retry.outcome.kind === "success") return { ...retry.outcome.result, firstAttempt };
   throw withFirstAttempt(
-    new PiSubscriptionError("transaction_failed", {
-      data: { txid: retry.txid, detail: failureDetail(readTxResult(retry.outcome.failedResultXdr)) },
-    }),
+    new PiSubscriptionError("transaction_failed", { data: { txid: retry.txid, detail: retry.outcome.detail } }),
     firstAttempt
   );
 }
