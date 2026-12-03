@@ -30,11 +30,7 @@ export type TransactionResultCode =
   | "tx_internal_error";
 
 export type OperationResultCode =
-  | "op_bad_auth"
-  | "op_no_source_account"
-  | "op_not_supported"
-  | "op_too_many_subentries"
-  | "op_exceeded_work_limit";
+  "op_bad_auth" | "op_no_source_account" | "op_not_supported" | "op_too_many_subentries" | "op_exceeded_work_limit";
 
 export interface SubmitTransactionErrorResponse {
   detail: string;

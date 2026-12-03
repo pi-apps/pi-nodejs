@@ -66,13 +66,13 @@ const errorMessages: Record<PiSubscriptionErrorCode, string> = {
 
 export interface PiSubscriptionErrorAdditionalData {
   data?: {
-    // The sent transaction's id (hash), when there is one. With transaction_not_confirmed the transaction may
-    // still land: look it up by this id before calling process again.
+    // The attempted transaction's hash, when available. With transaction_not_confirmed, look it up to check
+    // whether the transaction landed.
     txid?: string;
     // The contract error behind simulation_failed, when the contract raised one.
     contractErrorCode?: number;
     contractErrorName?: string;
-    // The raw error text from the RPC server.
+    // Error text from the RPC server, with URL user information removed.
     detail?: string;
   };
 }
@@ -101,7 +101,11 @@ export class PiSubscriptionError extends Error implements IPiSubscriptionError {
     this.txid = data?.data?.txid;
     this.contractErrorCode = data?.data?.contractErrorCode;
     this.contractErrorName = data?.data?.contractErrorName;
-    this.detail = data?.data?.detail;
+    // Diagnostic text can come from either an RPC exception or a response field.
+    const detail = data?.data?.detail;
+    // Find the URL delimiter before checking the scheme to avoid rescanning long diagnostic tokens.
+    this.detail =
+      typeof detail === "string" ? detail.replace(/:\/\/(?<=[a-z][a-z\d+.-]*:\/\/)[^\s/?#]*@/gi, "://") : detail;
   }
 }
 

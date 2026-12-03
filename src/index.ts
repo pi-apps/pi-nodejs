@@ -1,3 +1,6 @@
+// Must stay the first import: it checks the Node.js version before any dependency loads in the CommonJS build (in
+// the ESM build the dependencies load first; see nodeVersion.ts).
+import "./nodeVersion.js";
 import * as StellarSdk from "@stellar/stellar-sdk";
 import { NetworkPassphrase, PaymentArgs, PaymentDTO, TransactionData } from "./types";
 import { createPlatformApiClient, isMainnet, isSubmitTransactionErrorResponse } from "./utils";
@@ -47,6 +50,7 @@ export default class PiNetwork {
   };
 
   public submitPayment = async (paymentId: string): Promise<string> => {
+    let submittedTxid: string | undefined;
     try {
       if (!this.currentPayment || this.currentPayment.identifier != paymentId) {
         this.currentPayment = await this.getPayment(paymentId);
@@ -73,35 +77,31 @@ export default class PiNetwork {
       };
 
       const transaction = await this.buildA2UTransaction(piHorizon, transactionData, this.currentPayment.network);
+      submittedTxid = transaction.hash().toString("hex");
       const response = await piHorizon.submitTransaction(transaction);
 
-      if (!response.successful) {
-        if (isSubmitTransactionErrorResponse(response)) {
-          const resultCode =
-            response.extras?.result_codes?.operations?.[0] ||
-            response.extras?.result_codes?.transaction ||
-            "unknown_error";
+      if (response?.successful === true && response.hash === submittedTxid) {
+        return submittedTxid;
+      }
 
-          throw new PiPaymentError(resultCode);
+      if (isSubmitTransactionErrorResponse(response)) {
+        const resultCode = response.extras?.result_codes?.operations?.[0] || response.extras?.result_codes?.transaction;
+        if (resultCode) {
+          throw new PiPaymentError(resultCode, { data: { paymentId, txid: submittedTxid } });
         }
       }
-
-      // @ts-expect-error StellarSdk.Horizon.HorizonApi.TransactionResponse.id is misstyped
-      const txid = response.id as string | undefined;
-      if (!txid) {
-        throw new PiPaymentError("unknown_error");
-      }
-
-      return txid;
     } catch (err) {
       if (err instanceof PiPaymentError) {
         throw err;
       }
-
-      throw new PiPaymentError("unknown_error");
     } finally {
       this.currentPayment = null;
     }
+
+    // Horizon may already have accepted the transaction. Its signed hash lets the caller look it up.
+    throw new PiPaymentError("unknown_error", {
+      data: submittedTxid === undefined ? undefined : { paymentId, txid: submittedTxid },
+    });
   };
 
   public completePayment = async (paymentId: string, txid: string): Promise<PaymentDTO> => {

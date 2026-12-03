@@ -10,18 +10,22 @@ Published under the npm `next` tag (`npm install pi-backend@next`). The default 
 
 - `SmartContract.Subscription.process(merchantSecret, serviceId, offset, limit, options?)`: runs the Pi Subscription contract's `process` from your server. It signs with the merchant wallet's secret seed and sends the call straight to the Pi Soroban RPC server, so renewals can be collected by a scheduled job instead of through the Pi Browser. Same path and argument order as the client SDK's `Pi.SmartContract.Subscription.process`.
   - `serviceId`, `offset` and `limit` each take a number, a bigint or a string of digits.
+  - `options.rpcUrl` may carry HTTP Basic credentials (`https://user:password@host/`). They are sent as an `Authorization` header, since the Stellar SDK's fetch client refuses URLs with credentials, and they are removed from error details.
   - The return type follows `options.mode`: `ProcessSubmitResult` for `"submit"` (the default), `ProcessResult` for `"simulate"`.
 - `PiSubscriptionError`, with a `code` for each failure and the contract error's name when the contract refuses a call.
 - A CommonJS build (`dist/index.cjs`) next to the ES module build (`dist/index.js`), so both `import` and `require()` work.
 
 ### Breaking changes
 
-- **Node.js 20 or later** is required (`@stellar/stellar-sdk` 14).
+- **Node.js 22.12 or later** is required. `@stellar/stellar-sdk` 16 needs Node.js 22 or later and its CommonJS build uses `require()` to load ES-module-only dependencies. Node.js 22 enables that support by default from 22.12. Apps on older Node.js can use 0.1.x.
+- Pi Blockchain requests (Horizon and Soroban RPC) go through `@stellar/stellar-sdk` 16's `fetch`-based client instead of axios, so they no longer follow `HTTP_PROXY`/`HTTPS_PROXY` by default. To route them through a proxy, start Node.js 22.21+ or 24.5+ with `NODE_USE_ENV_PROXY=1` or `--use-env-proxy` (24.0–24.4: only `NODE_USE_ENV_PROXY=1`). Node.js 22.12–22.20 and 23.x support neither; there, upgrade Node.js or set undici's `EnvHttpProxyAgent` as the global dispatcher in your app (see the README's upgrade notes). Pi Platform API requests still use axios.
 - The `PiNetwork` constructor no longer takes a third `options` argument (`{ baseUrl }`); the Platform API URL is always `https://api.minepi.com`.
 - Payment methods throw `PiPaymentError` (with a `code`) instead of plain `Error`s or raw axios errors, and validate their arguments up front (e.g. `missing_api_key`, `invalid_wallet_private_seed`).
 
 ### Fixed
 
+- `@stellar/stellar-sdk` 16 replaces the `toml` package with `smol-toml`. Pi Platform API requests use `axios` 1.21.1 or later. Stellar SDK 16.4.1 installs a separate copy of `axios` 1.20.0 for its opt-in axios entry points. Pi Blockchain requests use the Stellar SDK's default fetch client.
+- `submitPayment` verifies that Horizon confirmed the signed transaction. When submission fails after signing, `PiPaymentError` preserves the signed transaction hash for recovery.
 - The package's config file is found when the package is loaded as an ES module.
 - Dependencies are no longer bundled into the build, so the Stellar SDK's own `require()` calls keep working.
 
