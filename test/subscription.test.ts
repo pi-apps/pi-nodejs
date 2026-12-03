@@ -422,6 +422,22 @@ describe("Subscription.process", () => {
       assert.equal(calls.sent.length, 0);
     });
 
+    it("preserves a simulation error returned before the RPC knows the ledger", async () => {
+      const detail = "could not read latest ledger";
+      for (const response of [{ error: detail, latestLedger: 0 }, { error: detail }]) {
+        const calls = stubServer({ simulate: () => response });
+        for (const mode of ["simulate", "submit"] as const) {
+          const err = await rejectsWith(
+            Subscription.process(merchant.secret(), 7, 0, 20, { ...options, mode }),
+            "simulation_failed"
+          );
+          assert.equal(err.detail, detail);
+        }
+        assert.equal(calls.sent.length, 0);
+        mock.restoreAll();
+      }
+    });
+
     it("reports archived contract state as state_archived", async () => {
       const sim = rawSimulation();
       stubServer({
@@ -814,6 +830,34 @@ describe("Subscription.process", () => {
           const result = await Subscription.process(merchant.secret(), 7, 0, 20, options);
           assert.deepEqual(result.result, RESULT);
           assert.equal(calls.sent.length, 1);
+        });
+
+        it("requires the simulated return value to be a ProcessResult before signing", async () => {
+          const wrongResult = () => rawSimulation(xdr.ScVal.scvVoid());
+          let simulations = 0;
+          let calls = stubServer({
+            simulate: () => (++simulations === 1 ? rawSimulation() : wrongResult()),
+            transaction: () => failedCall("invokeHostFunctionTrapped"),
+          });
+          let sign = mock.method(StellarSdk.Transaction.prototype, "sign");
+          const err = await rejectsWith(Subscription.process(merchant.secret(), 7, 0, 20, options), "unexpected_response");
+          assert.match(err.detail ?? "", /did not return a ProcessResult/);
+          assert.equal(sign.mock.callCount(), 1);
+          assert.equal(calls.sent.length, 1);
+          assert.equal(err.txid, undefined);
+          assert.equal(err.firstAttempt?.txid, calls.sent[0].hash().toString("hex"));
+          mock.restoreAll();
+
+          calls = stubServer({ simulate: wrongResult });
+          sign = mock.method(StellarSdk.Transaction.prototype, "sign");
+          for (const mode of ["simulate", "submit"] as const) {
+            await rejectsWith(
+              Subscription.process(merchant.secret(), 7, 0, 20, { ...options, mode }),
+              "unexpected_response"
+            );
+          }
+          assert.equal(sign.mock.callCount(), 0);
+          assert.equal(calls.sent.length, 0);
         });
       });
 
@@ -1347,6 +1391,26 @@ describe("Subscription.process", () => {
             detail: "txFailed: invokeHostFunctionTrapped",
           });
           assert.match(String(err.detail), /^Simulation: latestLedger is not a ledger number: /);
+          mock.restoreAll();
+        }
+      });
+
+      it("requires a known ledger on an early simulation error during retry preparation", async () => {
+        for (const latestLedger of [0, undefined]) {
+          let simulations = 0;
+          const calls = stubServer({
+            simulate: () =>
+              ++simulations === 1 ? rawSimulation() : { error: "could not read latest ledger", latestLedger },
+            transaction: () => failedCall("invokeHostFunctionTrapped"),
+          });
+          const err = await rejectsWith(
+            Subscription.process(merchant.secret(), 7, 0, 20, options),
+            "unexpected_response"
+          );
+          assert.equal(calls.simulated.length, 2);
+          assert.equal(calls.sent.length, 1);
+          assert.equal(err.txid, undefined);
+          assert.equal(err.firstAttempt?.txid, calls.sent[0].hash().toString("hex"));
           mock.restoreAll();
         }
       });

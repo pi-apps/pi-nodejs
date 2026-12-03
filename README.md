@@ -358,7 +358,7 @@ Errors are thrown as `PiSubscriptionError` with a `code`:
 | --- | --- |
 | `invalid_merchant_secret`, `invalid_service_id`, `invalid_offset`, `invalid_limit`, `invalid_mode`, `invalid_options`, `invalid_timeout`, `invalid_rpc_url`, `invalid_network_passphrase`, `invalid_contract_address` | An argument is invalid. Nothing was sent. |
 | `account_not_found` | The merchant account doesn't exist on the network. |
-| `simulation_failed` | The contract refused the call; `contractErrorName` says why (e.g. `NotServiceOwner`, `ServiceNotFound`). Nothing was sent, unless the error has `firstAttempt` (see below the table). |
+| `simulation_failed` | The RPC could not simulate the call. `detail` contains the simulation error. If the contract refused the call with a recognized error, `contractErrorName` names it (e.g. `NotServiceOwner`, `ServiceNotFound`). Nothing was sent, unless the error has `firstAttempt` (see below the table). |
 | `state_archived` | Contract state the call needs is archived and must be restored first. |
 | `fee_too_high` | The fee is larger than a transaction can carry. Use a smaller `limit`. |
 | `transaction_rejected` | The RPC server didn't accept the transaction (e.g. `txInsufficientBalance`); `detail` has the result code. A definitive rejection names the sent transaction's hash and has no contradictory success result. The SDK polls for the sent transaction if the rejection has a missing or different hash or contains a success result. |

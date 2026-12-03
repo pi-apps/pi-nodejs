@@ -188,7 +188,7 @@ const loadAccount = async (
 // resource limits for missing transactionData, void for a missing return value, the first of several results), and
 // skips decoding altogether when the reply carries _parsed.
 type CheckedSimulation =
-  | { kind: "error"; latestLedger: number; error: string }
+  | { kind: "error"; latestLedger: number | undefined; error: string }
   | { kind: "restore"; latestLedger: number }
   | {
       kind: "success";
@@ -215,22 +215,28 @@ const decodeXdr = <T>(field: string, value: unknown, decode: (text: string) => T
 // - error: error is a non-empty string, with none of the fields of a usable simulation;
 // - restore: restorePreamble holds the restore's transactionData and minResourceFee (the rest isn't used);
 // - success: transactionData, minResourceFee and exactly one invocation result with its return value.
-// Every shape has a readable latestLedger, and none may carry _parsed (only the SDK's parsed response does).
+// Success and restore replies require a readable latestLedger. An early RPC error can have no known ledger.
+// No raw reply may carry _parsed (only the SDK's parsed response does).
 const checkRawSimulation = (raw: Record<string, unknown>): CheckedSimulation => {
   if ("_parsed" in raw) throw new Error("Raw response was marked as parsed.");
   const latestLedger = toLedger(raw.latestLedger);
-  if (latestLedger === undefined)
-    throw new Error(`latestLedger is not a ledger number: ${valueText(raw.latestLedger)}`);
   if (raw.events !== undefined && (!Array.isArray(raw.events) || !raw.events.every(isNonEmptyString))) {
     throw new Error(`events is not a list of XDR strings: ${valueText(raw.events)}`);
   }
 
   if (raw.error !== undefined) {
     if (!isNonEmptyString(raw.error)) throw new Error(`Simulation error is not text: ${valueText(raw.error)}`);
+    if (latestLedger === undefined && raw.latestLedger !== undefined && raw.latestLedger !== 0) {
+      throw new Error(`latestLedger is not a ledger number: ${valueText(raw.latestLedger)}`);
+    }
     for (const field of ["transactionData", "results", "restorePreamble"]) {
       if (raw[field] !== undefined) throw new Error(`An error reply also has ${field}.`);
     }
     return { kind: "error", latestLedger, error: raw.error };
+  }
+
+  if (latestLedger === undefined) {
+    throw new Error(`latestLedger is not a ledger number: ${valueText(raw.latestLedger)}`);
   }
 
   if (raw.restorePreamble !== undefined) {
@@ -620,16 +626,23 @@ async function processSubscriptions(
 
       const simulation = await simulate(server, transaction, requestTimeoutMs());
       const { latestLedger } = simulation;
-      if (retry && latestLedger < retry.afterLedger) {
-        seenLedger = latestLedger;
-        // Not past the end of the wait; the next request's requestTimeoutMs() then gives up.
-        await sleep(Math.max(0, Math.min(POLL_INTERVAL_MS, waitUntil - Date.now())));
-        continue;
-      }
-      if (retry && Date.now() >= waitUntil) {
-        throw new PiSubscriptionError("rpc_error", {
-          data: { detail: `The retry simulation did not complete within ${RETRY_LEDGER_WAIT_MS / 1000} s` },
-        });
+      if (retry) {
+        if (latestLedger === undefined) {
+          throw new PiSubscriptionError("unexpected_response", {
+            data: { detail: "The retry simulation did not report a readable latestLedger." },
+          });
+        }
+        if (latestLedger < retry.afterLedger) {
+          seenLedger = latestLedger;
+          // Not past the end of the wait; the next request's requestTimeoutMs() then gives up.
+          await sleep(Math.max(0, Math.min(POLL_INTERVAL_MS, waitUntil - Date.now())));
+          continue;
+        }
+        if (Date.now() >= waitUntil) {
+          throw new PiSubscriptionError("rpc_error", {
+            data: { detail: `The retry simulation did not complete within ${RETRY_LEDGER_WAIT_MS / 1000} s` },
+          });
+        }
       }
       if (simulation.kind === "error") {
         throw new PiSubscriptionError("simulation_failed", {
@@ -637,12 +650,12 @@ async function processSubscriptions(
         });
       }
       if (simulation.kind === "restore") throw new PiSubscriptionError("state_archived");
-      return { transaction, simulation };
+      return { transaction, simulation, result: toProcessResult(simulation.retval) };
     }
   };
 
   if (mode === "simulate") {
-    return toProcessResult((await buildAndSimulate()).simulation.retval);
+    return (await buildAndSimulate()).result;
   }
 
   // Simulates, signs, sends and waits for one transaction.
