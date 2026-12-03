@@ -5,6 +5,7 @@ import { SmartContract } from "../src/subscription.js";
 import { PiSubscriptionError } from "../src/PiSubscriptionError.js";
 import {
   FetchedEntry,
+  hasFootprintError,
   INSTRUCTIONS_PER_FAILED_CHARGE,
   keysToPromote,
   NETWORK_COST_KEYS,
@@ -230,6 +231,45 @@ const transactionResultXdr = (result: StellarSdk.xdr.TransactionResultResult) =>
     result,
     ext: new xdr.TransactionResultExt(0),
   }).toXDR("base64");
+
+// A diagnostic event as the host emits it for an error, with data [message, ...args].
+const diagnosticError = (message: string) =>
+  new xdr.DiagnosticEvent({
+    inSuccessfulContractCall: false,
+    event: new xdr.ContractEvent({
+      ext: new xdr.ExtensionPoint(0),
+      contractId: null,
+      type: xdr.ContractEventType.diagnostic(),
+      body: new xdr.ContractEventBody(
+        0,
+        new xdr.ContractEventV0({
+          topics: [
+            xdr.ScVal.scvSymbol("error"),
+            xdr.ScVal.scvError(xdr.ScError.sceStorage(xdr.ScErrorCode.scecExceededLimit())),
+          ],
+          data: xdr.ScVal.scvVec([
+            xdr.ScVal.scvString(message),
+            new StellarSdk.Address(subscriber.publicKey()).toScVal(),
+          ]),
+        })
+      ),
+    }),
+  });
+const FOOTPRINT_MESSAGE = "trying to access account outside of the footprint";
+
+// A trapped contract call, as getTransaction reports it, with these diagnostic events (top-level XDR list).
+const trapped = (events: StellarSdk.xdr.DiagnosticEvent[] = []) => ({
+  status: "FAILED",
+  ledger: 100,
+  resultXdr: transactionResultXdr(
+    xdr.TransactionResultResult.txFailed([
+      xdr.OperationResult.opInner(
+        xdr.OperationResultTr.invokeHostFunction(xdr.InvokeHostFunctionResult.invokeHostFunctionTrapped())
+      ),
+    ])
+  ),
+  diagnosticEventsXdr: events.map((event) => event.toXDR("base64")),
+});
 
 type LedgerReply = (keys: StellarSdk.xdr.LedgerKey[]) => unknown;
 
@@ -467,6 +507,40 @@ describe("footprint guard", () => {
     });
   });
 
+  describe("footprint errors in a failed transaction", () => {
+    const meta4 = (events: StellarSdk.xdr.DiagnosticEvent[]) =>
+      new xdr.TransactionMeta(
+        4,
+        new xdr.TransactionMetaV4({
+          ext: new xdr.ExtensionPoint(0),
+          txChangesBefore: [],
+          operations: [],
+          txChangesAfter: [],
+          sorobanMeta: null,
+          events: [],
+          diagnosticEvents: events,
+        })
+      ).toXDR("base64");
+
+    it("finds the error in the diagnostic events list, the grouped events, or the result metadata", () => {
+      const event = diagnosticError(FOOTPRINT_MESSAGE);
+      assert.equal(hasFootprintError({ diagnosticEventsXdr: [event.toXDR("base64")] }), true);
+      assert.equal(hasFootprintError({ events: { diagnosticEventsXdr: [event.toXDR("base64")] } }), true);
+      assert.equal(hasFootprintError({ resultMetaXdr: resultMetaXdr(null, [event]) }), true);
+      assert.equal(hasFootprintError({ resultMetaXdr: meta4([event]) }), true);
+    });
+
+    it("ignores other errors and unreadable diagnostics without throwing", () => {
+      const other = diagnosticError("resulting balance is not within the allowed range");
+      assert.equal(hasFootprintError({ diagnosticEventsXdr: [other.toXDR("base64")] }), false);
+      assert.equal(
+        hasFootprintError({ diagnosticEventsXdr: ["not xdr", 7], events: "x", resultMetaXdr: "not xdr" }),
+        false
+      );
+      assert.equal(hasFootprintError({}), false);
+    });
+  });
+
   describe("in Subscription.process", () => {
     it("widens a batch with a failed charge before signing, and adds the added resources' fee before the margin", async () => {
       const calls = stubServer({ simulate: () => rawSimulation(1) });
@@ -581,6 +655,93 @@ describe("footprint guard", () => {
       const err = await rejectsWith(Subscription.process(merchant.secret(), 7, 0, 20, options), "unexpected_response");
       assert.match(String(err.detail), /^Network settings: /);
       assert.equal(calls.sent.length, 0);
+    });
+
+    describe("the retry", () => {
+      it("widens the retry when the first attempt touched an entry outside its footprint, even if the new simulation has no failed charge", async () => {
+        const calls = stubServer({
+          simulate: () => rawSimulation(0),
+          transaction: (n) => (n === 1 ? trapped([diagnosticError(FOOTPRINT_MESSAGE)]) : rawSuccess()),
+        });
+        const result = await Subscription.process(merchant.secret(), 7, 0, 20, options);
+        assert.equal(calls.sent.length, 2);
+        assert.equal(
+          sorobanData(calls.sent[0]).resources().writeBytes(),
+          SIM_WRITE_BYTES,
+          "first attempt as simulated"
+        );
+        const retry = sorobanData(calls.sent[1]).resources();
+        assert.deepEqual(ids(retry.footprint().readWrite()), ids([...rwKeys(), ...promotedKeys()]));
+        assert.equal(retry.instructions(), SIM_INSTRUCTIONS + INSTRUCTIONS_PER_FAILED_CHARGE);
+        assert.deepEqual(result.firstAttempt, {
+          txid: calls.sent[0].hash().toString("hex"),
+          detail: "txFailed: invokeHostFunctionTrapped",
+        });
+      });
+
+      it("finds the footprint error in the failed transaction's result metadata too", async () => {
+        const calls = stubServer({
+          simulate: () => rawSimulation(0),
+          transaction: (n) =>
+            n === 1
+              ? { ...trapped(), resultMetaXdr: resultMetaXdr(null, [diagnosticError(FOOTPRINT_MESSAGE)]) }
+              : rawSuccess(),
+        });
+        await Subscription.process(merchant.secret(), 7, 0, 20, options);
+        assert.equal(sorobanData(calls.sent[1]).resources().footprint().readWrite().length, rwKeys().length + 3);
+      });
+
+      it("doesn't widen a retry after a trap without a footprint error when the new simulation has no failed charge", async () => {
+        const calls = stubServer({
+          simulate: () => rawSimulation(0),
+          transaction: (n) => (n === 1 ? trapped([diagnosticError("some other failure")]) : rawSuccess()),
+        });
+        await Subscription.process(merchant.secret(), 7, 0, 20, options);
+        assert.equal(calls.sent.length, 2);
+        assert.equal(sorobanData(calls.sent[1]).resources().writeBytes(), SIM_WRITE_BYTES);
+        assert.equal(calls.ledgerRequests.length, 2, "the account, twice");
+      });
+
+      it("widens both attempts when both simulations have a failed charge, reading the network settings once", async () => {
+        const calls = stubServer({
+          simulate: () => rawSimulation(1),
+          transaction: (n) => (n === 1 ? trapped([diagnosticError(FOOTPRINT_MESSAGE)]) : rawSuccess()),
+        });
+        await Subscription.process(merchant.secret(), 7, 0, 20, options);
+        for (const tx of calls.sent) assert.equal(sorobanData(tx).resources().footprint().readWrite().length, 6);
+        const settingIds = new Set(ids(NETWORK_COST_KEYS));
+        const settingRequests = calls.ledgerRequests.filter((keys) => ids(keys).some((id) => settingIds.has(id)));
+        assert.equal(settingRequests.length, 1);
+        assert.equal(calls.ledgerRequests.length, 4, "account, entries and settings, account, entries");
+      });
+
+      it("isn't retried with retry: false, even after a footprint error", async () => {
+        const calls = stubServer({
+          simulate: () => rawSimulation(1),
+          transaction: () => trapped([diagnosticError(FOOTPRINT_MESSAGE)]),
+        });
+        const err = await rejectsWith(
+          Subscription.process(merchant.secret(), 7, 0, 20, { ...options, retry: false }),
+          "transaction_failed"
+        );
+        assert.equal(calls.sent.length, 1);
+        assert.equal(err.detail, "txFailed: invokeHostFunctionTrapped");
+        assert.equal(err.firstAttempt, undefined);
+      });
+
+      it("names the first attempt when the retry's entries request fails", async () => {
+        const base = ledger();
+        let guardRequests = 0;
+        const calls = stubServer({
+          simulate: () => rawSimulation(1),
+          transaction: () => trapped([diagnosticError(FOOTPRINT_MESSAGE)]),
+          entries: (keys) =>
+            keys.length > 1 && ++guardRequests === 2 ? Promise.reject(new Error("down")) : base(keys),
+        });
+        const err = await rejectsWith(Subscription.process(merchant.secret(), 7, 0, 20, options), "rpc_error");
+        assert.equal(calls.sent.length, 1);
+        assert.equal(err.firstAttempt?.txid, calls.sent[0].hash().toString("hex"));
+      });
     });
   });
 });

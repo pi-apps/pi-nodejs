@@ -3,6 +3,7 @@ import { IntegerInput, ProcessOptions, ProcessResult, ProcessSubmitResult } from
 import { parseContractError, PiSubscriptionError, PiSubscriptionErrorCode } from "./PiSubscriptionError.js";
 import {
   FetchedEntry,
+  hasFootprintError,
   keysToPromote,
   NETWORK_COST_KEYS,
   NetworkCosts,
@@ -458,11 +459,17 @@ const successResult = (raw: Record<string, unknown>, txid: string): ProcessSubmi
 };
 
 // A sent transaction's outcome, as getTransaction confirmed it. A failure says why (detail), its contract call's
-// result code when that call failed, and its ledger; a failure without a readable ledger isn't retried, since the
-// retry must wait for that ledger.
+// result code when that call failed, its ledger, and whether its diagnostics show an access outside the footprint;
+// a failure without a readable ledger isn't retried, since the retry must wait for that ledger.
 type Outcome =
   | { kind: "success"; result: ProcessSubmitResult }
-  | { kind: "failed"; detail: string; invokeCode: string | undefined; ledger: number | undefined };
+  | {
+      kind: "failed";
+      detail: string;
+      invokeCode: string | undefined;
+      ledger: number | undefined;
+      footprintError: boolean;
+    };
 
 // A getTransaction reply for txid as the outcome it confirms, or as unknown (with the reason) when it confirms none:
 // still pending, about another transaction, or contradicting itself. Throws unexpected_response when the
@@ -500,6 +507,7 @@ const readLookup = (raw: Record<string, unknown>, txid: string): Outcome | { kin
     detail: invokeCode ? `txFailed: ${invokeCode}` : (code ?? "unreadable transaction result"),
     invokeCode,
     ledger: toLedger(raw.ledger),
+    footprintError: hasFootprintError(raw),
   };
 };
 
@@ -537,8 +545,9 @@ const waitForTransaction = async (
 
 type FirstAttempt = NonNullable<PiSubscriptionError["firstAttempt"]>;
 
-// What a retry builds on, from the failed first attempt (see buildAndSimulate in processSubscriptions).
-type RetryBasis = { afterSequence: string; afterLedger: number; maxTime: number };
+// What a retry builds on, from the failed first attempt (see buildAndSimulate in processSubscriptions), and whether
+// the first attempt touched an entry outside its footprint (the retry then widens its footprint in any case).
+type RetryBasis = { afterSequence: string; afterLedger: number; maxTime: number; footprintError: boolean };
 
 // Thrown inside a retry, before anything is sent, when too little of the validity window is left to send it.
 class RetryWindowClosed extends Error {}
@@ -759,10 +768,10 @@ async function processSubscriptions(
 
     // checkRawSimulation has made sure the fee is a non-negative integer.
     let minResourceFee = simulation.minResourceFee;
-    // A charge the simulation counted as failed may go through on chain: prepare the transaction so such a charge
-    // can be written. The added resources' fee goes in before the margin. If the widened fee can't be carried, it is
-    // sent as simulated.
-    if (result.failed > 0) {
+    // A charge the simulation counted as failed may go through on chain, and a retry after an access outside the
+    // footprint may meet changed state: prepare the transaction so such a charge can be written. The added
+    // resources' fee goes in before the margin. If the widened fee can't be carried, it is sent as simulated.
+    if (result.failed > 0 || retry?.footprintError) {
       const widening = await planGuard(simulation.response.transactionData, result.failed);
       if (
         widening &&
@@ -793,7 +802,7 @@ async function processSubscriptions(
   const first = await submitOnce(RESOURCE_FEE_MARGIN_PERCENT);
   if (first.outcome.kind === "success") return first.outcome.result;
 
-  const { invokeCode, ledger: failedLedger } = first.outcome;
+  const { invokeCode, ledger: failedLedger, footprintError } = first.outcome;
   const firstAttempt = { txid: first.txid, detail: first.outcome.detail };
   const canRetry =
     retryEnabled &&
@@ -814,6 +823,7 @@ async function processSubscriptions(
       afterSequence: first.sequence,
       afterLedger: failedLedger,
       maxTime: first.maxTime,
+      footprintError,
     });
   } catch (err) {
     // Nothing was sent: report the first attempt as if there had been no retry.

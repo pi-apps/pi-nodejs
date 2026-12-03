@@ -152,3 +152,56 @@ export const planWidening = (
     },
   };
 };
+
+const FOOTPRINT_ERROR_TEXT = "outside of the footprint";
+
+// Whether a diagnostic event's data says that the call touched an entry outside its footprint.
+const mentionsFootprint = (value: StellarSdk.xdr.ScVal, depth = 0): boolean => {
+  const kind = value.switch().name;
+  if (kind === "scvString" || kind === "scvSymbol") {
+    return (kind === "scvString" ? value.str() : value.sym()).toString().includes(FOOTPRINT_ERROR_TEXT);
+  }
+  if (kind === "scvVec" && depth < 2) return (value.vec() ?? []).some((item) => mentionsFootprint(item, depth + 1));
+  return false;
+};
+
+const diagnosticEventsOf = (raw: Record<string, unknown>): StellarSdk.xdr.DiagnosticEvent[] => {
+  const events: StellarSdk.xdr.DiagnosticEvent[] = [];
+  const fromList = (list: unknown) => {
+    if (!Array.isArray(list)) return;
+    for (const item of list) {
+      if (typeof item !== "string") continue;
+      try {
+        events.push(StellarSdk.xdr.DiagnosticEvent.fromXDR(item, "base64"));
+      } catch {
+        // An unreadable event says nothing.
+      }
+    }
+  };
+  fromList(raw.diagnosticEventsXdr);
+  const grouped = raw.events;
+  if (typeof grouped === "object" && grouped !== null)
+    fromList((grouped as Record<string, unknown>).diagnosticEventsXdr);
+  if (typeof raw.resultMetaXdr === "string") {
+    try {
+      const meta = StellarSdk.xdr.TransactionMeta.fromXDR(raw.resultMetaXdr, "base64");
+      if (meta.switch() === 4) events.push(...meta.v4().diagnosticEvents());
+      else if (meta.switch() === 3) events.push(...(meta.v3().sorobanMeta()?.diagnosticEvents() ?? []));
+    } catch {
+      // No readable metadata.
+    }
+  }
+  return events;
+};
+
+// Whether a failed transaction's diagnostics (getTransaction's diagnosticEventsXdr or its result metadata) show
+// that its contract call touched an entry outside the footprint. Never throws.
+export const hasFootprintError = (raw: Record<string, unknown>): boolean =>
+  diagnosticEventsOf(raw).some((event) => {
+    try {
+      const body = event.event().body().v0();
+      return mentionsFootprint(body.data()) || body.topics().some((topic) => mentionsFootprint(topic));
+    } catch {
+      return false;
+    }
+  });
