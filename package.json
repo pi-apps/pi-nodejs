@@ -41,7 +41,7 @@
     "type-check": "tsc --noEmit && tsc -p tsconfig.test.json",
     "test": "node scripts/run-tests.mjs",
     "check:consumers": "yarn clean && yarn build && node scripts/check-consumer-types.mjs",
-    "prepublishOnly": "yarn clean && yarn build && yarn type-check && yarn test"
+    "prepublishOnly": "yarn clean && yarn build && yarn type-check && yarn test && node scripts/check-consumer-types.mjs"
   },
   "devDependencies": {
     "@types/node": "20",
