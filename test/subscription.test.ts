@@ -763,6 +763,26 @@ describe("Subscription.process", () => {
       assert.equal(calls.sent.length, 1);
     });
 
+    it("accepts a reply without txHash when its envelope is the sent transaction's, and polls again when it has neither", async () => {
+      let polls = 0;
+      let sentXdr = "";
+      const calls = stubServer({
+        send: (tx: StellarSdk.Transaction) => {
+          sentXdr = tx.toEnvelope().toXDR("base64");
+          return { status: "PENDING", hash: tx.hash().toString("hex"), latestLedger: 100 };
+        },
+        transaction: () => {
+          polls += 1;
+          return polls === 1
+            ? { ...rawSuccess(), txHash: undefined }
+            : { ...rawSuccess(), txHash: undefined, envelopeXdr: sentXdr };
+        },
+      });
+      const result = await Subscription.process(merchant.secret(), 7, 0, 20, options);
+      assert.equal(result.ledger, 101);
+      assert.equal(calls.polled.length, 2);
+    });
+
     it("polls again when the looked-up envelope is another transaction's, and accepts the sent one", async () => {
       const other = new StellarSdk.TransactionBuilder(new StellarSdk.Account(merchant.publicKey(), "1"), {
         fee: "100",

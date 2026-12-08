@@ -556,7 +556,8 @@ const readLookup = (
   if (raw.status !== "SUCCESS" && raw.status !== "FAILED") {
     return unknown(typeof raw.status === "string" ? raw.status : "getTransaction: invalid status");
   }
-  if (typeof raw.txHash !== "string" || raw.txHash.toLowerCase() !== txid) {
+  // Older RPC servers leave txHash out: the reply then has to carry the envelope, which is checked below.
+  if (raw.txHash === undefined ? raw.envelopeXdr === undefined : typeof raw.txHash !== "string" || raw.txHash.toLowerCase() !== txid) {
     return unknown("getTransaction: result hash did not match the requested transaction");
   }
   // An envelope in the reply must be this transaction's: it is hashed with the network passphrase.

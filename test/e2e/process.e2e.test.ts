@@ -860,7 +860,9 @@ for (const version of VERSIONS) {
       });
 
       scenario("[submit] numeric string, bigint and number arguments are all accepted", async (env) => {
-        env.value(await env.call({}, { serviceId: "18446744073709551615", offset: "0", limit: BigInt(20) }));
+        const v = env.value(await env.call({}, { serviceId: "18446744073709551615", offset: "0", limit: BigInt(20) }));
+        assert.equal(typeof v.txid, "string", "a submit must resolve with its txid, not a preview");
+        assert.equal(env.chain.sentHashes().length, 1);
       });
 
       scenario("[submit] a batch with nothing due still succeeds (limit 0, offset at the u32 maximum)", async (env) => {
