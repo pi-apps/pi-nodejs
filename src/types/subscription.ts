@@ -35,4 +35,8 @@ export interface ProcessSubmitResult {
   result: ProcessResult;
   // Set when the call was retried: the first transaction, which was included and failed (its fee was paid).
   firstAttempt?: PiSubscriptionFirstAttempt;
+  // Set when the footprint guard couldn't prepare the first transaction (its getLedgerEntries requests failed or
+  // their reply couldn't be used), which was then sent as simulated: the error code and detail, e.g.
+  // "rpc_error: getLedgerEntries: ...". Errors carry the same property.
+  footprintGuardError?: string;
 }

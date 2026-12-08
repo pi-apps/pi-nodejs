@@ -5,6 +5,7 @@ import {
   FetchedEntry,
   hasFootprintError,
   keysToPromote,
+  MAX_GUARD_ADDED_FEE,
   NETWORK_COST_KEYS,
   NetworkCosts,
   planWidening,
@@ -34,6 +35,10 @@ const POLL_INTERVAL_MS = 1000;
 // this much of the window is left: enough for its RPC requests and inclusion. This is checked before the retry starts
 // and again right before it is sent (after any wait for the RPC server).
 const MIN_RETRY_WINDOW_SECS = 90;
+// The first transaction is sent only while this much of its validity window is left: about one ledger close, so a
+// send that just misses the next ledger can't end unconfirmed after the window. Windows of 10 s or less (timeoutSecs)
+// can't spare it: they are sent until the window has ended.
+const FIRST_SEND_MARGIN_SECS = 5;
 // How long a retry waits for an RPC server that hasn't reached the failed transaction's ledger yet. Simulating
 // before then would simulate the state the first attempt failed on. It bounds the retry's whole reload-and-simulate
 // phase: each request's timeout is cut to what is left of it, and no request starts once it has run out.
@@ -648,10 +653,23 @@ type FirstAttempt = NonNullable<PiSubscriptionError["firstAttempt"]>;
 
 // What a retry builds on, from the failed first attempt (see buildAndSimulate in processSubscriptions), and whether
 // the first attempt touched an entry outside its footprint (the retry then widens its footprint in any case).
-type RetryBasis = { afterSequence: string; afterLedger: number; maxTime: number; footprintError: boolean };
+// After invokeHostFunctionResourceLimitExceeded, the first attempt's reservation: a retry that reserves no more would
+// fail the same way.
+type RetryBasis = {
+  afterSequence: string;
+  afterLedger: number;
+  maxTime: number;
+  footprintError: boolean;
+  exceeded?: Reservation;
+};
 
-// Thrown inside a retry, before anything is sent, when too little of the validity window is left to send it.
-class RetryWindowClosed extends Error {}
+// The resources a transaction reserves. A retry after invokeHostFunctionResourceLimitExceeded must reserve more of at
+// least one of them than the first attempt did.
+type Reservation = { instructions: number; diskReadBytes: number; writeBytes: number };
+
+// Thrown inside a retry, before anything is sent, when it isn't sent: too little of the validity window is left, or
+// it would reserve no more than the first attempt that ran out of resources.
+class RetryNotSent extends Error {}
 
 const windowLeftSecs = (maxTime: number) => maxTime - Date.now() / 1000;
 const WINDOW_ENDED_DETAIL = "The transaction's validity window ended before it could be sent. Nothing was sent.";
@@ -687,8 +705,10 @@ const withFirstAttempt = (err: unknown, firstAttempt: FirstAttempt): PiSubscript
  * left). A failed transaction changes nothing but the fee and the sequence number, so this can't charge anyone twice.
  * The merchant pays the fee of each attempt. Whenever there was a retry, firstAttempt names the first transaction:
  * on the result when the retry succeeds, on the error when it fails too or fails before it is sent. (When too little
- * of the window is left by the time the retry is ready, it isn't sent and the call fails as if it hadn't retried.)
- * options.retry = false turns this off.
+ * of the window is left by the time the retry is ready, or after a resource limit failure it would reserve no more
+ * than the first attempt, it isn't sent and the call fails as if it hadn't retried.) There is no retry after a
+ * resource limit failure of a transaction the footprint guard widened, nor after an access outside the footprint
+ * with options.footprintGuard = false: either would fail the same way. options.retry = false turns this off.
  *
  * The call uses the merchant account's next sequence number. If the same wallet also sends other transactions
  * (for example A2U payments with PiNetwork created from the same seed), don't run them at the same time as
@@ -762,6 +782,7 @@ async function processSubscriptions(
   if (typeof timeoutSecs !== "number" || !Number.isInteger(timeoutSecs) || timeoutSecs <= 0 || timeoutSecs > U32_MAX) {
     throw new PiSubscriptionError("invalid_timeout");
   }
+  const firstSendMarginSecs = timeoutSecs > 2 * FIRST_SEND_MARGIN_SECS ? FIRST_SEND_MARGIN_SECS : 0;
 
   const rpcUrl = toHttpUrl(rpcUrlInput);
   if (!rpcUrl) throw new PiSubscriptionError("invalid_rpc_url");
@@ -883,12 +904,17 @@ async function processSubscriptions(
     return networkCosts && planWidening(data, candidates, entries, networkCosts, failedCharges);
   };
 
+  // Set when the footprint guard couldn't prepare the first transaction, which was then sent as simulated. It is
+  // reported on the result and on any error as footprintGuardError.
+  let firstGuardError: string | undefined;
+
   // Simulates, signs, sends and waits for one transaction.
   const submitOnce = async (feeMarginPercent: bigint, retry?: RetryBasis) => {
     const { transaction, simulation, result } = await buildAndSimulate(retry);
 
     // checkRawSimulation has made sure the fee is a non-negative integer.
     let minResourceFee = simulation.minResourceFee;
+    let widened = false;
     // A charge the simulation counted as failed may go through on chain, and a retry after an access outside the
     // footprint may meet changed state: prepare the transaction so such a charge can be written. The added
     // resources' fee goes in before the margin. If the widened fee can't be carried, it is sent as simulated.
@@ -905,9 +931,21 @@ async function processSubscriptions(
         // guard. A retry has a first transaction behind it, so there the failure is reported.
         // A retry's window can run out while the guard reads: report it like the other retry that wasn't sent.
         if (retry && err instanceof PiSubscriptionError && err.detail === WINDOW_ENDED_DETAIL) {
-          throw new RetryWindowClosed();
+          throw new RetryNotSent();
         }
         if (retry || !(err instanceof PiSubscriptionError)) throw err;
+        firstGuardError = `${err.code}: ${err.detail ?? err.message}`;
+      }
+      // Network settings that price the widening above any plausible value (a misconfigured or lying RPC server)
+      // stop the call before anything is signed, rather than spend the merchant's balance on them.
+      if (widening && widening.addedFee > MAX_GUARD_ADDED_FEE) {
+        throw new PiSubscriptionError("fee_too_high", {
+          data: {
+            detail:
+              `The footprint guard would add ${String(widening.addedFee).slice(0, 40)} stroops to the fee, more than ` +
+              `its ${MAX_GUARD_ADDED_FEE} stroop bound: the network settings the RPC server reported are implausible. Nothing was sent.`,
+          },
+        });
       }
       if (
         widening &&
@@ -915,6 +953,7 @@ async function processSubscriptions(
       ) {
         widening.apply();
         minResourceFee += widening.addedFee;
+        widened = true;
       }
     }
     const resourceFee = resourceFeeFor(minResourceFee, feeMarginPercent);
@@ -922,15 +961,46 @@ async function processSubscriptions(
     if (fee > U32_MAX_BIGINT)
       throw new PiSubscriptionError("fee_too_high", { data: { detail: `${String(fee).slice(0, 40)} stroops` } });
     simulation.response.transactionData.setResourceFee(resourceFee);
+    const resources = simulation.response.transactionData.build().resources();
+    const reservation: Reservation = {
+      instructions: resources.instructions(),
+      diskReadBytes: resources.diskReadBytes(),
+      writeBytes: resources.writeBytes(),
+    };
+    // A retry after the first attempt ran out of resources is sent only if it reserves more of at least one of them
+    // (the state changed, e.g. a renewal fell due). The same reservation would fail the same way for a second fee.
+    const exceeded = retry?.exceeded;
+    if (
+      exceeded &&
+      reservation.instructions <= exceeded.instructions &&
+      reservation.diskReadBytes <= exceeded.diskReadBytes &&
+      reservation.writeBytes <= exceeded.writeBytes
+    ) {
+      throw new RetryNotSent();
+    }
     const prepared = StellarSdk.rpc.assembleTransaction(transaction, simulation.response).build();
+    // The fee checks above assume that the envelope's fee is the inclusion fee plus the declared resource fee, which
+    // depends on how the installed Stellar SDK assembles the transaction. Never sign anything else.
+    const envelopeFee = BigInt(prepared.fee);
+    const declaredResourceFee = prepared.toEnvelope().v1().tx().ext().sorobanData().resourceFee().toBigInt();
+    if (envelopeFee !== fee || declaredResourceFee !== resourceFee) {
+      throw new PiSubscriptionError("unexpected_response", {
+        data: {
+          detail:
+            `The assembled transaction's fee (${envelopeFee}, resource fee ${declaredResourceFee}) is not the ` +
+            `expected ${fee} (resource fee ${resourceFee}); the installed @stellar/stellar-sdk assembles ` +
+            "transactions differently. Nothing was sent.",
+        },
+      });
+    }
     prepared.sign(keypair);
     const txid = prepared.hash().toString("hex");
-
     // The wait for the RPC server and the requests above take time: send a retry only if it still has time to land.
-    if (retry && windowLeftSecs(retry.maxTime) < MIN_RETRY_WINDOW_SECS) throw new RetryWindowClosed();
+    if (retry && windowLeftSecs(retry.maxTime) < MIN_RETRY_WINDOW_SECS) throw new RetryNotSent();
     // The first attempt's validity window can run out while the requests above are slow. A transaction sent after
-    // its maxTime is refused (txTooLate), so say so now: nothing was sent and the batch can be run again.
-    if (!retry && windowLeftSecs(Number(prepared.timeBounds?.maxTime)) < 0) {
+    // its maxTime is refused (txTooLate), and one sent in its last seconds can miss the last ledger that may include
+    // it, so say so now (about one ledger close before the end): nothing was sent and the batch can be run again.
+    if (!retry && windowLeftSecs(Number(prepared.timeBounds?.maxTime)) < firstSendMarginSecs) {
       throw new PiSubscriptionError("rpc_error", {
         data: { detail: WINDOW_ENDED_DETAIL },
       });
@@ -940,46 +1010,62 @@ async function processSubscriptions(
     // A lookup that still can't find the transaction leaves its outcome unknown.
     const maxTime = Number(prepared.timeBounds?.maxTime);
     const outcome = await waitForTransaction(server, txid, (maxTime + 10) * 1000, networkPassphrase);
-    return { txid, sequence: prepared.sequence, maxTime, outcome };
+    return { txid, sequence: prepared.sequence, maxTime, outcome, widened, reservation };
   };
 
-  const first = await submitOnce(RESOURCE_FEE_MARGIN_PERCENT);
-  if (first.outcome.kind === "success") return first.outcome.result;
+  const submitWithRetry = async (): Promise<ProcessSubmitResult> => {
+    const first = await submitOnce(RESOURCE_FEE_MARGIN_PERCENT);
+    if (first.outcome.kind === "success") return first.outcome.result;
 
-  const { invokeCode, ledger: failedLedger, footprintError } = first.outcome;
-  const firstAttempt = { txid: first.txid, detail: first.outcome.detail };
-  const canRetry =
-    retryEnabled &&
-    invokeCode !== undefined &&
-    RETRYABLE_INVOKE_FAILURES.has(invokeCode) &&
-    failedLedger !== undefined &&
-    BigInt(first.sequence) <= SEQUENCE_MAX &&
-    windowLeftSecs(first.maxTime) >= MIN_RETRY_WINDOW_SECS;
-  if (!canRetry) throw new PiSubscriptionError("transaction_failed", { data: firstAttempt });
+    const { invokeCode, ledger: failedLedger, footprintError } = first.outcome;
+    const firstAttempt = { txid: first.txid, detail: first.outcome.detail };
+    const resourceLimit = invokeCode === "invokeHostFunctionResourceLimitExceeded";
+    const canRetry =
+      retryEnabled &&
+      invokeCode !== undefined &&
+      RETRYABLE_INVOKE_FAILURES.has(invokeCode) &&
+      failedLedger !== undefined &&
+      BigInt(first.sequence) <= SEQUENCE_MAX &&
+      windowLeftSecs(first.maxTime) >= MIN_RETRY_WINDOW_SECS &&
+      // Without the guard the retry can't widen its footprint, so an access outside the footprint would repeat.
+      !(footprintError && !footprintGuardEnabled) &&
+      // The guard's reservation wasn't enough, and a retry would reserve by the same formula.
+      !(resourceLimit && first.widened);
+    if (!canRetry) throw new PiSubscriptionError("transaction_failed", { data: firstAttempt });
 
-  const feeMargin =
-    invokeCode === "invokeHostFunctionInsufficientRefundableFee"
-      ? RETRY_RESOURCE_FEE_MARGIN_PERCENT
-      : RESOURCE_FEE_MARGIN_PERCENT;
-  let retry: Awaited<ReturnType<typeof submitOnce>>;
+    const feeMargin =
+      invokeCode === "invokeHostFunctionInsufficientRefundableFee"
+        ? RETRY_RESOURCE_FEE_MARGIN_PERCENT
+        : RESOURCE_FEE_MARGIN_PERCENT;
+    let retry: Awaited<ReturnType<typeof submitOnce>>;
+    try {
+      retry = await submitOnce(feeMargin, {
+        afterSequence: first.sequence,
+        afterLedger: failedLedger,
+        maxTime: first.maxTime,
+        footprintError,
+        exceeded: resourceLimit ? first.reservation : undefined,
+      });
+    } catch (err) {
+      // Nothing was sent: report the first attempt as if there had been no retry.
+      if (err instanceof RetryNotSent) throw new PiSubscriptionError("transaction_failed", { data: firstAttempt });
+      throw withFirstAttempt(err, firstAttempt);
+    }
+    // The first attempt's fee was paid too, so the result names it.
+    if (retry.outcome.kind === "success") return { ...retry.outcome.result, firstAttempt };
+    throw withFirstAttempt(
+      new PiSubscriptionError("transaction_failed", { data: { txid: retry.txid, detail: retry.outcome.detail } }),
+      firstAttempt
+    );
+  };
+
   try {
-    retry = await submitOnce(feeMargin, {
-      afterSequence: first.sequence,
-      afterLedger: failedLedger,
-      maxTime: first.maxTime,
-      footprintError,
-    });
+    const submitted = await submitWithRetry();
+    return firstGuardError === undefined ? submitted : { ...submitted, footprintGuardError: firstGuardError };
   } catch (err) {
-    // Nothing was sent: report the first attempt as if there had been no retry.
-    if (err instanceof RetryWindowClosed) throw new PiSubscriptionError("transaction_failed", { data: firstAttempt });
-    throw withFirstAttempt(err, firstAttempt);
+    if (firstGuardError !== undefined && err instanceof PiSubscriptionError) err.footprintGuardError = firstGuardError;
+    throw err;
   }
-  // The first attempt's fee was paid too, so the result names it.
-  if (retry.outcome.kind === "success") return { ...retry.outcome.result, firstAttempt };
-  throw withFirstAttempt(
-    new PiSubscriptionError("transaction_failed", { data: { txid: retry.txid, detail: retry.outcome.detail } }),
-    firstAttempt
-  );
 }
 
 const Subscription = { process: processSubscriptions };

@@ -26,6 +26,13 @@ import * as StellarSdk from "@stellar/stellar-sdk";
 // difference.
 export const INSTRUCTIONS_PER_FAILED_CHARGE = 600_000;
 
+// The most the widening may add to the fee, in stroops (1 Pi). Nothing bounds the ConfigSetting rates an RPC server
+// reports, so this bounds what they can cost: process() stops before signing (fee_too_high) when the widening would
+// add more. On Pi Testnet the widening of a two-subscriber batch with one failed charge added about 0.0015 Pi; the
+// added fee grows with the batch (instructions per failed charge, plus the size of every entry it can write), and
+// 1 Pi, about 650 times that, leaves room for large batches. The value is a judgement call, not a network rule.
+export const MAX_GUARD_ADDED_FEE = BigInt(10_000_000);
+
 // The network values the guard needs, from the ledger's ConfigSetting entries.
 export type NetworkCosts = {
   txMaxInstructions: bigint;

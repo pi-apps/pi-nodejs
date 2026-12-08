@@ -67,6 +67,13 @@ const rawSimulation = (
   results: [{ auth: [], xdr: retval.toXDR("base64") }],
 });
 
+// A simulation whose transaction data reserves this many CPU instructions (rawSimulation reserves none): what a
+// retry's simulation reports when the state changed, e.g. a renewal fell due and is now charged.
+const rawSimulationReserving = (instructions: number) => ({
+  ...rawSimulation(),
+  transactionData: new StellarSdk.SorobanDataBuilder().setResources(instructions, 0, 0).build().toXDR("base64"),
+});
+
 const resultMetaXdr = (returnValue: StellarSdk.xdr.ScVal | null) =>
   new xdr.TransactionMeta(
     3,
@@ -1209,9 +1216,11 @@ describe("Subscription.process", () => {
       ]) {
         it(`is simulated and sent once more after ${code}, and returns the retry's result`, async () => {
           let polls = 0;
-          // The first attempt used sequence 42, so the RPC server now reports 42.
+          // The first attempt used sequence 42, so the RPC server now reports 42. The retry's simulation charges a
+          // renewal that fell due, so it reserves more.
           const calls = stubServer({
             ledgerEntries: () => accountEntries(calls.ledgerEntries === 1 ? "41" : "42"),
+            simulate: () => (calls.simulated.length === 1 ? rawSimulation() : rawSimulationReserving(2_000_000)),
             transaction: () =>
               ++polls === 1
                 ? { ...failedCall(code), resultMetaXdr: resultMetaXdr(xdr.ScVal.scvBool(false)) }
@@ -1237,6 +1246,34 @@ describe("Subscription.process", () => {
           });
         });
       }
+
+      it("doesn't send a retry after invokeHostFunctionResourceLimitExceeded that reserves no more than the first attempt", async () => {
+        let polls = 0;
+        const calls = stubServer({
+          simulate: () => rawSimulationReserving(calls.simulated.length === 1 ? 2_000_000 : 1_999_999),
+          transaction: () => (++polls === 1 ? failedCall("invokeHostFunctionResourceLimitExceeded") : rawSuccess()),
+        });
+        const err = await rejectsWith(Subscription.process(merchant.secret(), 7, 0, 20, options), "transaction_failed");
+        assert.equal(calls.simulated.length, 2, "the retry was prepared");
+        assert.equal(calls.sent.length, 1, "but not sent: it would run out of resources the same way");
+        // Reported as if there had been no retry: nothing else was sent.
+        assert.equal(err.txid, calls.sent[0].hash().toString("hex"));
+        assert.equal(err.detail, "txFailed: invokeHostFunctionResourceLimitExceeded");
+        assert.equal(err.firstAttempt, undefined);
+      });
+
+      it("still sends a retry with the same reservation after a trap or an insufficient refundable fee", async () => {
+        for (const code of ["invokeHostFunctionTrapped", "invokeHostFunctionInsufficientRefundableFee"]) {
+          let polls = 0;
+          const calls = stubServer({
+            transaction: () => (++polls === 1 ? failedCall(code) : rawSuccess()),
+          });
+          const result = await Subscription.process(merchant.secret(), 7, 0, 20, options);
+          assert.equal(calls.sent.length, 2, code);
+          assert.equal(result.firstAttempt?.detail, `txFailed: ${code}`);
+          mock.restoreAll();
+        }
+      });
 
       it("has no firstAttempt on a result that needed no retry", async () => {
         stubServer();
@@ -1423,6 +1460,65 @@ describe("Subscription.process", () => {
         assert.equal(calls.sent.length, 0);
       });
 
+      it("doesn't sign a transaction whose assembled fee isn't the inclusion fee plus the declared resource fee", async () => {
+        // As if the installed Stellar SDK assembled the transaction with another resource fee than the one set
+        // (assembleTransaction builds it with TransactionBuilder.cloneFrom).
+        const cloneFrom = StellarSdk.TransactionBuilder.cloneFrom;
+        mock.method(
+          StellarSdk.TransactionBuilder,
+          "cloneFrom",
+          (tx: StellarSdk.Transaction, opts: StellarSdk.TransactionBuilder.TransactionBuilderOptions) =>
+            cloneFrom(tx, {
+              ...opts,
+              sorobanData: new StellarSdk.SorobanDataBuilder(opts.sorobanData).setResourceFee(1).build(),
+            })
+        );
+        const calls = stubServer();
+        const sign = mock.method(StellarSdk.Transaction.prototype, "sign");
+        const err = await rejectsWith(Subscription.process(merchant.secret(), 7, 0, 20, options), "unexpected_response");
+        assert.match(String(err.detail), /assembled transaction's fee .* Nothing was sent/);
+        assert.equal(sign.mock.callCount(), 0);
+        assert.equal(calls.sent.length, 0);
+      });
+
+      it("keeps about one ledger close (5 s) of the first transaction's window: with less left, nothing is sent", async () => {
+        for (const [jumpMs, sent] of [
+          [96_000, 0], // 3-4 s of the 100 s window left
+          [93_000, 1], // 6-7 s left
+        ] as const) {
+          const realNow = Date.now;
+          const calls = stubServer({
+            simulate: () => {
+              mock.method(Date, "now", () => realNow() + jumpMs);
+              return rawSimulation();
+            },
+          });
+          const call = Subscription.process(merchant.secret(), 7, 0, 20, { ...options, timeoutSecs: 100 });
+          if (sent === 0) {
+            const err = await rejectsWith(call, "rpc_error");
+            assert.match(String(err.detail), /validity window ended.*Nothing was sent/);
+            assert.equal(err.txid, undefined);
+          } else {
+            await call;
+          }
+          assert.equal(calls.sent.length, sent, `${jumpMs} ms`);
+          mock.restoreAll();
+        }
+      });
+
+      it("keeps no margin in a window of 10 s or less, which can't spare one", async () => {
+        const realNow = Date.now;
+        const calls = stubServer({
+          simulate: () => {
+            // 2-3 s of the 10 s window left.
+            mock.method(Date, "now", () => realNow() + 7_000);
+            return rawSimulation();
+          },
+        });
+        await Subscription.process(merchant.secret(), 7, 0, 20, { ...options, timeoutSecs: 10 });
+        assert.equal(calls.sent.length, 1);
+      });
+
       it("is retried only once, and the error names both attempts", async () => {
         let polls = 0;
         const calls = stubServer({
@@ -1519,7 +1615,11 @@ describe("Subscription.process", () => {
           ["invokeHostFunctionInsufficientRefundableFee", "3000"],
         ]) {
           let polls = 0;
-          const calls = stubServer({ transaction: () => (++polls === 1 ? failedCall(code) : rawSuccess()) });
+          const calls = stubServer({
+            // The retry reserves more, as after a renewal that fell due (or it isn't sent after a resource limit).
+            simulate: () => (calls.simulated.length === 1 ? rawSimulation() : rawSimulationReserving(2_000_000)),
+            transaction: () => (++polls === 1 ? failedCall(code) : rawSuccess()),
+          });
           await Subscription.process(merchant.secret(), 7, 0, 20, options);
           const fees = calls.sent.map((tx) => tx.toEnvelope().v1().tx().ext().sorobanData().resourceFee().toString());
           assert.deepEqual(fees, ["1500", resourceFee], code);

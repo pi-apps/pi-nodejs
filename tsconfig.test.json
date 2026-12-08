@@ -6,5 +6,5 @@
     "emitDeclarationOnly": false
   },
   "include": ["src", "test"],
-  "exclude": ["dist", "test/e2e"]
+  "exclude": ["dist"]
 }

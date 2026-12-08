@@ -8,6 +8,7 @@ import {
   hasFootprintError,
   INSTRUCTIONS_PER_FAILED_CHARGE,
   keysToPromote,
+  MAX_GUARD_ADDED_FEE,
   NETWORK_COST_KEYS,
   NetworkCosts,
   planWidening,
@@ -255,6 +256,18 @@ const diagnosticError = (message: string) =>
       ),
     }),
   });
+// A contract call that ran out of its declared resources, as getTransaction reports it.
+const resourceLimitExceeded = () => ({
+  ...trapped(),
+  resultXdr: transactionResultXdr(
+    xdr.TransactionResultResult.txFailed([
+      xdr.OperationResult.opInner(
+        xdr.OperationResultTr.invokeHostFunction(xdr.InvokeHostFunctionResult.invokeHostFunctionResourceLimitExceeded())
+      ),
+    ])
+  ),
+});
+
 const FOOTPRINT_MESSAGE = "trying to access account outside of the footprint";
 
 // A trapped contract call, as getTransaction reports it, with these diagnostic events (top-level XDR list).
@@ -815,11 +828,60 @@ describe("footprint guard", () => {
           simulate: () => rawSimulation(1),
           entries: (keys) => (keys.length === 1 ? base(keys) : (reply as () => unknown)()),
         });
-        await Subscription.process(merchant.secret(), 7, 0, 20, options);
+        const result = await Subscription.process(merchant.secret(), 7, 0, 20, options);
         assert.equal(calls.sent.length, 1, code);
         assert.equal(sorobanData(calls.sent[0]).toXDR("base64"), asSimulated(60000), code);
+        // The result says the guard couldn't prepare the transaction.
+        assert.ok(result.footprintGuardError?.startsWith(`${code}: `), `${code}: ${result.footprintGuardError}`);
         mock.restoreAll();
       }
+    });
+
+    it("has no footprintGuardError when the guard prepared the transaction or had nothing to do", async () => {
+      for (const failed of [1, 0]) {
+        stubServer({ simulate: () => rawSimulation(failed) });
+        const result = await Subscription.process(merchant.secret(), 7, 0, 20, options);
+        assert.equal("footprintGuardError" in result, false, `failed: ${failed}`);
+        mock.restoreAll();
+      }
+    });
+
+    it("names the guard's failure on an error too, when the unprepared first transaction fails", async () => {
+      const base = ledger();
+      const calls = stubServer({
+        simulate: () => rawSimulation(1),
+        transaction: () => trapped([diagnosticError(FOOTPRINT_MESSAGE)]),
+        entries: (keys) => (keys.length === 1 ? base(keys) : Promise.reject(new Error("socket hang up"))),
+      });
+      const err = await rejectsWith(
+        Subscription.process(merchant.secret(), 7, 0, 20, { ...options, retry: false }),
+        "transaction_failed"
+      );
+      assert.equal(calls.sent.length, 1);
+      assert.equal(err.footprintGuardError, "rpc_error: getLedgerEntries: socket hang up");
+    });
+
+    it("stops before signing when the network settings would add more than its bound to the fee", async () => {
+      // 600,000 instructions at 1,000,000 stroops per 10,000: 60,000,000 stroops (6 Pi) for one failed charge.
+      const calls = stubServer({
+        simulate: () => rawSimulation(1),
+        entries: ledger({ costs: costEntries({ ...COSTS, feeRatePerInstructionsIncrement: 1_000_000 }) }),
+      });
+      const sign = mock.method(StellarSdk.Transaction.prototype, "sign");
+      const err = await rejectsWith(Subscription.process(merchant.secret(), 7, 0, 20, options), "fee_too_high");
+      assert.match(String(err.detail), /footprint guard would add 60\d{6} stroops.*Nothing was sent/);
+      assert.equal(sign.mock.callCount(), 0);
+      assert.equal(calls.sent.length, 0);
+    });
+
+    it("widens as usual when the added fee is within its bound", async () => {
+      // 600,000 instructions at 150,000 per 10,000: 9,000,000 stroops, plus the write fees, under 10,000,000.
+      const costs = { ...COSTS, feeRatePerInstructionsIncrement: 150_000 };
+      assert.ok(addedFee(promotedKeys(), 1, costs) <= Number(MAX_GUARD_ADDED_FEE));
+      const calls = stubServer({ simulate: () => rawSimulation(1), entries: ledger({ costs: costEntries(costs) }) });
+      await Subscription.process(merchant.secret(), 7, 0, 20, options);
+      assert.equal(calls.sent.length, 1);
+      assert.equal(sorobanData(calls.sent[0]).resources().footprint().readWrite().length, rwKeys().length + 3);
     });
 
     it("sends as simulated when a ConfigSetting entry is of the wrong kind", async () => {
@@ -903,6 +965,55 @@ describe("footprint guard", () => {
         assert.equal(calls.sent.length, 1);
         assert.equal(err.detail, "txFailed: invokeHostFunctionTrapped");
         assert.equal(err.firstAttempt, undefined);
+      });
+
+      it("isn't retried after a footprint error with footprintGuard: false, which couldn't widen the retry", async () => {
+        const calls = stubServer({
+          simulate: () => rawSimulation(1),
+          transaction: (n) => (n === 1 ? trapped([diagnosticError(FOOTPRINT_MESSAGE)]) : rawSuccess()),
+        });
+        const err = await rejectsWith(
+          Subscription.process(merchant.secret(), 7, 0, 20, { ...options, footprintGuard: false }),
+          "transaction_failed"
+        );
+        assert.equal(calls.sent.length, 1);
+        assert.equal(calls.simulated, 1, "no retry was prepared");
+        assert.equal(err.detail, "txFailed: invokeHostFunctionTrapped");
+        assert.equal(err.firstAttempt, undefined);
+      });
+
+      it("is still retried with footprintGuard: false after a trap without a footprint error", async () => {
+        const calls = stubServer({
+          simulate: () => rawSimulation(0),
+          transaction: (n) => (n === 1 ? trapped([diagnosticError("some other failure")]) : rawSuccess()),
+        });
+        const result = await Subscription.process(merchant.secret(), 7, 0, 20, { ...options, footprintGuard: false });
+        assert.equal(calls.sent.length, 2);
+        assert.equal(result.firstAttempt?.detail, "txFailed: invokeHostFunctionTrapped");
+      });
+
+      it("isn't retried when a widened first attempt runs out of resources: a retry would reserve by the same formula", async () => {
+        const calls = stubServer({
+          simulate: () => rawSimulation(1),
+          transaction: (n) => (n === 1 ? resourceLimitExceeded() : rawSuccess()),
+        });
+        const err = await rejectsWith(Subscription.process(merchant.secret(), 7, 0, 20, options), "transaction_failed");
+        assert.equal(calls.sent.length, 1);
+        assert.equal(calls.simulated, 1, "no retry was prepared");
+        assert.equal(sorobanData(calls.sent[0]).resources().footprint().readWrite().length, rwKeys().length + 3);
+        assert.equal(err.detail, "txFailed: invokeHostFunctionResourceLimitExceeded");
+        assert.equal(err.firstAttempt, undefined);
+      });
+
+      it("retries an unwidened first attempt that ran out of resources when the retry is widened (it reserves more)", async () => {
+        const calls = stubServer({
+          simulate: (n) => rawSimulation(n === 1 ? 0 : 1),
+          transaction: (n) => (n === 1 ? resourceLimitExceeded() : rawSuccess()),
+        });
+        const result = await Subscription.process(merchant.secret(), 7, 0, 20, options);
+        assert.equal(calls.sent.length, 2);
+        assert.equal(sorobanData(calls.sent[1]).resources().instructions(), SIM_INSTRUCTIONS + INSTRUCTIONS_PER_FAILED_CHARGE);
+        assert.equal(result.firstAttempt?.detail, "txFailed: invokeHostFunctionResourceLimitExceeded");
       });
 
       it("names the first attempt when the retry's entries request fails", async () => {

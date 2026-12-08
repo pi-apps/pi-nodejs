@@ -93,6 +93,7 @@ export interface IPiSubscriptionError {
   contractErrorName?: string;
   detail?: string;
   firstAttempt?: PiSubscriptionFirstAttempt;
+  footprintGuardError?: string;
 }
 
 export class PiSubscriptionError extends Error implements IPiSubscriptionError {
@@ -102,6 +103,9 @@ export class PiSubscriptionError extends Error implements IPiSubscriptionError {
   public contractErrorName?: string;
   public detail?: string;
   public firstAttempt?: PiSubscriptionFirstAttempt;
+  // Set by process() when the footprint guard couldn't prepare the first transaction, which was then sent as
+  // simulated: the guard's error code and detail.
+  public footprintGuardError?: string;
 
   constructor(code: PiSubscriptionErrorCode, data?: PiSubscriptionErrorAdditionalData) {
     const contractError = data?.data?.contractErrorName

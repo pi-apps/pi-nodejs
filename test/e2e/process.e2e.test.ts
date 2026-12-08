@@ -1,5 +1,5 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
-import { describe, it } from "node:test";
+import { before, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import net from "node:net";
@@ -29,7 +29,13 @@ import * as StellarSdk from "@stellar/stellar-sdk";
 // A scenario that exposes wrong behaviour is registered with todo "BUG: ..." (it still runs and reports).
 
 const require = createRequire(import.meta.url);
-const esm: any = await import("../../dist/index.js");
+// The ESM build is loaded in a root before() hook rather than with a top-level await, which the tsconfig's module
+// setting doesn't allow (the suite is type-checked by `yarn type-check`). The specifier is a computed URL so that
+// type-checking doesn't need dist/ to exist.
+let esm: any;
+before(async () => {
+  esm = await import(new URL("../../dist/index.js", import.meta.url).href);
+});
 const cjs: any = require("../../dist/index.cjs");
 
 const { xdr } = StellarSdk;
@@ -284,6 +290,9 @@ class Chain {
   simRestore = false;
   simRo: StellarSdk.xdr.LedgerKey[] = [];
   simRw: StellarSdk.xdr.LedgerKey[] = [];
+  // CPU instructions the n-th simulation reserves (e.g. more once a renewal fell due); default 2,000,000 with a
+  // footprint (simRo/simRw), none without.
+  simInstructions?: (n: number) => number;
   config: Costs | null = COSTS;
   plan: Outcome[] = [];
   txs = new Map<string, Rec>();
@@ -410,7 +419,9 @@ class Chain {
         if (this.simRestore) {
           return { ...base, restorePreamble: { transactionData: data.build().toXDR("base64"), minResourceFee: "100" } };
         }
-        if (this.simRo.length || this.simRw.length) data.setFootprint(this.simRo, this.simRw).setResources(2_000_000, 432, 1000);
+        const instructions = this.simInstructions?.(n);
+        if (this.simRo.length || this.simRw.length) data.setFootprint(this.simRo, this.simRw).setResources(instructions ?? 2_000_000, 432, 1000);
+        else if (instructions !== undefined) data.setResources(instructions, 0, 0);
         const fee = typeof this.minResourceFee === "function" ? this.minResourceFee(n) : this.minResourceFee;
         return {
           ...base,
@@ -816,7 +827,12 @@ const FAULTS: Record<string, Action> = {
 const HANGS = new Set(["headers sent then the body hangs", "server never answers"]);
 
 for (const version of VERSIONS) {
-  const api: Api = { name: version, mod: version === "esm" ? esm : cjs };
+  const api: Api = {
+    name: version,
+    get mod() {
+      return version === "esm" ? esm : cjs;
+    },
+  };
   const scenario = makeScenario(api);
 
   describe(`process() failure matrix, built package (${version})`, () => {
@@ -1282,6 +1298,9 @@ for (const version of VERSIONS) {
       for (const invoke of ["Trapped", "ResourceLimitExceeded", "InsufficientRefundableFee"]) {
         scenario(`[invokeHostFunction${invoke} on chain, then the retry succeeds] result with firstAttempt; second tx = next sequence, same window; charged once`, async (env) => {
           env.chain.plan = [{ kind: "fail", invoke }, { kind: "success" }];
+          // A renewal fell due in between: the retry's simulation reserves more (after a resource limit failure, a
+          // retry that reserves no more isn't sent).
+          env.chain.simInstructions = (n) => (n >= 2 ? 2_500_000 : 2_000_000);
           const v = env.value(await env.call());
           const [first, second] = env.chain.order;
           assert.equal(env.chain.sendRequests.length, 2);
@@ -1305,6 +1324,14 @@ for (const version of VERSIONS) {
         assert.notEqual(err.txid, err.firstAttempt.txid);
         assert.equal(err.firstAttempt.detail, "txFailed: invokeHostFunctionTrapped");
         assert.equal(env.chain.chargedIds.size, 0, "nobody is charged");
+      });
+
+      scenario("[invokeHostFunctionResourceLimitExceeded, the retry's simulation reserves the same] transaction_failed for the first txid, retry prepared but not sent", async (env) => {
+        env.chain.plan = [{ kind: "fail", invoke: "ResourceLimitExceeded" }, { kind: "success" }];
+        env.chain.simInstructions = () => 2_000_000;
+        env.expect(await env.call(), { code: "transaction_failed", txid: "first", detail: "txFailed: invokeHostFunctionResourceLimitExceeded", sends: 1 });
+        assert.equal(env.chain.count("simulateTransaction"), 2, "the retry was simulated");
+        assert.equal(env.chain.chargedIds.size, 0);
       });
 
       scenario("[on-chain failure with retry:false] transaction_failed for the first txid, no firstAttempt, one send", async (env) => {
@@ -1566,6 +1593,7 @@ for (const version of VERSIONS) {
           env.chain.hook = ({ method, n }) => (method === "getLedgerEntries" && n >= 2 ? action : undefined);
           const v = env.value(await env.call());
           assert.equal(footprintOf(env.chain.txs.get(v.txid)!).rw.length, 3, "sent as simulated");
+          assert.match(String(v.footprintGuardError), /^(rpc_error|unexpected_response): /, "the result says the guard failed");
         });
       }
 
@@ -1594,7 +1622,6 @@ for (const version of VERSIONS) {
         "per-transaction write-byte limit below the need": (c) => (c.config = { ...COSTS, txMaxWriteBytes: 100 }),
         "per-transaction written-entry limit below the need": (c) => (c.config = { ...COSTS, txMaxWriteEntries: 3 }),
         "negative write fee": (c) => (c.config = { ...COSTS, feeWriteEntry: -5 }),
-        "a write fee so large the fee overflows a transaction": (c) => (c.config = { ...COSTS, feeWriteEntry: Number.MAX_SAFE_INTEGER }),
         "zero fees and limits": (c) => (c.config = { txMaxInstructions: 0, txMaxWriteEntries: 0, txMaxWriteBytes: 0, feeRatePerInstructionsIncrement: 0, feeWriteEntry: 0, feeWrite1Kb: 0 }),
       };
       for (const [name, set] of Object.entries(hostile)) {
@@ -1605,6 +1632,25 @@ for (const version of VERSIONS) {
           assert.equal(footprintOf(env.chain.txs.get(v.txid)!).rw.length, 3, "not widened");
         });
       }
+
+      for (const [name, config] of Object.entries({
+        "a write fee so large the fee overflows a transaction": { ...COSTS, feeWriteEntry: Number.MAX_SAFE_INTEGER },
+        "an instruction fee that prices the widening above 1 Pi": { ...COSTS, feeRatePerInstructionsIncrement: 1_000_000 },
+      })) {
+        scenario(`[hostile network settings: ${name}] fee_too_high before signing, nothing sent`, async (env) => {
+          guardSetup(env);
+          env.chain.config = config;
+          env.expect(await env.call(), { code: "fee_too_high", detail: /footprint guard would add .* Nothing was sent/, sends: 0 });
+        });
+      }
+
+      scenario("[widened first attempt fails with invokeHostFunctionResourceLimitExceeded] not retried: the retry would reserve by the same formula", async (env) => {
+        guardSetup(env);
+        env.chain.plan = [{ kind: "fail", invoke: "ResourceLimitExceeded" }, { kind: "success" }];
+        env.expect(await env.call(), { code: "transaction_failed", txid: "first", detail: "txFailed: invokeHostFunctionResourceLimitExceeded", sends: 1 });
+        assert.equal(footprintOf(env.chain.order[0]).rw.length, 6, "the first attempt was widened");
+        assert.equal(env.chain.count("simulateTransaction"), 1, "no retry was prepared");
+      });
 
       scenario("[hostile network settings: a setting entry of the wrong type] sent as simulated (first attempt), still succeeds", async (env) => {
         guardSetup(env);
@@ -1659,10 +1705,19 @@ for (const version of VERSIONS) {
         assert.equal(footprintOf(env.chain.txs.get(v.txid)!).rw.length, 3);
       });
 
-      scenario("[footprintGuard off, first attempt trapped on a footprint error] the retry is sent as simulated", async (env) => {
+      scenario("[footprintGuard off, first attempt trapped on a footprint error] not retried: an unwidened retry would trap the same way", async (env) => {
         guardSetup(env);
         env.chain.simFailed = 0;
         env.chain.plan = [{ kind: "fail", footprint: true }, { kind: "success" }];
+        env.expect(await env.call({ footprintGuard: false }), { code: "transaction_failed", txid: "first", detail: "txFailed: invokeHostFunctionTrapped", sends: 1 });
+        assert.equal(env.chain.count("simulateTransaction"), 1, "no retry was prepared");
+        assert.equal(env.chain.count("getLedgerEntries"), 1);
+      });
+
+      scenario("[footprintGuard off, first attempt trapped without a footprint diagnostic] the retry is sent as simulated", async (env) => {
+        guardSetup(env);
+        env.chain.simFailed = 0;
+        env.chain.plan = [{ kind: "fail" }, { kind: "success" }];
         const v = env.value(await env.call({ footprintGuard: false }));
         assert.equal(footprintOf(env.chain.txs.get(v.txid)!).rw.length, 3);
         assert.equal(env.chain.count("getLedgerEntries"), 2);
@@ -2144,7 +2199,12 @@ for (const version of VERSIONS) {
 // ---------------------------------------------------------------------------------------------------------------
 
 describe("SLOW (real time, ~35 s each): request timeout without the time warp", { skip: process.env.PI_E2E_SLOW ? false : "set PI_E2E_SLOW=1 to run" }, () => {
-  const scenario = makeScenario({ name: "esm", mod: esm });
+  const scenario = makeScenario({
+    name: "esm",
+    get mod() {
+      return esm;
+    },
+  });
   for (const [name, action] of [["headers sent then the body hangs", FAULTS["headers sent then the body hangs"]], ["server never answers", FAULTS["server never answers"]]] as const) {
     scenario(
       `[${name} on simulateTransaction, real time] rpc_error after the 30 s request timeout`,
