@@ -397,7 +397,7 @@ export default class PiNetwork {
       if (state.completed && state.verified && state.txVerified === true && state.txid?.toLowerCase() === this.sentTransactions.get(paymentId)?.txid.toLowerCase()) {
         this.sentTransactions.delete(paymentId);
       }
-      if (state.completed) this.cancelsUnsettled.delete(paymentId); // a completed payment can't be cancelled
+      if (state.completed) this.cancelDecided(paymentId, true); // a completed payment can't be cancelled
       return response.data;
     } catch (err) {
       if (err instanceof PiPaymentError) throw err;
@@ -435,16 +435,21 @@ export default class PiNetwork {
     }
   };
 
+  // The platform decided about a payment's cancel. A terminal state (cancelled or completed) also stops cancels that
+  // are still in flight from being marked unsettled: whatever they did, the payment is closed.
+  private cancelDecided = (paymentId: string, terminal: boolean): void => {
+    this.cancelsUnsettled.delete(paymentId);
+    if (terminal && this.cancelsInFlight.has(paymentId)) {
+      this.cancelDecisions.set(paymentId, (this.cancelDecisions.get(paymentId) ?? 0) + 1);
+    }
+  };
+
   public cancelPayment = async (paymentId: string): Promise<PaymentDTO> => {
     // The hash held when the call started: another call may clear the guard meanwhile, and it is what the caller
     // needs to settle an unknown outcome.
     const heldTxid = this.sentTransactions.get(paymentId)?.txid;
     let asked = false; // the cancel request was sent to the platform
     let decisionsAtAsk = 0;
-    const decide = () => {
-      this.cancelsUnsettled.delete(paymentId);
-      this.cancelDecisions.set(paymentId, (this.cancelDecisions.get(paymentId) ?? 0) + 1);
-    };
     try {
       const path = paymentPath(paymentId);
       // A transaction that may still be included must not be cancelled under: while a call is sending it, or its
@@ -543,7 +548,7 @@ export default class PiNetwork {
         if (!isPaymentAnswer(response.data, paymentId)) throw new PiPaymentError("unknown_error", { data: heldData });
         const state = paymentState(response.data);
         if (state === undefined) throw new PiPaymentError("unknown_error", { data: heldData });
-        decide(); // the platform decided
+        this.cancelDecided(paymentId, state.cancelled || state.completed);
         // The guard is lifted only when the platform confirms the payment is cancelled.
         if (state.cancelled) this.sentTransactions.delete(paymentId);
         return response.data;
@@ -557,9 +562,13 @@ export default class PiNetwork {
       const decided =
         isAxiosError<PiPaymentApiCancelError>(err) &&
         typeof err.response?.data?.error === "string" &&
+        (err.response.data.error as string) !== "" &&
         (err.response.status ?? 0) >= 400 &&
         (err.response.status ?? 0) < 500;
-      if (decided) decide();
+      if (decided) {
+        const code = (err.response?.data as { error?: string }).error;
+        this.cancelDecided(paymentId, code === "already_completed" || code === "cancelled_payment");
+      }
       // Not marked if another cancel for the payment got a decision since this one was sent.
       else if (asked && (this.cancelDecisions.get(paymentId) ?? 0) === decisionsAtAsk && !(err instanceof PiPaymentError && err.code !== "unknown_error")) {
         this.cancelsUnsettled.add(paymentId);
@@ -588,6 +597,9 @@ export default class PiNetwork {
       throw new PiPaymentError("unknown_error", {
         data: heldTxid === undefined ? undefined : { paymentId, txid: heldTxid },
       });
+    } finally {
+      // Nothing is in flight any more: the counter that ordered overlapping cancels isn't needed.
+      if (!this.cancelsInFlight.has(paymentId)) this.cancelDecisions.delete(paymentId);
     }
   };
 

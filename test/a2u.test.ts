@@ -1335,7 +1335,7 @@ describe("A2U submitPayment against a Horizon stub", () => {
     assert.equal(typeof (await pi.submitPayment(PAYMENT_ID)), "string");
   });
 
-  it("a cancel that times out after another one was confirmed doesn't block the payment", async () => {
+  it("a cancel that fails late, after another one was confirmed, doesn't block the payment", async () => {
     const pi = new PiNetwork(API_KEY, appWallet.secret());
     const cancelled = { ...payment(), status: { ...payment().status, cancelled: true } };
     let n = 0;
