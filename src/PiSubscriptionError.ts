@@ -85,6 +85,16 @@ export interface IPiSubscriptionError {
   detail?: string;
 }
 
+// The user information of a URL in error text (scheme://user:password@host), to be removed. Find the URL delimiter
+// before checking the scheme to avoid rescanning long diagnostic tokens.
+// - Credentials as a URL carries them (percent-encoded: no `"'<>,;`, no whitespace) are removed up to their `@`.
+// - Credentials holding one of `"'<>,;` raw are removed only when the `@` after them is followed by a host, an optional
+//   port and the end of an authority (`/`, `?`, `#`, `\`, whitespace or the end of the text). Otherwise the match
+//   would run past the end of a URL without credentials ("https://host","by":"ops@example.com") and remove text up
+//   to an unrelated `@`.
+const URL_CREDENTIALS =
+  /:\/\/(?<=[a-z][a-z\d+.-]*:\/\/)(?:[^\s/?#\\"'<>,;]*|[^\s/?#\\]*(?=@(?:\[[^\]\s/?#\\@]*\]|[^\s/?#\\@:"'<>,;]*)(?::\d*)?(?:[\s/?#\\]|$)))@/gi;
+
 export class PiSubscriptionError extends Error implements IPiSubscriptionError {
   public code: string;
   public txid?: string;
@@ -103,9 +113,7 @@ export class PiSubscriptionError extends Error implements IPiSubscriptionError {
     this.contractErrorName = data?.data?.contractErrorName;
     // Diagnostic text can come from either an RPC exception or a response field.
     const detail = data?.data?.detail;
-    // Find the URL delimiter before checking the scheme to avoid rescanning long diagnostic tokens.
-    this.detail =
-      typeof detail === "string" ? detail.replace(/:\/\/(?<=[a-z][a-z\d+.-]*:\/\/)[^\s/?#\\]*@/gi, "://") : detail;
+    this.detail = typeof detail === "string" ? detail.replace(URL_CREDENTIALS, "://") : detail;
   }
 }
 
