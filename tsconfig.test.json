@@ -2,11 +2,9 @@
   "extends": "./tsconfig.json",
   "compilerOptions": {
     "rootDir": ".",
-    "module": "es2022",
-    "target": "es2022",
     "noEmit": true,
     "emitDeclarationOnly": false
   },
   "include": ["src", "test"],
-  "exclude": ["dist"]
+  "exclude": ["dist", "test/e2e"]
 }

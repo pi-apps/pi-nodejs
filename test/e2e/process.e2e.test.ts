@@ -699,6 +699,9 @@ class Env {
           assert.ok(first && first.state === "failed", "firstAttempt does not name a failed transaction");
         }
         if (!c.multiCaller) assert.equal(sent.at(-1), v.txid, "resolved txid is not the last transaction sent");
+      } else {
+        // An answer without a txid is only a preview (simulate): a call that sent a transaction must name it.
+        assert.equal(sent.length, 0, `resolved without a txid after sending ${sent.length} transaction(s)`);
       }
       return;
     }
@@ -754,7 +757,7 @@ class Env {
 
 // Credentials in rpcUrl are handled by a separate change; their scenarios only run when the source has it.
 const HAS_RPC_CREDENTIALS = readFileSync(new URL("../../src/subscription.ts", import.meta.url), "utf8").includes("url.username");
-const NEEDS_RPC_CREDENTIALS = /credential|username only/;
+const NEEDS_RPC_CREDENTIALS = /(?<!no )credentials|username only/;
 
 const CAP_MS = 30_000; // real ms; a call that has not returned by then is a hang (the warp makes this ~20 virtual min)
 
