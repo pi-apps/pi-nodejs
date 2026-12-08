@@ -1216,12 +1216,21 @@ for (const version of VERSIONS) {
         env.expect(await env.call(SHORT), { code: "transaction_not_confirmed", txid: "last", detail: /did not match/, sends: 1 });
       });
 
-      scenario("[getTransaction answers without any hash] never taken as the outcome: transaction_not_confirmed", async (env) => {
+      scenario("[getTransaction answers without any hash or envelope] never taken as the outcome: transaction_not_confirmed", async (env) => {
+        patchPoll(env, (r) => {
+          const { txHash, envelopeXdr, ...rest } = r;
+          return rest;
+        });
+        env.expect(await env.call(SHORT), { code: "transaction_not_confirmed", txid: "last", detail: /did not match/, sends: 1 });
+      });
+
+      scenario("[getTransaction answers without a hash but with the sent envelope] taken as the outcome", async (env) => {
         patchPoll(env, (r) => {
           const { txHash, ...rest } = r;
           return rest;
         });
-        env.expect(await env.call(SHORT), { code: "transaction_not_confirmed", txid: "last", detail: /did not match/, sends: 1 });
+        const v = env.value(await env.call(SHORT));
+        assert.equal(typeof v.txid, "string");
       });
 
       scenario("[getTransaction result is null on every poll] transaction_not_confirmed with the txid", async (env) => {
