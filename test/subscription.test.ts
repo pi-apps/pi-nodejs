@@ -1714,6 +1714,7 @@ describe("Subscription.process", () => {
           assert.equal(calls.sent.length, 1);
           assert.equal(err.txid, undefined);
           assert.equal(err.firstAttempt?.txid, calls.sent[0].hash().toString("hex"));
+          assert.match(err.detail ?? "", /could not read latest ledger/, "the server's reason is kept");
           mock.restoreAll();
         }
       });

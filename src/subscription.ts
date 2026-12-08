@@ -823,7 +823,11 @@ async function processSubscriptions(
       if (retry) {
         if (latestLedger === undefined) {
           throw new PiSubscriptionError("unexpected_response", {
-            data: { detail: "The retry simulation did not report a readable latestLedger." },
+            data: {
+              detail:
+                "The retry simulation did not report a readable latestLedger." +
+                (simulation.kind === "error" ? ` It reported: ${errorText(simulation.error).slice(0, 300)}` : ""),
+            },
           });
         }
         if (latestLedger < retry.afterLedger) {
@@ -926,7 +930,7 @@ async function processSubscriptions(
     if (retry && windowLeftSecs(retry.maxTime) < MIN_RETRY_WINDOW_SECS) throw new RetryWindowClosed();
     // The first attempt's validity window can run out while the requests above are slow. A transaction sent after
     // its maxTime is refused (txTooLate), so say so now: nothing was sent and the batch can be run again.
-    if (!retry && windowLeftSecs(Number(prepared.timeBounds?.maxTime)) <= 0) {
+    if (!retry && windowLeftSecs(Number(prepared.timeBounds?.maxTime)) < 0) {
       throw new PiSubscriptionError("rpc_error", {
         data: { detail: WINDOW_ENDED_DETAIL },
       });

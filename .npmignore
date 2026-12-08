@@ -3,3 +3,4 @@ src/
 tsconfig.json
 test/
 tsconfig.test.json
+scripts/
