@@ -38,10 +38,17 @@ async function a2u() {
   console.log("A2U completed, status:", done.status);
 }
 
+// PI_PROCESS_LIMIT as a number (default 20). An empty value is rejected rather than read as 0.
+function processLimit() {
+  const raw = process.env.PI_PROCESS_LIMIT ?? "20";
+  if (!/^\d+$/.test(raw) || Number(raw) >= 2 ** 32) throw new Error("PI_PROCESS_LIMIT must be a whole number below 2^32");
+  return Number(raw);
+}
+
 async function processCall() {
   const secret = need("PI_MERCHANT_SECRET");
   const serviceId = need("PI_SUBSCRIPTION_SERVICE_ID");
-  const limit = Number(process.env.PI_PROCESS_LIMIT ?? "20");
+  const limit = processLimit();
   const submit = process.env.PI_PROCESS_SUBMIT === "1";
   const opts = submit ? {} : { mode: "simulate" };
   console.log(submit ? "process: SUBMIT" : "process: simulate only (set PI_PROCESS_SUBMIT=1 to submit)");
@@ -53,9 +60,11 @@ if (!["a2u", "process", "all"].includes(step)) {
   console.error(`Unknown step "${step}": use a2u, process or all`);
   process.exit(2);
 }
+let a2uDone = false;
 try {
-  // Every variable the chosen steps need is checked before anything is sent, so a missing one can't stop a run
-  // halfway (a rerun of "all" would pay out again).
+  // Every variable the chosen steps need is checked before anything is sent, so a missing or malformed one stops the
+  // run before the A2U payment. This doesn't cover runtime failures: if `process` fails after the A2U payment went
+  // through, rerun only `process` (rerunning "all" sends another A2U payment).
   if (step !== "process") ["PI_API_KEY", "PI_WALLET_SEED", "PI_USER_UID"].forEach(need);
   if (step !== "a2u") {
     ["PI_MERCHANT_SECRET", "PI_SUBSCRIPTION_SERVICE_ID"].forEach(need);
@@ -63,8 +72,7 @@ try {
     if (!/^\d+$/.test(need("PI_SUBSCRIPTION_SERVICE_ID")) || BigInt(need("PI_SUBSCRIPTION_SERVICE_ID")) >= 2n ** 64n) {
       throw new Error("PI_SUBSCRIPTION_SERVICE_ID must be a whole number below 2^64");
     }
-    const limit = Number(process.env.PI_PROCESS_LIMIT ?? "20");
-    if (!Number.isInteger(limit) || limit < 0 || limit >= 2 ** 32) throw new Error("PI_PROCESS_LIMIT must be a whole number below 2^32");
+    processLimit(); // throws on an empty or malformed value
   }
   if (step !== "process") {
     const amount = process.env.PI_A2U_AMOUNT ?? "0.1";
@@ -72,13 +80,19 @@ try {
       throw new Error("PI_A2U_AMOUNT must be a positive number with at most 7 decimals");
     }
   }
-  if (step === "a2u" || step === "all") await a2u();
+  if (step === "a2u" || step === "all") {
+    await a2u();
+    a2uDone = true;
+  }
   if (step === "process" || step === "all") await processCall();
 } catch (e) {
   if (e instanceof PiSubscriptionError) {
     console.error("PiSubscriptionError", e.code, e.txid ?? "", e.detail ?? "", e.firstAttempt ? JSON.stringify(e.firstAttempt) : "");
   } else {
     console.error(e);
+  }
+  if (step === "all" && a2uDone) {
+    console.error("The A2U payment went through. Rerun with `process` only: rerunning `all` sends another A2U payment.");
   }
   process.exit(1);
 }
