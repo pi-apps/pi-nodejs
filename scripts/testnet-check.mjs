@@ -23,7 +23,10 @@ async function a2u() {
   });
   console.log("A2U created:", id);
   // This script is for Testnet: a payment on another network is not submitted.
-  const created = await pi.getPayment(id);
+  const created = await pi.getPayment(id).catch(async (e) => {
+    await pi.cancelPayment(id).catch(() => undefined); // don't leave an open payment behind
+    throw e;
+  });
   if (created.network !== "Pi Testnet") {
     // Don't leave an open payment behind: it would block the app's next A2U payment.
     await pi.cancelPayment(id).catch((e) => console.error("Could not cancel it:", e?.code ?? e));
@@ -57,10 +60,18 @@ try {
   if (step !== "a2u") {
     ["PI_MERCHANT_SECRET", "PI_SUBSCRIPTION_SERVICE_ID"].forEach(need);
     StellarSdk.Keypair.fromSecret(need("PI_MERCHANT_SECRET")); // throws on a malformed secret
-    if (!/^\d+$/.test(need("PI_SUBSCRIPTION_SERVICE_ID"))) throw new Error("PI_SUBSCRIPTION_SERVICE_ID must be a number");
-    if (!/^\d+$/.test(process.env.PI_PROCESS_LIMIT ?? "20")) throw new Error("PI_PROCESS_LIMIT must be a whole number");
+    if (!/^\d+$/.test(need("PI_SUBSCRIPTION_SERVICE_ID")) || BigInt(need("PI_SUBSCRIPTION_SERVICE_ID")) >= 2n ** 64n) {
+      throw new Error("PI_SUBSCRIPTION_SERVICE_ID must be a whole number below 2^64");
+    }
+    const limit = Number(process.env.PI_PROCESS_LIMIT ?? "20");
+    if (!Number.isInteger(limit) || limit < 0 || limit >= 2 ** 32) throw new Error("PI_PROCESS_LIMIT must be a whole number below 2^32");
   }
-  if (step !== "process" && !(Number(process.env.PI_A2U_AMOUNT ?? "0.1") > 0)) throw new Error("PI_A2U_AMOUNT must be a positive number");
+  if (step !== "process") {
+    const amount = process.env.PI_A2U_AMOUNT ?? "0.1";
+    if (!/^\d+(\.\d{1,7})?$/.test(amount) || !(Number(amount) > 0)) {
+      throw new Error("PI_A2U_AMOUNT must be a positive number with at most 7 decimals");
+    }
+  }
   if (step === "a2u" || step === "all") await a2u();
   if (step === "process" || step === "all") await processCall();
 } catch (e) {
