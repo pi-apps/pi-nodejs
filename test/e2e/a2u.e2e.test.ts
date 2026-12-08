@@ -625,17 +625,9 @@ let doublePaymentExpected = false;
 // Helpers
 // ---------------------------------------------------------------------------------------------------------------
 
-// Tests that reproduced an SDK defect: they keep the correct expectation and run as `todo` (failure does not fail the
-// run). Keyed by the start of the test title.
-const BUGS: Array<[RegExp, string]> = [
-  [/slow-loris body .* on (getPayment|completePayment|cancelPayment) ->|^\[\w+\] (createPayment|getIncompleteServerPayments) slow-loris/, "platform calls have no hard deadline (src/utils.ts:8: axios timeout is a socket-idle timeout), so a trickling body keeps the call pending indefinitely"],
-  [/^\[\w+\] (getPayment|completePayment|cancelPayment) 200 with (empty object|JSON array|payment of ANOTHER id)/, "a 200 body that is not the requested payment ({}, [], another payment) is returned as success (src/index.ts:247, 221, 266)"],
-  [/payment answer without any status object/, "a payment answer without a status object is paid (src/index.ts:155-159, optional chaining)"],
-  [/absurd base fee/, "fee_stats fee is signed unbounded (src/index.ts:352,361)"],
-  [/STALE SNAPSHOT/, "submitPayment reuses the createPayment snapshot instead of re-reading the platform, so a payment cancelled/completed since creation is still paid (src/index.ts:143)"],
-  [/getIncompleteServerPayments STATUS/, "every failure collapses to unknown_error, the platform's specific code is dropped (src/index.ts:300-302)"],
-  [/op_underfunded on submitTransaction: the error message/, "op_underfunded/op_no_destination have no message: 'Unknown error' (src/PiPaymentError.ts:37-62)"],
-];
+// Tests that reproduce a known SDK defect can be listed here: they keep the correct expectation and run as `todo`
+// (failure does not fail the run). Keyed by the start of the test title. None are open.
+const BUGS: Array<[RegExp, string]> = [];
 const named = (name: string): { name: string; opts: { todo?: string } } => {
   const hit = BUGS.find(([re]) => re.test(name));
   return hit ? { name: `BUG: ${name}`, opts: { todo: `BUG: ${hit[1]}` } } : { name, opts: {} };
@@ -1135,7 +1127,7 @@ const suite = (flavor: Flavor) => {
     for (const [label, body] of [
       ["empty object", {}],
       ["sequence 'abc'", { sequence: "abc" }],
-      ["sequence '-5'", { sequence: "-5" }],
+      ["sequence '-5'", { account_id: appWallet.publicKey(), sequence: "-5" }],
       ["JSON array", []],
       ["JSON null", null],
     ] as Array<[string, unknown]>) {

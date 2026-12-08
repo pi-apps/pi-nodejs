@@ -163,12 +163,24 @@ const INCLUSION_GRACE_MS = 10_000;
 const isPaymentAnswer = (data: unknown, paymentId: string): data is PaymentDTO =>
   typeof data === "object" && data !== null && (data as { identifier?: unknown }).identifier === paymentId;
 
+// The hash an error body names for the payment asked about; the one for another payment is no use.
+const namedTxid = (body: unknown, paymentId: string): string | undefined => {
+  const payment = (body as { payment?: PaymentDTO } | null)?.payment;
+  const txid = payment?.transaction?.txid;
+  return payment?.identifier === paymentId && typeof txid === "string" ? txid : undefined;
+};
+
 // The URL path of a payment. An id that could point at another endpoint ("../../v2/me") is no payment id.
 const paymentPath = (paymentId: unknown): string => {
   if (typeof paymentId !== "string" || paymentId === "" || paymentId === "." || paymentId === "..") {
     throw new PiPaymentError("payment_not_found");
   }
-  return `/payments/${encodeURIComponent(paymentId)}`;
+  try {
+    return `/payments/${encodeURIComponent(paymentId)}`;
+  } catch {
+    // An unpaired surrogate can't be encoded; it is no payment id either.
+    throw new PiPaymentError("payment_not_found");
+  }
 };
 
 // Rejects when a Horizon request hasn't answered in time. The request itself can't be aborted through the Stellar
@@ -533,11 +545,7 @@ export default class PiNetwork {
           data: {
             paymentId,
             // The hash held when the call started, else the one the platform names on the payment.
-            txid:
-              heldTxid ??
-              (typeof (err.response.data as { payment?: PaymentDTO }).payment?.transaction?.txid === "string"
-                ? (err.response.data as { payment?: PaymentDTO }).payment?.transaction?.txid
-                : undefined),
+            txid: heldTxid ?? namedTxid(err.response.data, paymentId),
             ...(err.response.data.error === "forbidden" ||
             err.response.data.error === "already_completed" ||
             err.response.data.error === "cancelled_payment"
@@ -622,6 +630,8 @@ export default class PiNetwork {
 
     const timeoutMs = config.PI_BACKEND_HORIZON_TIMEOUT_MS;
     const myAccount = await withDeadline(piHorizon.loadAccount(this.#myKeypair.publicKey()), timeoutMs);
+    // A sequence number below 1 is no real account's; signing on it would send a transaction Horizon can't accept.
+    if (!/^[1-9]\d*$/.test(myAccount.sequenceNumber())) throw new PiPaymentError("unknown_error");
     const baseFee = await withDeadline(piHorizon.fetchBaseFee(), timeoutMs);
     // An unusable or absurd fee answer must not become a signed transaction.
     if (!Number.isInteger(baseFee) || baseFee <= 0 || baseFee > config.PI_BACKEND_MAX_BASE_FEE_STROOPS) {

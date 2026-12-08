@@ -32,6 +32,11 @@ export type TransactionResultCode =
   | "tx_bad_auth"
   | "tx_insufficient_balance"
   | "tx_no_source_accout"
+  | "tx_no_source_account"
+  | "tx_bad_minseq_age_or_gap"
+  | "tx_not_supported"
+  | "tx_bad_sponsorship"
+  | "tx_fee_bump_inner_failed"
   | "tx_insufficient_fee"
   | "tx_bad_auth_extra"
   | "tx_internal_error";

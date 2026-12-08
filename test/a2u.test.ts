@@ -1254,4 +1254,39 @@ describe("A2U submitPayment against a Horizon stub", () => {
       [`GET /v2/payments/${PAYMENT_ID}`]
     );
   });
+
+  it("takes a hash from a cancel error only when it is for the payment asked about", async () => {
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+    const other = { ...payment(), identifier: "other-payment", transaction: { txid: "f".repeat(64), verified: true, _link: "" } };
+    override = (req) =>
+      req.method === "POST" && req.path.endsWith("/cancel")
+        ? { status: 400, body: { error: "already_completed", error_message: "done", payment: other } }
+        : undefined;
+    await assert.rejects(
+      pi.cancelPayment(PAYMENT_ID),
+      (err: unknown) => err instanceof PiPaymentError && err.code === "already_completed" && err.txid === undefined
+    );
+    override = (req) =>
+      req.method === "POST" && req.path.endsWith("/cancel")
+        ? { status: 400, body: { error: "already_completed", error_message: "done", payment: { ...other, identifier: PAYMENT_ID } } }
+        : undefined;
+    await assert.rejects(
+      pi.cancelPayment(PAYMENT_ID),
+      (err: unknown) => err instanceof PiPaymentError && err.code === "already_completed" && err.txid === "f".repeat(64)
+    );
+  });
+
+  it("refuses an id that can't be URL-encoded, without a request", async () => {
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+    for (const call of [pi.submitPayment, pi.getPayment, pi.cancelPayment]) {
+      await assert.rejects(call("\uD800"), (err: unknown) => err instanceof PiPaymentError && err.code === "payment_not_found");
+    }
+    assert.deepEqual(requests, []);
+  });
+
+  it("has messages for the Horizon transaction codes it can report", () => {
+    for (const code of ["tx_no_source_account", "tx_bad_minseq_age_or_gap", "tx_not_supported", "tx_bad_sponsorship", "tx_fee_bump_inner_failed"]) {
+      assert.notEqual(new PiPaymentError(code as never).message, new PiPaymentError("unknown_error").message, code);
+    }
+  });
 });
