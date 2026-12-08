@@ -41,7 +41,7 @@
     "type-check": "tsc --noEmit && tsc -p tsconfig.test.json",
     "test": "cross-env PI_ENV=production node --import tsx --test test/*.test.ts",
     "check:consumers": "yarn clean && yarn build && node scripts/check-consumer-types.mjs",
-    "prepublishOnly": "yarn clean && yarn build && yarn type-check"
+    "prepublishOnly": "yarn clean && yarn build && yarn type-check && yarn test"
   },
   "devDependencies": {
     "@types/node": "20",

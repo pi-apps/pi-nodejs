@@ -1,5 +1,6 @@
 // Checks the installed tarball with Node.js and TypeScript. Run after `yarn clean && yarn build`, as a publish does,
 // so stale files in dist/ can't hide a broken build (`yarn check:consumers` does all three).
+// The type checks use the repo's own TypeScript (see devDependencies); other TypeScript versions aren't covered here.
 import { execFileSync } from "child_process";
 import fs from "fs";
 import os from "os";
@@ -25,12 +26,18 @@ const npmCli = findNpmCli();
 if (!npmCli && process.platform === "win32") throw new Error("Could not find npm-cli.js next to " + process.execPath);
 const npm = (args, cwd) => (npmCli ? run(process.execPath, [npmCli, ...args], cwd) : run("npm", args, cwd));
 
-const [packed] = JSON.parse(npm(["pack", "--json", "--pack-destination", tmp], repo));
-fs.writeFileSync(
-  path.join(tmp, "package.json"),
-  JSON.stringify({ private: true, dependencies: { "pi-backend": `file:./${packed.filename}`, "@types/node": "22" } })
-);
-npm(["install", "--no-audit", "--no-fund", "--ignore-scripts", "--loglevel=error"], tmp);
+let packed;
+try {
+  [packed] = JSON.parse(npm(["pack", "--json", "--pack-destination", tmp], repo));
+  fs.writeFileSync(
+    path.join(tmp, "package.json"),
+    JSON.stringify({ private: true, dependencies: { "pi-backend": `file:./${packed.filename}`, "@types/node": "22" } })
+  );
+  npm(["install", "--no-audit", "--no-fund", "--ignore-scripts", "--loglevel=error"], tmp);
+} catch (error) {
+  console.error(`Packing or installing failed. Files kept in ${tmp}`);
+  throw error;
+}
 
 const importBindings = 'import PiNetwork, { PiPaymentError, PiSubscriptionError, SmartContract } from "pi-backend";';
 const requireBindings = 'const { default: PiNetwork, PiPaymentError, PiSubscriptionError, SmartContract }';
