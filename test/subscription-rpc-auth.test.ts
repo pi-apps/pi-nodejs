@@ -298,4 +298,30 @@ describe("credential redaction in error details", () => {
       assert.equal(err.detail, "at https://h.example/rpc end", password);
     }
   });
+
+  it("doesn't run past the end of a URL without credentials to a later @", () => {
+    for (const text of [
+      `{"url":"https://rpc.example.com","contact":"ops@example.com"}`,
+      `'https://rpc.example.com';'ops@example.com'`,
+      `<https://rpc.example.com>,<ops@example.com>`,
+      `"https://rpc.example.com", "ops@example.com"`,
+      `https://rpc.example.com;by=ops@example.com,more`,
+    ]) {
+      assert.equal(new PiSubscriptionError("rpc_error", { data: { detail: text } }).detail, text, text);
+    }
+  });
+
+  it("still removes credentials from a URL in quotes or brackets, and before a port or an IPv6 host", () => {
+    const cases: Array<[string, string]> = [
+      [`{"url":"https://u:p%2Cw@rpc.example.com","by":"ops@example.com"}`, `{"url":"https://rpc.example.com","by":"ops@example.com"}`],
+      [`'https://u:pw@rpc.example.com'`, `'https://rpc.example.com'`],
+      [`<https://u:pw@rpc.example.com/rpc>`, `<https://rpc.example.com/rpc>`],
+      [`at https://u:p'w@rpc.example.com:8443/rpc`, `at https://rpc.example.com:8443/rpc`],
+      [`at https://u:p,w@[::1]:8000 end`, `at https://[::1]:8000 end`],
+      [`at https://u:p;w@rpc.example.com`, `at https://rpc.example.com`],
+    ];
+    for (const [text, expected] of cases) {
+      assert.equal(new PiSubscriptionError("rpc_error", { data: { detail: text } }).detail, expected, text);
+    }
+  });
 });
