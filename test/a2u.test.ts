@@ -1352,6 +1352,23 @@ describe("A2U submitPayment against a Horizon stub", () => {
     assert.equal(typeof (await pi.submitPayment(PAYMENT_ID)), "string");
   });
 
+  it("a refusal for an overlapping cancel doesn't settle one that was left undecided after it was sent", async () => {
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+    let n = 0;
+    override = (req) => {
+      if (!(req.method === "POST" && req.path.endsWith("/cancel"))) return undefined;
+      return ++n === 1
+        ? ({ status: 403, body: { error: "forbidden", error_message: "no" }, delayMs: 100 } as Reply) // refused late
+        : ({ status: 503, body: {} } as Reply); // undecided at once, while the first is still open
+    };
+    const first = pi.cancelPayment(PAYMENT_ID).catch(() => undefined);
+    await new Promise((r) => setTimeout(r, 20));
+    await pi.cancelPayment(PAYMENT_ID).catch(() => undefined);
+    await first;
+    override = null;
+    await assert.rejects(pi.submitPayment(PAYMENT_ID), (err: unknown) => err instanceof PiPaymentError && err.code === "unknown_error");
+  });
+
   it("a confirmed cancel also settles an unanswered one", async () => {
     const pi = new PiNetwork(API_KEY, appWallet.secret());
     const cancelled = { ...payment(), status: { ...payment().status, cancelled: true } };

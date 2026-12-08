@@ -245,7 +245,8 @@ export default class PiNetwork {
   private cancelsInFlight = new Map<string, number>();
   // Payments whose cancel request ended without a platform decision (timeout, dropped connection, unreadable
   // answer): the platform may still cancel them, so this instance doesn't pay them until a cancel is settled.
-  private cancelsUnsettled = new Set<string>();
+  private cancelsUnsettled = new Map<string, number>(); // payment -> clock tick at which its cancel was left undecided
+  private cancelClock = 0;
   private cancelDecisions = new Map<string, number>(); // platform decisions seen per payment (orders overlapping cancels)
   private submissionsInFlight = new Map<string, Promise<string>>();
 
@@ -437,8 +438,13 @@ export default class PiNetwork {
 
   // The platform decided about a payment's cancel. A terminal state (cancelled or completed) also stops cancels that
   // are still in flight from being marked unsettled: whatever they did, the payment is closed.
-  private cancelDecided = (paymentId: string, terminal: boolean): void => {
-    this.cancelsUnsettled.delete(paymentId);
+  // A decision that isn't terminal (a refusal, a valid answer for an open payment) settles only a cancel that was left
+  // undecided before that decision's own request was sent: an overlapping one may still be applied.
+  private cancelDecided = (paymentId: string, terminal: boolean, askedAt?: number): void => {
+    const markedAt = this.cancelsUnsettled.get(paymentId);
+    if (markedAt !== undefined && (terminal || (askedAt !== undefined && askedAt > markedAt))) {
+      this.cancelsUnsettled.delete(paymentId);
+    }
     if (terminal && this.cancelsInFlight.has(paymentId)) {
       this.cancelDecisions.set(paymentId, (this.cancelDecisions.get(paymentId) ?? 0) + 1);
     }
@@ -450,6 +456,7 @@ export default class PiNetwork {
     const heldTxid = this.sentTransactions.get(paymentId)?.txid;
     let asked = false; // the cancel request was sent to the platform
     let decisionsAtAsk = 0;
+    let askedAt = 0;
     try {
       const path = paymentPath(paymentId);
       // A transaction that may still be included must not be cancelled under: while a call is sending it, or its
@@ -542,13 +549,14 @@ export default class PiNetwork {
       try {
         asked = true;
         decisionsAtAsk = this.cancelDecisions.get(paymentId) ?? 0;
+        askedAt = ++this.cancelClock;
         const response = await this.#api.post<PaymentDTO>(`${path}/cancel`);
         // An answer that can't be trusted: the hash this instance holds goes along, to settle the payment.
         const heldData = sent === undefined ? undefined : { paymentId, txid: sent.txid };
         if (!isPaymentAnswer(response.data, paymentId)) throw new PiPaymentError("unknown_error", { data: heldData });
         const state = paymentState(response.data);
         if (state === undefined) throw new PiPaymentError("unknown_error", { data: heldData });
-        this.cancelDecided(paymentId, state.cancelled || state.completed);
+        this.cancelDecided(paymentId, state.cancelled || state.completed, askedAt);
         // The guard is lifted only when the platform confirms the payment is cancelled.
         if (state.cancelled) this.sentTransactions.delete(paymentId);
         return response.data;
@@ -567,11 +575,11 @@ export default class PiNetwork {
         (err.response.status ?? 0) < 500;
       if (decided) {
         const code = (err.response?.data as { error?: string }).error;
-        this.cancelDecided(paymentId, code === "already_completed" || code === "cancelled_payment");
+        this.cancelDecided(paymentId, code === "already_completed" || code === "cancelled_payment", askedAt);
       }
       // Not marked if another cancel for the payment got a decision since this one was sent.
       else if (asked && (this.cancelDecisions.get(paymentId) ?? 0) === decisionsAtAsk && !(err instanceof PiPaymentError && err.code !== "unknown_error")) {
-        this.cancelsUnsettled.add(paymentId);
+        this.cancelsUnsettled.set(paymentId, ++this.cancelClock);
       }
       if (err instanceof PiPaymentError) throw err;
       if (isAxiosError<PiPaymentApiCancelError>(err) && typeof err.response?.data?.error === "string") {
