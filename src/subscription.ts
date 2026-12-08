@@ -756,12 +756,14 @@ async function processSubscriptions(
   // From JavaScript, a mode passed as the 5th argument ("simulate") would otherwise be ignored and submit.
   if (!isObject(options)) throw new PiSubscriptionError("invalid_options");
   let mode, retryEnabled, footprintGuardEnabled, timeoutSecs, rpcUrlInput, networkPassphrase, contractAddress;
+  let maxFeeInput;
   try {
     // Read once, inherited and getter-provided values included.
     ({
       mode = "submit",
       retry: retryEnabled = true,
       footprintGuard: footprintGuardEnabled = true,
+      maxFee: maxFeeInput,
       timeoutSecs = DEFAULT_TIMEOUT_SECS,
       rpcUrl: rpcUrlInput = DEFAULT_RPC_URL,
       networkPassphrase = DEFAULT_NETWORK_PASSPHRASE,
@@ -777,6 +779,13 @@ async function processSubscriptions(
   }
   if (typeof footprintGuardEnabled !== "boolean") {
     throw new PiSubscriptionError("invalid_options", { data: { detail: "footprintGuard must be true or false" } });
+  }
+  // Per attempt, in stroops. Below the inclusion fee every attempt would be refused.
+  const maxFee = maxFeeInput === undefined ? undefined : toBigInt(maxFeeInput);
+  if (maxFee === null || (maxFee !== undefined && maxFee < BigInt(INCLUSION_FEE))) {
+    throw new PiSubscriptionError("invalid_options", {
+      data: { detail: `maxFee must be an integer number of stroops, at least the inclusion fee (${INCLUSION_FEE})` },
+    });
   }
   // Bounded so the transaction's time bounds (u64) can't wrap around.
   if (typeof timeoutSecs !== "number" || !Number.isInteger(timeoutSecs) || timeoutSecs <= 0 || timeoutSecs > U32_MAX) {
@@ -977,6 +986,14 @@ async function processSubscriptions(
       reservation.writeBytes <= exceeded.writeBytes
     ) {
       throw new RetryNotSent();
+    }
+    // The merchant's cap on one attempt's fee: refused before signing (a retry's refusal carries firstAttempt).
+    if (maxFee !== undefined && fee > maxFee) {
+      throw new PiSubscriptionError("fee_too_high", {
+        data: {
+          detail: `The transaction's fee, ${fee} stroops, exceeds maxFee (${maxFee} stroops). Nothing was sent.`,
+        },
+      });
     }
     const prepared = StellarSdk.rpc.assembleTransaction(transaction, simulation.response).build();
     // The fee checks above assume that the envelope's fee is the inclusion fee plus the declared resource fee, which

@@ -594,6 +594,53 @@ describe("Subscription.process", () => {
       await rejectsWith(Subscription.process(merchant.secret(), 7, 0, 20, options), "fee_too_high");
       assert.equal(calls.sent.length, 0);
     });
+
+    describe("maxFee", () => {
+      // rawSimulation's resource fee of 1000 with the 50% margin, plus the inclusion fee.
+      const FEE = 101500;
+
+      it("rejects a maxFee that isn't an integer of at least the inclusion fee, before simulating", async () => {
+        for (const maxFee of [null, "abc", "1.5", -1, 1.5, 0, 99999, "99999", BigInt(-5), {}, true, Infinity]) {
+          const calls = stubServer();
+          const err = await rejectsWith(
+            Subscription.process(merchant.secret(), 7, 0, 20, { ...options, maxFee } as never),
+            "invalid_options"
+          );
+          assert.match(err.detail ?? "", /^maxFee must be an integer number of stroops/, String(maxFee));
+          assert.equal(calls.simulated.length, 0, String(maxFee));
+          mock.restoreAll();
+        }
+      });
+
+      it("sends a transaction whose fee is at most maxFee, given as a number, a string or a bigint", async () => {
+        for (const maxFee of [FEE, String(FEE), BigInt(FEE), "999999999999999999999999"]) {
+          const calls = stubServer();
+          await Subscription.process(merchant.secret(), 7, 0, 20, { ...options, maxFee });
+          assert.deepEqual(
+            calls.sent.map((tx) => tx.fee),
+            [String(FEE)],
+            String(maxFee)
+          );
+          mock.restoreAll();
+        }
+      });
+
+      it("signs and sends nothing when the first attempt's fee exceeds maxFee", async () => {
+        const calls = stubServer();
+        const sign = mock.method(StellarSdk.Transaction.prototype, "sign");
+        const err = await rejectsWith(
+          Subscription.process(merchant.secret(), 7, 0, 20, { ...options, maxFee: FEE - 1 }),
+          "fee_too_high"
+        );
+        assert.equal(sign.mock.callCount(), 0);
+        assert.equal(calls.sent.length, 0);
+        assert.equal(
+          err.detail,
+          `The transaction's fee, ${FEE} stroops, exceeds maxFee (${FEE - 1} stroops). Nothing was sent.`
+        );
+        assert.equal(err.firstAttempt, undefined);
+      });
+    });
   });
 
   describe("sending", () => {
@@ -1639,6 +1686,27 @@ describe("Subscription.process", () => {
           calls.sent.map((tx) => tx.fee),
           ["3000100000", "4294967295"]
         );
+      });
+
+      it("doesn't sign a retry whose fee exceeds maxFee (per attempt), and names the first attempt", async () => {
+        let polls = 0;
+        const calls = stubServer({
+          transaction: () => (++polls === 1 ? failedCall("invokeHostFunctionInsufficientRefundableFee") : rawSuccess()),
+        });
+        const sign = mock.method(StellarSdk.Transaction.prototype, "sign");
+        // The retry's larger margin (resource fee 3000) goes over a cap the first attempt fits.
+        const err = await rejectsWith(
+          Subscription.process(merchant.secret(), 7, 0, 20, { ...options, maxFee: 101500 }),
+          "fee_too_high"
+        );
+        assert.equal(sign.mock.callCount(), 1);
+        assert.equal(calls.sent.length, 1);
+        assert.equal(err.txid, undefined);
+        assert.match(err.detail ?? "", /^The transaction's fee, 103000 stroops, exceeds maxFee \(101500 stroops\)/);
+        assert.deepEqual(err.firstAttempt, {
+          txid: calls.sent[0].hash().toString("hex"),
+          detail: "txFailed: invokeHostFunctionInsufficientRefundableFee",
+        });
       });
 
       it("doesn't sign a retry when even the usual fee margin exceeds the transaction limit", async () => {

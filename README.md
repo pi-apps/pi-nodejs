@@ -318,6 +318,7 @@ type ProcessOptions = {
   timeoutSecs?: number;        // how long the transaction stays valid (1..4294967295), default 180
   retry?: boolean;             // retry once after a contract call that failed on chain (see step 5), default true
   footprintGuard?: boolean;    // prepare for charges simulated as failed (see step 6), default true
+  maxFee?: number | bigint | string; // the most one attempt may cost, in stroops (see step 7), default unset
 };
 
 type ProcessSubmitResult = {
@@ -362,6 +363,8 @@ What it does, in order:
 
    The transaction is sent as simulated, without this preparation, when the prepared transaction would exceed a per-transaction network limit (CPU instructions, written entries or written bytes), when its fee would be larger than a transaction can carry, or when the network doesn't publish the fee settings. If such a batch then fails with `transaction_failed`, process it in smaller ranges (a smaller `limit`).
 
+7. With `maxFee` (stroops, at least the 100000 stroop inclusion fee; a number, a bigint or a string of digits), the SDK checks each attempt's total fee, the inclusion fee plus the declared resource fee after the headroom and any footprint guard widening, just before signing it. An attempt whose fee is higher is not signed or sent and the call fails with `fee_too_high`, whose `detail` gives the fee and the cap. If it is the retry (step 5) that is refused, the error carries `firstAttempt`: the first transaction was sent and its fee paid. `maxFee` applies to each attempt separately, so with the retry the merchant can pay up to twice `maxFee` in one call. It is unset by default: the fee is then bounded only by what a transaction can carry (about 429 Pi) and the footprint guard's 1 Pi bound. We recommend setting it, e.g. to a few times the fee your batches usually cost, so that a misbehaving RPC server or unexpected network fee settings can't spend more of the merchant's balance than you expect.
+
 The contract charges every auto-renewing subscription in `[offset, offset + limit)` whose renewal is due. A failed charge (low balance, used-up allowance, or more than one period late) doesn't stop the batch: it's counted in `failed` and that subscription's auto-renew is turned off. Run `process` at least once per billing period.
 
 Errors are thrown as `PiSubscriptionError` with a `code`:
@@ -372,7 +375,7 @@ Errors are thrown as `PiSubscriptionError` with a `code`:
 | `account_not_found` | The merchant account doesn't exist on the network. |
 | `simulation_failed` | The RPC could not simulate the call. `detail` contains the simulation error. If the contract refused the call with a recognized error, `contractErrorName` names it (e.g. `NotServiceOwner`, `ServiceNotFound`). Nothing was sent, unless the error has `firstAttempt` (see below the table). |
 | `state_archived` | Contract state the call needs is archived and must be restored first. |
-| `fee_too_high` | The fee is larger than a transaction can carry, or the footprint guard would add more than 1 Pi to it (step 6). Nothing was sent, unless the error has `firstAttempt`. Use a smaller `limit`; if `detail` mentions the footprint guard, check the RPC server too. |
+| `fee_too_high` | The fee is larger than a transaction can carry, larger than `maxFee` (step 7; `detail` gives the fee and the cap), or the footprint guard would add more than 1 Pi to it (step 6). Nothing was sent, unless the error has `firstAttempt`. Use a smaller `limit` (or raise `maxFee` if the fee is expected); if `detail` mentions the footprint guard, check the RPC server too. |
 | `transaction_rejected` | The RPC server didn't accept the transaction. `detail` contains the decoded result code (e.g. `txInsufficientBalance`) when available, or the send status (`ERROR` or `TRY_AGAIN_LATER`). A definitive rejection names the sent transaction's hash and has no contradictory success result. The SDK polls for the sent transaction if the rejection has a missing or different hash or contains a success result. |
 | `transaction_failed` | The transaction was included but failed. `txid` identifies the last attempt and `firstAttempt` identifies the first one when there was a retry. `detail` contains the result code (e.g. `txFailed: invokeHostFunctionTrapped`) when available, or `unreadable transaction result`. No subscriber was charged (the merchant paid the transaction fees), so the batch can be run again. This relies on the RPC server's `FAILED` status, even when its result details can't be read: a failed contract call rolls its charges back. |
 | `transaction_not_confirmed` | A send was attempted and the outcome is unknown. This includes cases where the polling deadline passes after a send rejection or lookup with a different hash, or a lookup status that contradicts its decoded transaction result or contract return value. Look up `txid` before sending again. |

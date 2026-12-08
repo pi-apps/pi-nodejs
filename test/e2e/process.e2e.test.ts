@@ -2154,6 +2154,17 @@ for (const version of VERSIONS) {
         env.expect(await env.call(), { code: "fee_too_high", sends: 0 });
       });
 
+      scenario("[maxFee below the attempt's fee] fee_too_high naming the cap, nothing sent", async (env) => {
+        env.chain.minResourceFee = "1000"; // fee 101500
+        env.expect(await env.call({ maxFee: "101499" }), { code: "fee_too_high", detail: /101500 stroops, exceeds maxFee \(101499 stroops\)/, sends: 0 });
+      });
+
+      scenario("[maxFee: the first attempt fits, the retry's 3x margin doesn't] fee_too_high with firstAttempt, retry not sent", async (env) => {
+        env.chain.plan = [{ kind: "fail", invoke: "InsufficientRefundableFee" }];
+        env.chain.minResourceFee = "1000"; // first 101500, retry 103000
+        env.expect(await env.call({ maxFee: 101500n }), { code: "fee_too_high", txid: "none", first: "first", sends: 1 });
+      });
+
       scenario("[fee exactly the transaction maximum] signed, sent and lands", async (env) => {
         env.chain.minResourceFee = "2863244863"; // 100000 + floor(1.5 x) = 4294967294
         const v = env.value(await env.call());

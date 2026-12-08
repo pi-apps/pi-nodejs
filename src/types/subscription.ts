@@ -27,6 +27,10 @@ export interface ProcessOptions {
   // Whether to prepare the transaction for charges the simulation counted as failed but the network may allow
   // (it reads extra ledger entries and widens the footprint, resources and fee). Default true.
   footprintGuard?: boolean;
+  // The most one attempt may cost, in stroops (inclusion fee plus declared resource fee): an attempt whose fee is
+  // higher is not signed or sent and the call fails with fee_too_high. Per attempt: with a retry the merchant can pay
+  // up to twice this. Unset by default (no cap beyond what a transaction can carry).
+  maxFee?: IntegerInput;
 }
 
 export interface ProcessSubmitResult {
