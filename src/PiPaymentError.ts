@@ -94,6 +94,9 @@ export interface PiPaymentErrorAdditionalData {
     payment?: PaymentDTO;
     paymentId?: string;
     txid?: string;
+    // With a txid this SDK signed: the transaction's maxTime (Unix seconds, on the network's clock). It can't be
+    // included in a ledger that closes after it.
+    maxTime?: number;
     verificationError?: string;
   };
   messageOverride?: string;
@@ -104,6 +107,7 @@ export interface IPiPaymentError {
   payment?: PaymentDTO;
   paymentId?: string;
   txid?: string;
+  maxTime?: number;
   verificationError?: string;
 }
 
@@ -112,6 +116,7 @@ export class PiPaymentError extends Error implements IPiPaymentError {
   public payment?: PaymentDTO;
   public paymentId?: string;
   public txid?: string;
+  public maxTime?: number;
   public verificationError?: string;
 
   constructor(code: PiPaymentErrorCode, data?: PiPaymentErrorAdditionalData) {
@@ -125,6 +130,7 @@ export class PiPaymentError extends Error implements IPiPaymentError {
     this.payment = data?.data?.payment;
     this.paymentId = data?.data?.paymentId;
     this.txid = data?.data?.txid;
+    if (data?.data?.maxTime !== undefined) this.maxTime = data.data.maxTime;
     this.verificationError = data?.data?.verificationError;
   }
 }

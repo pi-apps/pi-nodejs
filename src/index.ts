@@ -111,7 +111,9 @@ const xdrAgrees = (
         }
       }
       if (typeof reportedCode === "string" && horizonTxCode(resultName) !== reportedCode) return false;
-      if (reportedOperationCode !== undefined && resultName === "txFailed") {
+      if (reportedOperationCode !== undefined) {
+        // Only a failed transaction has operation results to report.
+        if (resultName !== "txFailed") return false;
         if (horizonOperationCode(core.results()[0]) !== reportedOperationCode) return false;
       }
     }
@@ -158,6 +160,23 @@ const paymentState = (
 
 // How long past a transaction's validity window it may still be included: the ledger close time can trail the clock.
 const INCLUSION_GRACE_MS = 10_000;
+
+// How long this instance keeps remembering a sent transaction (and a cancel that got no decision) after the
+// transaction's validity window has ended. Never less than the window: the guard stays while the transaction may
+// still be included. After that, the memory is dropped as after a restart, so a long-running server doesn't keep
+// every unsettled payment forever.
+const GUARD_RETENTION_MS = 24 * 60 * 60 * 1000;
+const PRUNE_INTERVAL_MS = 60_000;
+
+// The cancel refusals the platform documents. Only these are its decision about the cancel; any other 4xx (an
+// authentication failure, a rate limit, a proxy's answer) says nothing about whether an earlier cancel was applied.
+const CANCEL_DECISION_CODES: ReadonlySet<string> = new Set([
+  "payment_not_found",
+  "forbidden",
+  "already_completed",
+  "cancelled_payment",
+  "payment_tx_present",
+]);
 
 // Whether a platform answer is the payment that was asked about (an empty object or another payment's data isn't).
 const isPaymentAnswer = (data: unknown, paymentId: string): data is PaymentDTO =>
@@ -241,14 +260,52 @@ export default class PiNetwork {
   // Payments this instance has signed a transaction for, by payment id, and the calls that are still running.
   // They stop the same payment from being paid twice by a retry or a second concurrent call. They live in memory only:
   // they don't protect across restarts or several server processes.
+  // Entries are dropped GUARD_RETENTION_MS after the transaction's validity window (see pruneExpired).
   private sentTransactions = new Map<string, { txid: string; transaction: StellarSdk.Transaction; validUntilMs: number; validUntilMono: number; maxTimeMs: number; network: NetworkPassphrase; confirmed: boolean }>();
   private cancelsInFlight = new Map<string, number>();
   // Payments whose cancel request ended without a platform decision (timeout, dropped connection, unreadable
   // answer): the platform may still cancel them, so this instance doesn't pay them until a cancel is settled.
-  private cancelsUnsettled = new Map<string, number>(); // payment -> clock tick at which its cancel was left undecided
+  // payment -> clock tick at which its cancel was left undecided, and the monotonic time of that (for pruning).
+  private cancelsUnsettled = new Map<string, { tick: number; atMono: number }>();
+  private lastPruneMono = -Infinity;
   private cancelClock = 0;
   private cancelDecisions = new Map<string, number>(); // platform decisions seen per payment (orders overlapping cancels)
   private submissionsInFlight = new Map<string, Promise<string>>();
+
+  // The error data for a transaction this instance sent: its hash, and its maxTime (Unix seconds) so a caller can
+  // wait out the validity window, even after a restart, before deciding it never landed.
+  private sentData = (
+    paymentId: string,
+    sent: { txid: string; maxTimeMs: number } | undefined
+  ): { paymentId: string; txid: string; maxTime?: number } | undefined =>
+    sent === undefined
+      ? undefined
+      : {
+          paymentId,
+          txid: sent.txid,
+          ...(Number.isFinite(sent.maxTimeMs) && sent.maxTimeMs > 0 ? { maxTime: sent.maxTimeMs / 1000 } : undefined),
+        };
+
+  // Forgets sent transactions and undecided cancels GUARD_RETENTION_MS after the transaction's validity window, by
+  // both clocks, unless a call for the payment is running. At most once per PRUNE_INTERVAL_MS.
+  private pruneExpired = (): void => {
+    const mono = performance.now();
+    if (mono - this.lastPruneMono < PRUNE_INTERVAL_MS) return;
+    this.lastPruneMono = mono;
+    const wall = Date.now();
+    const busy = (paymentId: string) =>
+      this.submissionsInFlight.has(paymentId) || this.cancelsInFlight.has(paymentId);
+    for (const [paymentId, sent] of this.sentTransactions) {
+      if (busy(paymentId)) continue;
+      // An unbounded window (Infinity) is never over.
+      if (wall >= sent.validUntilMs + GUARD_RETENTION_MS && mono >= sent.validUntilMono + GUARD_RETENTION_MS) {
+        this.sentTransactions.delete(paymentId);
+      }
+    }
+    for (const [paymentId, mark] of this.cancelsUnsettled) {
+      if (!busy(paymentId) && mono >= mark.atMono + GUARD_RETENTION_MS) this.cancelsUnsettled.delete(paymentId);
+    }
+  };
 
   public submitPayment = (paymentId: string): Promise<string> => {
     // The id is checked before it keys anything: it must be a plain string (not a String object) a path can carry.
@@ -260,6 +317,7 @@ export default class PiNetwork {
     // A concurrent call for the same payment shares the running call's outcome instead of building a second transaction.
     const running = this.submissionsInFlight.get(paymentId);
     if (running) return running;
+    this.pruneExpired();
     const call = this.submitPaymentOnce(paymentId).finally(() => {
       this.submissionsInFlight.delete(paymentId);
     });
@@ -270,10 +328,11 @@ export default class PiNetwork {
   private submitPaymentOnce = async (paymentId: string): Promise<string> => {
     let submittedTxid: string | undefined;
     let submittedTransaction: StellarSdk.Transaction | undefined;
+    let submittedMaxTimeMs = Infinity;
     try {
       const earlier = this.sentTransactions.get(paymentId);
       if (earlier !== undefined) {
-        throw new PiPaymentError("payment_already_has_linked_txid", { data: { paymentId, txid: earlier.txid } });
+        throw new PiPaymentError("payment_already_has_linked_txid", { data: this.sentData(paymentId, earlier) });
       }
       // A cancel is being asked of the platform: paying now could pay a payment that is being cancelled.
       if ((this.cancelsInFlight.get(paymentId) ?? 0) > 0) throw new PiPaymentError("cancelled_payment", { data: { paymentId } });
@@ -323,6 +382,7 @@ export default class PiNetwork {
       const validUntilMs = Math.max(localEndMs, Number.isFinite(maxTimeMs) ? maxTimeMs : 0) + INCLUSION_GRACE_MS;
       // The same window on the monotonic clock: a step of the wall clock (e.g. a time sync) can't end it early.
       const unbounded = !(Number.isFinite(maxTimeMs) && maxTimeMs > 0); // maxTime 0 means no limit at all
+      submittedMaxTimeMs = unbounded ? Infinity : maxTimeMs;
       const validUntilMono = unbounded ? Infinity : performance.now() + (localEndMs - Date.now()) + INCLUSION_GRACE_MS;
       this.sentTransactions.set(paymentId, { txid: submittedTxid, transaction: submittedTransaction ?? (transaction as StellarSdk.Transaction), validUntilMs: unbounded ? Infinity : validUntilMs, validUntilMono, maxTimeMs: unbounded ? Infinity : maxTimeMs, network: payment.network, confirmed: false });
       const response = await withDeadline(
@@ -352,11 +412,12 @@ export default class PiNetwork {
       }
       // The Stellar SDK rejects when Horizon answers with an error status. A rejection that carries result codes
       // is definite: the transaction was not included, so report the code instead of an unknown outcome.
-      // The rejection must also be about this transaction: its envelope and result, when present, are checked.
+      // The rejection must also be about this transaction: its envelope and result must be present and agree.
       const resultCode = rejectionResultCode(err);
       const extras = (err as { response?: { data?: { extras?: { envelope_xdr?: unknown; result_xdr?: unknown } } } })
         ?.response?.data?.extras;
       if (resultCode && submittedTxid !== undefined && submittedTransaction !== undefined) {
+        const held = this.sentData(paymentId, { txid: submittedTxid, maxTimeMs: submittedMaxTimeMs });
         const txCode = (err as { response?: { data?: { extras?: { result_codes?: { transaction?: unknown } } } } })
           ?.response?.data?.extras?.result_codes?.transaction;
         const operations = (
@@ -365,8 +426,15 @@ export default class PiNetwork {
         const firstOperationCode = Array.isArray(operations)
           ? operations.find((code: unknown) => typeof code === "string" && code !== "")
           : undefined;
-        if (!xdrAgrees(extras, submittedTransaction, false, txCode, firstOperationCode)) {
-          throw new PiPaymentError("unknown_error", { data: { paymentId, txid: submittedTxid } });
+        // Without the envelope and the result, nothing shows that the rejection is about the transaction that was
+        // sent, nor that its result codes are the ones Horizon decoded: the outcome stays unknown and the guard stays.
+        if (
+          typeof txCode !== "string" ||
+          typeof extras?.envelope_xdr !== "string" ||
+          typeof extras?.result_xdr !== "string" ||
+          !xdrAgrees(extras, submittedTransaction, false, txCode, firstOperationCode)
+        ) {
+          throw new PiPaymentError("unknown_error", { data: held });
         }
         // Rejected: the transaction was not included, so the payment may be submitted again.
         this.sentTransactions.delete(paymentId);
@@ -374,9 +442,13 @@ export default class PiNetwork {
       }
     }
 
-    // Horizon may already have accepted the transaction. Its signed hash lets the caller look it up.
+    // Horizon may already have accepted the transaction. Its signed hash lets the caller look it up, and its maxTime
+    // says when it can no longer be included.
     throw new PiPaymentError("unknown_error", {
-      data: submittedTxid === undefined ? undefined : { paymentId, txid: submittedTxid },
+      data:
+        submittedTxid === undefined
+          ? undefined
+          : this.sentData(paymentId, { txid: submittedTxid, maxTimeMs: submittedMaxTimeMs }),
     });
   };
 
@@ -441,7 +513,7 @@ export default class PiNetwork {
   // A decision that isn't terminal (a refusal, a valid answer for an open payment) settles only a cancel that was left
   // undecided before that decision's own request was sent: an overlapping one may still be applied.
   private cancelDecided = (paymentId: string, terminal: boolean, askedAt?: number): void => {
-    const markedAt = this.cancelsUnsettled.get(paymentId);
+    const markedAt = this.cancelsUnsettled.get(paymentId)?.tick;
     if (markedAt !== undefined && (terminal || (askedAt !== undefined && askedAt > markedAt))) {
       this.cancelsUnsettled.delete(paymentId);
     }
@@ -453,7 +525,10 @@ export default class PiNetwork {
   public cancelPayment = async (paymentId: string): Promise<PaymentDTO> => {
     // The hash held when the call started: another call may clear the guard meanwhile, and it is what the caller
     // needs to settle an unknown outcome.
-    const heldTxid = this.sentTransactions.get(paymentId)?.txid;
+    this.pruneExpired();
+    const heldEntry = this.sentTransactions.get(paymentId);
+    const heldTxid = heldEntry?.txid;
+    const heldData = this.sentData(paymentId, heldEntry);
     let asked = false; // the cancel request was sent to the platform
     let decisionsAtAsk = 0;
     let askedAt = 0;
@@ -467,14 +542,14 @@ export default class PiNetwork {
         (sent !== undefined &&
           (sent.confirmed || Date.now() < sent.validUntilMs || performance.now() < sent.validUntilMono))
       ) {
-        throw new PiPaymentError("payment_tx_present", { data: { paymentId, txid: sent?.txid } });
+        throw new PiPaymentError("payment_tx_present", { data: this.sentData(paymentId, sent) ?? { paymentId } });
       }
       // The window has ended, but the transaction may have been included: ask Horizon before cancelling. A
       // transaction that is on chain and successful means the payment was made, so it is completed, not cancelled.
       if (sent !== undefined) {
         const horizon = this.getHorizonClient(sent.network);
-        const unknown = () => new PiPaymentError("unknown_error", { data: { paymentId, txid: sent.txid } });
-        const present = () => new PiPaymentError("payment_tx_present", { data: { paymentId, txid: sent.txid } });
+        const unknown = () => new PiPaymentError("unknown_error", { data: this.sentData(paymentId, sent) });
+        const present = () => new PiPaymentError("payment_tx_present", { data: this.sentData(paymentId, sent) });
         // What Horizon says about the sent transaction: its record (successful or failed), or not found. Any other
         // answer, or a record that isn't this transaction's or contradicts itself, is unknown.
         const lookUp = async (): Promise<"successful" | "failed" | "not_found"> => {
@@ -543,7 +618,7 @@ export default class PiNetwork {
         }
       }
       // A concurrent cancel may have found the transaction on chain meanwhile.
-      if (sent?.confirmed) throw new PiPaymentError("payment_tx_present", { data: { paymentId, txid: sent.txid } });
+      if (sent?.confirmed) throw new PiPaymentError("payment_tx_present", { data: this.sentData(paymentId, sent) });
       // While the platform is asked, a submitPayment for this payment is refused.
       this.cancelsInFlight.set(paymentId, (this.cancelsInFlight.get(paymentId) ?? 0) + 1);
       try {
@@ -552,10 +627,10 @@ export default class PiNetwork {
         askedAt = ++this.cancelClock;
         const response = await this.#api.post<PaymentDTO>(`${path}/cancel`);
         // An answer that can't be trusted: the hash this instance holds goes along, to settle the payment.
-        const heldData = sent === undefined ? undefined : { paymentId, txid: sent.txid };
-        if (!isPaymentAnswer(response.data, paymentId)) throw new PiPaymentError("unknown_error", { data: heldData });
+        const sentHeld = this.sentData(paymentId, sent);
+        if (!isPaymentAnswer(response.data, paymentId)) throw new PiPaymentError("unknown_error", { data: sentHeld });
         const state = paymentState(response.data);
-        if (state === undefined) throw new PiPaymentError("unknown_error", { data: heldData });
+        if (state === undefined) throw new PiPaymentError("unknown_error", { data: sentHeld });
         this.cancelDecided(paymentId, state.cancelled || state.completed, askedAt);
         // The guard is lifted only when the platform confirms the payment is cancelled.
         if (state.cancelled) this.sentTransactions.delete(paymentId);
@@ -566,11 +641,12 @@ export default class PiNetwork {
         else this.cancelsInFlight.delete(paymentId);
       }
     } catch (err) {
-      // A 4xx answer with a reason is a decision (the cancel was refused); a 5xx may have been applied.
+      // A 4xx answer with one of the platform's cancel refusals is a decision (the cancel was refused); a 5xx may
+      // have been applied, and any other 4xx (401, 429, a proxy's 403) isn't the platform's answer about the cancel.
       const decided =
         isAxiosError<PiPaymentApiCancelError>(err) &&
         typeof err.response?.data?.error === "string" &&
-        (err.response.data.error as string) !== "" &&
+        CANCEL_DECISION_CODES.has(err.response.data.error) &&
         (err.response.status ?? 0) >= 400 &&
         (err.response.status ?? 0) < 500;
       if (decided) {
@@ -579,7 +655,7 @@ export default class PiNetwork {
       }
       // Not marked if another cancel for the payment got a decision since this one was sent.
       else if (asked && (this.cancelDecisions.get(paymentId) ?? 0) === decisionsAtAsk && !(err instanceof PiPaymentError && err.code !== "unknown_error")) {
-        this.cancelsUnsettled.set(paymentId, ++this.cancelClock);
+        this.cancelsUnsettled.set(paymentId, { tick: ++this.cancelClock, atMono: performance.now() });
       }
       if (err instanceof PiPaymentError) throw err;
       if (isAxiosError<PiPaymentApiCancelError>(err) && typeof err.response?.data?.error === "string") {
@@ -588,7 +664,8 @@ export default class PiNetwork {
           // The hash this instance holds for the payment goes along, to settle it.
           data: {
             paymentId,
-            // The hash held when the call started, else the one the platform names on the payment.
+            // The hash held when the call started (with its maxTime), else the one the platform names on the payment.
+            ...heldData,
             txid: heldTxid ?? namedTxid(err.response.data, paymentId),
             ...(err.response.data.error === "forbidden" ||
             err.response.data.error === "already_completed" ||
@@ -602,9 +679,7 @@ export default class PiNetwork {
         });
       }
       // The hash this instance holds for the payment is what the caller needs to settle an unknown outcome.
-      throw new PiPaymentError("unknown_error", {
-        data: heldTxid === undefined ? undefined : { paymentId, txid: heldTxid },
-      });
+      throw new PiPaymentError("unknown_error", { data: heldData });
     } finally {
       // Nothing is in flight any more: the counter that ordered overlapping cancels isn't needed.
       if (!this.cancelsInFlight.has(paymentId)) this.cancelDecisions.delete(paymentId);

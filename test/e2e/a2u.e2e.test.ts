@@ -176,16 +176,52 @@ const successResultXdr = () =>
     ext: new xdr.TransactionResultExt(0),
   }).toXDR("base64");
 
-const horizonError = (status: number, resultCodes?: { transaction?: string; operations?: string[] }): Reply => ({
+// The TransactionResult XDR behind a rejection's result codes, as stellar-core produces it for the one payment.
+const resultXdrFor = (codes: { transaction?: string; operations?: string[] }): string => {
+  const { TransactionResultResult: R, OperationResult, OperationResultTr, PaymentResult } = xdr;
+  const txResults: Record<string, () => StellarSdk.xdr.TransactionResultResult> = {
+    tx_too_late: () => R.txTooLate(),
+    tx_insufficient_fee: () => R.txInsufficientFee(),
+    tx_bad_seq: () => R.txBadSeq(),
+    tx_bad_auth: () => R.txBadAuth(),
+    tx_insufficient_balance: () => R.txInsufficientBalance(),
+  };
+  const opResults: Record<string, () => StellarSdk.xdr.PaymentResult> = {
+    op_underfunded: () => PaymentResult.paymentUnderfunded(),
+    op_no_destination: () => PaymentResult.paymentNoDestination(),
+  };
+  const result =
+    codes.transaction === "tx_failed"
+      ? R.txFailed([OperationResult.opInner(OperationResultTr.payment(opResults[codes.operations?.[0] ?? ""]()))])
+      : txResults[codes.transaction ?? ""]();
+  return new xdr.TransactionResult({
+    feeCharged: xdr.Int64.fromString(String(BASE_FEE)),
+    result,
+    ext: new xdr.TransactionResultExt(0),
+  }).toXDR("base64");
+};
+
+// Horizon's answer to a submission it rejected. Like real Horizon, a rejection of a transaction it could read echoes
+// the envelope and carries the result XDR next to the result codes.
+const horizonError = (status: number, resultCodes?: { transaction?: string; operations?: string[] }, envelope?: string): Reply => ({
   status,
   body: {
     type: "https://stellar.org/horizon-errors/transaction_failed",
     title: "Transaction Failed",
     status,
     detail: "The transaction failed when submitted to the stellar network.",
-    extras: resultCodes ? { result_codes: resultCodes } : undefined,
+    extras: resultCodes
+      ? {
+          ...(envelope === undefined ? undefined : { envelope_xdr: envelope, result_xdr: resultXdrFor(resultCodes) }),
+          result_codes: resultCodes,
+        }
+      : undefined,
   },
 });
+
+// A fault body: Horizon's rejection of the transaction the request carries.
+const rejectionOf = (codes: { transaction?: string; operations?: string[] }) => (req: Req) =>
+  horizonError(400, codes, new URLSearchParams(req.body).get("tx") ?? undefined).body;
 
 // The ledger. Mirrors the rules described in the header comment.
 const applyTransaction = (formBody: string, net: "testnet" | "mainnet"): Reply => {
@@ -200,14 +236,14 @@ const applyTransaction = (formBody: string, net: "testnet" | "mainnet"): Reply =
   const existing = landed.get(hash);
   if (existing) return existing.reply; // Horizon txsub: the stored result of a transaction it already has
   if (tx.timeBounds && tx.timeBounds.maxTime !== "0" && Number(tx.timeBounds.maxTime) < Math.floor(now() / 1000)) {
-    return horizonError(400, { transaction: "tx_too_late" });
+    return horizonError(400, { transaction: "tx_too_late" }, envelope ?? undefined);
   }
-  if (Number(tx.fee) < BASE_FEE * tx.operations.length) return horizonError(400, { transaction: "tx_insufficient_fee" });
-  if (tx.sequence !== (seq + 1n).toString()) return horizonError(400, { transaction: "tx_bad_seq" });
+  if (Number(tx.fee) < BASE_FEE * tx.operations.length) return horizonError(400, { transaction: "tx_insufficient_fee" }, envelope ?? undefined);
+  if (tx.sequence !== (seq + 1n).toString()) return horizonError(400, { transaction: "tx_bad_seq" }, envelope ?? undefined);
   const signed = tx.signatures.some((s) => StellarSdk.Keypair.fromPublicKey(tx.source).verify(tx.hash(), s.signature()));
-  if (!signed) return horizonError(400, { transaction: "tx_bad_auth" });
+  if (!signed) return horizonError(400, { transaction: "tx_bad_auth" }, envelope ?? undefined);
   const fee = Number(tx.fee) / 1e7;
-  if (balance < fee) return horizonError(400, { transaction: "tx_insufficient_balance" });
+  if (balance < fee) return horizonError(400, { transaction: "tx_insufficient_balance" }, envelope ?? undefined);
   const [op] = tx.operations as any[];
   const memo = String(tx.memo.value ?? "");
   const record = (successful: boolean, reply: Reply, amount: number, destination: string): Reply => {
@@ -220,10 +256,10 @@ const applyTransaction = (formBody: string, net: "testnet" | "mainnet"): Reply =
   const amount = Number(op?.amount ?? 0);
   if (op?.type === "payment") {
     if (!accounts.has(op.destination)) {
-      return record(false, horizonError(400, { transaction: "tx_failed", operations: ["op_no_destination"] }), amount, op.destination);
+      return record(false, horizonError(400, { transaction: "tx_failed", operations: ["op_no_destination"] }, envelope ?? undefined), amount, op.destination);
     }
     if (amount > balance) {
-      return record(false, horizonError(400, { transaction: "tx_failed", operations: ["op_underfunded"] }), amount, op.destination);
+      return record(false, horizonError(400, { transaction: "tx_failed", operations: ["op_underfunded"] }, envelope ?? undefined), amount, op.destination);
     }
     balance -= amount;
   }
@@ -902,7 +938,7 @@ const suite = (flavor: Flavor) => {
     for (const [label, codes, expected] of rejections) {
       test(`${tag} STATUS 400 ${label} on submitTransaction -> ${expected} with the signed txid; the payment may be submitted again`, async () => {
         const pi = mkPi(L());
-        fault({ step: "submit", kind: "status", status: 400, body: horizonError(400, codes).body, times: 1 });
+        fault({ step: "submit", kind: "status", status: 400, body: rejectionOf(codes), times: 1 });
         expectError(L(), await settle(() => pi.submitPayment(PAYMENT_ID)), { code: expected, txid: "signed", paymentId: PAYMENT_ID });
         // definite rejection: the guard is lifted, a retry builds a new transaction and lands exactly once
         const txid = expectOk(await settle(() => pi.submitPayment(PAYMENT_ID)));
@@ -919,9 +955,20 @@ const suite = (flavor: Flavor) => {
       expectError(L(), await settle(() => pi.submitPayment(PAYMENT_ID)), { code: "payment_already_has_linked_txid", txid: err.txid });
     });
 
+    test(`${tag} STATUS 400 with result codes but without the envelope and result XDR -> unknown_error with txid and maxTime, guard kept`, async () => {
+      const pi = mkPi(L());
+      fault({ step: "submit", kind: "status", status: 400, body: horizonError(400, { transaction: "tx_bad_seq" }).body });
+      const err = expectError(L(), await settle(() => pi.submitPayment(PAYMENT_ID)), { code: "unknown_error", txid: "signed", paymentId: PAYMENT_ID });
+      assert.equal(typeof err.maxTime, "number");
+      assert.ok(Math.abs((err.maxTime as number) - (Math.floor(now() / 1000) + 180)) <= 5, "maxTime is the transaction's window end");
+      clearFaults();
+      expectError(L(), await settle(() => pi.submitPayment(PAYMENT_ID)), { code: "payment_already_has_linked_txid", txid: err.txid });
+      assert.equal(posts(), 1, "the retry must not have posted a transaction");
+    });
+
     test(`${tag} STATUS 400 op_underfunded on submitTransaction: the error message is specific, not "Unknown error"`, async () => {
       const pi = mkPi(L());
-      fault({ step: "submit", kind: "status", status: 400, body: horizonError(400, { transaction: "tx_failed", operations: ["op_underfunded"] }).body });
+      fault({ step: "submit", kind: "status", status: 400, body: rejectionOf({ transaction: "tx_failed", operations: ["op_underfunded"] }) });
       const err = expectError(L(), await settle(() => pi.submitPayment(PAYMENT_ID)), { code: "op_underfunded", txid: "signed" });
       assert.notEqual(err.message, "Unknown error");
     });

@@ -43,6 +43,15 @@ const payment = (): PaymentDTO => ({
   network: "Pi Testnet",
 });
 
+const underfundedResultXdr = () =>
+  new xdr.TransactionResult({
+    feeCharged: xdr.Int64.fromString(BASE_FEE),
+    result: xdr.TransactionResultResult.txFailed([
+      xdr.OperationResult.opInner(xdr.OperationResultTr.payment(xdr.PaymentResult.paymentUnderfunded())),
+    ]),
+    ext: new xdr.TransactionResultExt(0),
+  }).toXDR("base64");
+
 const badSeqResultXdr = () =>
   new xdr.TransactionResult({
     feeCharged: xdr.Int64.fromString(BASE_FEE),
@@ -69,6 +78,10 @@ const warpClocks = (t: { mock: { method: (...args: any[]) => unknown } }, ms: nu
   t.mock.method(Date, "now", () => wall() + ms);
   t.mock.method(performance, "now", () => mono() + ms);
 };
+
+// How far to move the clocks to be past a sent transaction's validity window (it ends at the stub's Horizon time
+// plus 180 s and a 10 s grace) but well inside the day the instance still remembers it for afterwards.
+const pastWindow = () => SERVER_DATE + 3600_000 - Date.now();
 
 // The close time of the latest ledger the stub reports: far past any transaction window by default.
 let ledgerClosedAt = "2099-01-01T00:00:00Z";
@@ -118,6 +131,9 @@ const postedTransaction = () => {
   assert.ok(envelope, "no transaction envelope in the form body");
   return new StellarSdk.Transaction(envelope, "Pi Testnet");
 };
+
+// The envelope of the posted transaction, as Horizon echoes it in a rejection's extras.
+const postedEnvelope = () => postedTransaction().toEnvelope().toXDR("base64");
 
 const saved = {
   testnetUrl: config.PI_BACKEND_HORIZON_TESTNET_URL,
@@ -225,7 +241,11 @@ describe("A2U submitPayment against a Horizon stub", () => {
         title: "Transaction Failed",
         status: 400,
         detail: "The transaction failed when submitted to the stellar network.",
-        extras: { result_codes: { transaction: "tx_failed", operations: ["op_underfunded"] } },
+        extras: {
+          envelope_xdr: postedEnvelope(),
+          result_codes: { transaction: "tx_failed", operations: ["op_underfunded"] },
+          result_xdr: underfundedResultXdr(),
+        },
       },
     });
     const pi = new PiNetwork(API_KEY, appWallet.secret());
@@ -381,7 +401,11 @@ describe("A2U submitPayment against a Horizon stub", () => {
   it("allows another submission after a definite rejection", async () => {
     submitReply = () => ({
       status: 400,
-      body: { title: "Transaction Failed", status: 400, extras: { result_codes: { transaction: "tx_bad_seq" } } },
+      body: {
+        title: "Transaction Failed",
+        status: 400,
+        extras: { envelope_xdr: postedEnvelope(), result_codes: { transaction: "tx_bad_seq" }, result_xdr: badSeqResultXdr() },
+      },
     });
     const pi = new PiNetwork(API_KEY, appWallet.secret());
     await assert.rejects(
@@ -531,7 +555,7 @@ describe("A2U submitPayment against a Horizon stub", () => {
     );
     assert.equal(requests.length, before, "no request while the transaction may still land");
     // Past the validity window and the inclusion grace (the stub's Horizon clock is in 2030).
-    warpClocks(t, 3600_000 * 24 * 365 * 10);
+    warpClocks(t, pastWindow());
     await pi.cancelPayment(PAYMENT_ID);
     override = null;
     await pi.submitPayment(PAYMENT_ID);
@@ -545,7 +569,7 @@ describe("A2U submitPayment against a Horizon stub", () => {
       (err: PiPaymentError) => err.txid as string
     );
     const cancelled = { ...payment(), status: { ...payment().status, cancelled: true } };
-    warpClocks(t, 3600_000 * 24 * 365 * 10);
+    warpClocks(t, pastWindow());
     const lookup = (reply: Reply) => (req: Request): Reply | undefined =>
       req.path === `/transactions/${txid}` ? reply : req.path.endsWith("/cancel") ? { status: 200, body: cancelled } : undefined;
     override = lookup({ status: 404, body: { title: "Resource Missing", status: 404 } });
@@ -559,7 +583,7 @@ describe("A2U submitPayment against a Horizon stub", () => {
       () => assert.fail("expected an unknown outcome"),
       (err: PiPaymentError) => err.txid as string
     );
-    warpClocks(t, 3600_000 * 24 * 365 * 10);
+    warpClocks(t, pastWindow());
     override = (req) => (req.path === `/transactions/${txid}` ? { status: 200, body: { successful: true, hash: txid } } : undefined);
     const refused = (err: unknown) => err instanceof PiPaymentError && err.code === "payment_tx_present" && err.txid === txid;
     await assert.rejects(pi.cancelPayment(PAYMENT_ID), refused);
@@ -601,7 +625,7 @@ describe("A2U submitPayment against a Horizon stub", () => {
   it("never cancels a payment whose submit Horizon confirmed, even after the window and a Horizon 404", async (t) => {
     const pi = new PiNetwork(API_KEY, appWallet.secret());
     await pi.submitPayment(PAYMENT_ID);
-    warpClocks(t, 3600_000 * 24 * 365 * 10);
+    warpClocks(t, pastWindow());
     override = (req) => (req.path.startsWith("/transactions/") ? { status: 404, body: { title: "Resource Missing", status: 404 } } : undefined);
     await assert.rejects(
       pi.cancelPayment(PAYMENT_ID),
@@ -640,7 +664,7 @@ describe("A2U submitPayment against a Horizon stub", () => {
       () => assert.fail("expected an unknown outcome"),
       (err: PiPaymentError) => err.txid as string
     );
-    warpClocks(t, 3600_000 * 24 * 365 * 10);
+    warpClocks(t, pastWindow());
     const answer = (cancelBody: unknown) => (req: Request): Reply | undefined =>
       req.path === `/transactions/${txid}`
         ? { status: 200, body: { successful: false, hash: txid, envelope_xdr: postedTransaction().toEnvelope().toXDR("base64"), result_xdr: badSeqResultXdr() } }
@@ -669,6 +693,11 @@ describe("A2U submitPayment against a Horizon stub", () => {
       status: 400,
       body: { title: "Transaction Failed", status: 400, extras: { result_codes, result_xdr } },
     });
+    // Horizon echoes the sent envelope next to the result.
+    const withEnvelope = (reply: Reply): Reply => {
+      const body = reply.body as { extras: object };
+      return { ...reply, body: { ...body, extras: { ...body.extras, envelope_xdr: postedEnvelope() } } };
+    };
     const cases: Array<[Reply | ((hash: string) => Reply), string, boolean]> = [
       [reject({ transaction: "tx_no_source_account" }, result(xdr.TransactionResultResult.txNoAccount()))(), "tx_no_source_account", true],
       [reject({ transaction: "tx_failed", operations: ["op_underfunded"] }, failedWith(xdr.PaymentResult.paymentUnderfunded()))(), "op_underfunded", true],
@@ -726,7 +755,7 @@ describe("A2U submitPayment against a Horizon stub", () => {
       ],
     ];
     for (const [reply, code, definite] of cases) {
-      submitReply = () => (typeof reply === "function" ? reply(postedTransaction().hash().toString("hex")) : reply);
+      submitReply = () => withEnvelope(typeof reply === "function" ? reply(postedTransaction().hash().toString("hex")) : reply);
       const pi = new PiNetwork(API_KEY, appWallet.secret());
       await assert.rejects(
         pi.submitPayment(PAYMENT_ID),
@@ -740,7 +769,7 @@ describe("A2U submitPayment against a Horizon stub", () => {
     const pi = new PiNetwork(API_KEY, appWallet.secret());
     submitReply = () => ({ status: 503, body: { title: "Service Unavailable", status: 503 } });
     await pi.submitPayment(PAYMENT_ID).catch(() => undefined);
-    warpClocks(t, 3600_000 * 24 * 365 * 10);
+    warpClocks(t, pastWindow());
     override = (req) => (req.path.startsWith("/transactions/") ? { status: 404, body: { title: "Resource Missing", status: 404 } } : undefined);
     ledgerClosedAt = new Date(SERVER_DATE).toISOString(); // a lagging replica: its latest ledger is before maxTime
     await assert.rejects(
@@ -767,7 +796,7 @@ describe("A2U submitPayment against a Horizon stub", () => {
       () => assert.fail("expected an unknown outcome"),
       (err: PiPaymentError) => err.txid as string
     );
-    warpClocks(t, 3600_000 * 24 * 365 * 10);
+    warpClocks(t, pastWindow());
     override = (req) =>
       req.path === `/transactions/${txid}`
         ? { status: 200, body: { hash: txid, successful: false, result_xdr: paymentSuccessResultXdr() } }
@@ -786,7 +815,7 @@ describe("A2U submitPayment against a Horizon stub", () => {
       () => assert.fail("expected an unknown outcome"),
       (err: PiPaymentError) => err.txid as string
     );
-    warpClocks(t, 3600_000 * 24 * 365 * 10);
+    warpClocks(t, pastWindow());
     override = (req) =>
       req.path === `/transactions/${txid}`
         ? { status: 200, body: { hash: "f".repeat(64), fee_bump_transaction: { hash: "f".repeat(64) }, inner_transaction: { hash: txid }, successful: true } }
@@ -827,7 +856,7 @@ describe("A2U submitPayment against a Horizon stub", () => {
       () => assert.fail("expected an unknown outcome"),
       (err: PiPaymentError) => err.txid as string
     );
-    warpClocks(t, 3600_000 * 24 * 365 * 10);
+    warpClocks(t, pastWindow());
     let lookups = 0;
     override = (req) =>
       req.path === `/transactions/${txid}`
@@ -850,7 +879,7 @@ describe("A2U submitPayment against a Horizon stub", () => {
       () => assert.fail("expected an unknown outcome"),
       (err: PiPaymentError) => err.txid as string
     );
-    warpClocks(t, 3600_000 * 24 * 365 * 10);
+    warpClocks(t, pastWindow());
     override = (req) =>
       req.path === `/transactions/${txid}`
         ? { status: 200, body: { hash: txid, successful: false, envelope_xdr: otherEnvelope() } }
@@ -883,7 +912,7 @@ describe("A2U submitPayment against a Horizon stub", () => {
       pi.submitPayment(PAYMENT_ID),
       (err: unknown) => err instanceof PiPaymentError && err.code === "payment_already_has_linked_txid"
     );
-    warpClocks(t, 3600_000 * 24 * 365 * 10);
+    warpClocks(t, pastWindow());
     const contradictory = new xdr.TransactionResult({
       feeCharged: xdr.Int64.fromString(BASE_FEE),
       result: xdr.TransactionResultResult.txFailed([
@@ -930,7 +959,7 @@ describe("A2U submitPayment against a Horizon stub", () => {
       () => assert.fail("expected an unknown outcome"),
       (err: PiPaymentError) => err.txid as string
     );
-    warpClocks(t, 3600_000 * 24 * 365 * 10);
+    warpClocks(t, pastWindow());
     for (const reply of [
       { status: 200, body: { hash: txid, successful: false } },
       { status: 503, body: { title: "Service Unavailable", status: 404 } },
@@ -967,7 +996,7 @@ describe("A2U submitPayment against a Horizon stub", () => {
       () => assert.fail("expected an unknown outcome"),
       (err: PiPaymentError) => err.txid as string
     );
-    warpClocks(t, 3600_000 * 24 * 365 * 10);
+    warpClocks(t, pastWindow());
     override = (req) =>
       req.path === `/transactions/${txid}`
         ? { status: 404, body: { type: "not_found", title: "Resource Missing", status: 404 } }
@@ -1013,7 +1042,7 @@ describe("A2U submitPayment against a Horizon stub", () => {
       pi.completePayment(PAYMENT_ID, txid),
       (err: unknown) => err instanceof PiPaymentError && err.code === "already_completed" && err.txid === txid
     );
-    warpClocks(t, 3600_000 * 24 * 365 * 10);
+    warpClocks(t, pastWindow());
     override = (req) =>
       req.path === `/transactions/${txid}`
         ? { status: 404, body: { type: "not_found", title: "Resource Missing", status: 404 } }
@@ -1386,6 +1415,150 @@ describe("A2U submitPayment against a Horizon stub", () => {
       await assert.rejects(call("\uD800"), (err: unknown) => err instanceof PiPaymentError && err.code === "payment_not_found");
     }
     assert.deepEqual(requests, []);
+  });
+
+  it("keeps the guard on a 400 with result codes but without the envelope and result XDR, and reports maxTime", async () => {
+    const extrasCases: Array<[string, () => object]> = [
+      ["no XDR at all", () => ({ result_codes: { transaction: "tx_failed", operations: ["op_underfunded"] } })],
+      [
+        "no result XDR",
+        () => ({ envelope_xdr: postedEnvelope(), result_codes: { transaction: "tx_failed", operations: ["op_underfunded"] } }),
+      ],
+      [
+        "no envelope XDR",
+        () => ({ result_codes: { transaction: "tx_failed", operations: ["op_underfunded"] }, result_xdr: underfundedResultXdr() }),
+      ],
+      [
+        "no transaction code",
+        () => ({ envelope_xdr: postedEnvelope(), result_codes: { operations: ["op_underfunded"] }, result_xdr: underfundedResultXdr() }),
+      ],
+      [
+        "operation codes on a result without operation results",
+        () => ({ envelope_xdr: postedEnvelope(), result_codes: { transaction: "tx_bad_seq", operations: ["op_underfunded"] }, result_xdr: badSeqResultXdr() }),
+      ],
+    ];
+    for (const [name, extras] of extrasCases) {
+      requests = [];
+      submitReply = () => ({ status: 400, body: { title: "Transaction Failed", status: 400, extras: extras() } });
+      const pi = new PiNetwork(API_KEY, appWallet.secret());
+      const first = await pi.submitPayment(PAYMENT_ID).then(
+        () => assert.fail(`${name}: expected an unknown outcome`),
+        (err: unknown) => err
+      );
+      assert.ok(first instanceof PiPaymentError, name);
+      const tx = postedTransaction();
+      assert.equal(first.code, "unknown_error", name);
+      assert.equal(first.txid, tx.hash().toString("hex"), name);
+      assert.equal(first.maxTime, Number(tx.timeBounds?.maxTime), name);
+      // The guard stays: a retry is refused with the same txid and maxTime, and nothing is sent again.
+      await assert.rejects(
+        pi.submitPayment(PAYMENT_ID),
+        (err: unknown) =>
+          err instanceof PiPaymentError &&
+          err.code === "payment_already_has_linked_txid" &&
+          err.txid === first.txid &&
+          err.maxTime === first.maxTime,
+        name
+      );
+      assert.equal(requests.filter((r) => r.method === "POST" && r.path === "/transactions").length, 1, name);
+    }
+  });
+
+  it("puts the transaction's maxTime next to the txid on unknown outcomes and cancel refusals", async () => {
+    submitReply = () => ({ status: 503, body: { title: "Service Unavailable", status: 503 } });
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+    const err = await pi.submitPayment(PAYMENT_ID).then(
+      () => assert.fail("expected an unknown outcome"),
+      (e: unknown) => e as PiPaymentError
+    );
+    const tx = postedTransaction();
+    // Horizon's clock (the stub's Date header) plus the 180 s window, in Unix seconds.
+    assert.equal(err.maxTime, Math.floor(SERVER_DATE / 1000) + 180);
+    assert.equal(err.maxTime, Number(tx.timeBounds?.maxTime));
+    assert.ok(JSON.parse(JSON.stringify(err)).maxTime === err.maxTime, "maxTime survives JSON logging");
+    await assert.rejects(
+      pi.cancelPayment(PAYMENT_ID),
+      (e: unknown) => e instanceof PiPaymentError && e.code === "payment_tx_present" && e.maxTime === err.maxTime
+    );
+    // Errors without a signed transaction have no maxTime.
+    const fresh = new PiNetwork(API_KEY, appWallet.secret());
+    override = (req) => (req.path === `/v2/payments/${PAYMENT_ID}` ? { status: 503, body: {} } : undefined);
+    await assert.rejects(
+      fresh.submitPayment(PAYMENT_ID),
+      (e: unknown) => e instanceof PiPaymentError && e.code === "unknown_error" && e.maxTime === undefined && !("maxTime" in e)
+    );
+  });
+
+  it("only the platform's cancel refusals settle an undecided cancel: other 4xx answers don't", async () => {
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+    const cancelWith = (reply: Reply | undefined) => {
+      override = (req) => (req.method === "POST" && req.path.endsWith("/cancel") ? reply : undefined);
+    };
+    const blocked = (err: unknown) => err instanceof PiPaymentError && err.code === "unknown_error";
+    cancelWith({ status: 503, body: { title: "Service Unavailable", status: 503 } });
+    await assert.rejects(pi.cancelPayment(PAYMENT_ID), blocked);
+    const notDecisions: Reply[] = [
+      { status: 401, body: { error: "unauthorized", error_message: "bad key" } },
+      { status: 403, body: { error: "access_denied", error_message: "proxy" } },
+      { status: 429, body: { error: "rate_limited", error_message: "slow down" } },
+      { status: 409, body: { error: "unknown_error", error_message: "?" } },
+    ];
+    for (const reply of notDecisions) {
+      cancelWith(reply);
+      await assert.rejects(pi.cancelPayment(PAYMENT_ID), (err: unknown) => err instanceof PiPaymentError);
+      cancelWith(undefined);
+      await assert.rejects(pi.submitPayment(PAYMENT_ID), blocked, `${reply.status} must not settle the earlier cancel`);
+    }
+    assert.equal(requests.filter((r) => r.method === "POST" && r.path === "/transactions").length, 0);
+    for (const code of ["payment_not_found", "forbidden", "already_completed", "cancelled_payment", "payment_tx_present"]) {
+      const fresh = new PiNetwork(API_KEY, appWallet.secret());
+      cancelWith({ status: 503, body: {} });
+      await assert.rejects(fresh.cancelPayment(PAYMENT_ID), blocked);
+      cancelWith({ status: code === "forbidden" ? 403 : code === "payment_not_found" ? 404 : 400, body: { error: code, error_message: "no" } });
+      await assert.rejects(fresh.cancelPayment(PAYMENT_ID), (err: unknown) => err instanceof PiPaymentError && err.code === code);
+      cancelWith(undefined);
+      requests = [];
+      // A terminal refusal (already completed or cancelled) settles it, and so does a refusal of a cancel sent after
+      // the undecided one: the payment is then refused or paid by what the platform says about it.
+      assert.equal(typeof (await fresh.submitPayment(PAYMENT_ID)), "string", code);
+    }
+  });
+
+  it("forgets a sent transaction and an undecided cancel a day after the validity window, not before", async (t) => {
+    submitReply = () => ({ status: 503, body: { title: "Service Unavailable", status: 503 } });
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+    const first = await pi.submitPayment(PAYMENT_ID).then(
+      () => assert.fail("expected an unknown outcome"),
+      (e: unknown) => e as PiPaymentError
+    );
+    const other = "payment-456";
+    override = (req) => (req.method === "POST" && req.path === `/v2/payments/${other}/cancel` ? { status: 503, body: {} } : undefined);
+    await assert.rejects(pi.cancelPayment(other), (e: unknown) => e instanceof PiPaymentError && e.code === "unknown_error");
+    override = null;
+    const now = { wall: Date.now.bind(Date), mono: performance.now.bind(performance) };
+    const past = pastWindow(); // measured before the clocks are moved
+    let shift = 0;
+    t.mock.method(Date, "now", () => now.wall() + shift);
+    t.mock.method(performance, "now", () => now.mono() + shift);
+    // Past the window, but within the day after it: still remembered.
+    shift = past + 22 * 3600_000;
+    await assert.rejects(
+      pi.submitPayment(PAYMENT_ID),
+      (e: unknown) => e instanceof PiPaymentError && e.code === "payment_already_has_linked_txid" && e.txid === first.txid
+    );
+    // A day after the window by both clocks: forgotten, as after a restart.
+    shift = past + 25 * 3600_000;
+    requests = [];
+    submitReply = () => ({
+      status: 200,
+      body: { hash: postedTransaction().hash().toString("hex"), successful: true, ledger: 7, result_xdr: paymentSuccessResultXdr() },
+    });
+    assert.equal(typeof (await pi.submitPayment(PAYMENT_ID)), "string");
+    // The undecided cancel of the other payment was forgotten too.
+    const memory = pi as unknown as { cancelsUnsettled: Map<string, unknown>; sentTransactions: Map<string, unknown> };
+    assert.equal(memory.cancelsUnsettled.has(other), false);
+    // The new transaction is remembered again.
+    assert.equal(memory.sentTransactions.has(PAYMENT_ID), true);
   });
 
   it("has messages for the Horizon transaction codes it can report", () => {
