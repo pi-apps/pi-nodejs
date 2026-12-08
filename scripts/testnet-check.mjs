@@ -21,6 +21,11 @@ async function a2u() {
     uid: need("PI_USER_UID"),
   });
   console.log("A2U created:", id);
+  // This script is for Testnet: a payment on another network is not submitted.
+  const created = await pi.getPayment(id);
+  if (created.network !== "Pi Testnet") {
+    throw new Error(`Payment ${id} is on "${created.network}", not "Pi Testnet": not submitting it`);
+  }
   const txid = await pi.submitPayment(id);
   console.log("A2U submitted, txid:", txid);
   const done = await pi.completePayment(id, txid);
@@ -38,12 +43,20 @@ async function processCall() {
 }
 
 const step = process.argv[2] ?? "all";
+if (!["a2u", "process", "all"].includes(step)) {
+  console.error(`Unknown step "${step}": use a2u, process or all`);
+  process.exit(2);
+}
 try {
+  // Every variable the chosen steps need is checked before anything is sent, so a missing one can't stop a run
+  // halfway (a rerun of "all" would pay out again).
+  if (step !== "process") ["PI_API_KEY", "PI_WALLET_SEED", "PI_USER_UID"].forEach(need);
+  if (step !== "a2u") ["PI_MERCHANT_SECRET", "PI_SUBSCRIPTION_SERVICE_ID"].forEach(need);
   if (step === "a2u" || step === "all") await a2u();
   if (step === "process" || step === "all") await processCall();
 } catch (e) {
   if (e instanceof PiSubscriptionError) {
-    console.error("PiSubscriptionError", e.code, e.txid ?? "", e.detail ?? "", e.firstAttempt ?? "");
+    console.error("PiSubscriptionError", e.code, e.txid ?? "", e.detail ?? "", e.firstAttempt ? JSON.stringify(e.firstAttempt) : "");
   } else {
     console.error(e);
   }
