@@ -5,8 +5,9 @@ import { readdirSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 
 const [major, minor] = process.versions.node.split(".").map(Number);
-if (major < 20 || (major === 20 && minor < 11)) {
-  console.error(`The tests need Node.js 20.11 or newer (this is ${process.versions.node}).`);
+// The package itself refuses to load below 22.12 (src/nodeVersion.ts).
+if (major < 22 || (major === 22 && minor < 12)) {
+  console.error(`The tests need Node.js 22.12 or newer (this is ${process.versions.node}).`);
   process.exit(1);
 }
 
