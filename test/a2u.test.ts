@@ -60,7 +60,7 @@ const paymentSuccessResultXdr = () =>
   }).toXDR("base64");
 
 type Request = { method: string; path: string; headers: http.IncomingHttpHeaders; body: string };
-type Reply = { status: number; body: unknown };
+type Reply = { status: number; body: unknown; delayMs?: number };
 
 // Moves both the wall clock and the monotonic clock forward.
 const warpClocks = (t: { mock: { method: (...args: any[]) => unknown } }, ms: number) => {
@@ -139,8 +139,10 @@ before(async () => {
       requests.push(request);
       const reply = route(request);
       if (reply.status === 0) return; // a request that is never answered
-      res.writeHead(reply.status, { "Content-Type": "application/json", Date: new Date(SERVER_DATE).toUTCString() });
-      res.end(JSON.stringify(reply.body));
+      setTimeout(() => {
+        res.writeHead(reply.status, { "Content-Type": "application/json", Date: new Date(SERVER_DATE).toUTCString() });
+        res.end(JSON.stringify(reply.body));
+      }, reply.delayMs ?? 0);
     });
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -1308,12 +1310,46 @@ describe("A2U submitPayment against a Horizon stub", () => {
     await assert.rejects(pi.cancelPayment(PAYMENT_ID), (err: unknown) => err instanceof PiPaymentError && err.code === "unknown_error");
     await assert.rejects(pi.submitPayment(PAYMENT_ID), (err: unknown) => err instanceof PiPaymentError && err.code === "unknown_error");
     assert.equal(posted(), 0);
-    // A platform answer with a reason settles it: the cancel was not applied.
+    // A platform refusal with a reason (4xx) settles it: the cancel was not applied. The stub still has the payment open.
     cancelWith({ status: 400, body: { error: "cancelled_payment", error_message: "no" } });
     await assert.rejects(pi.cancelPayment(PAYMENT_ID), (err: unknown) => err instanceof PiPaymentError && err.code === "cancelled_payment");
     cancelWith(undefined);
     assert.equal(typeof (await pi.submitPayment(PAYMENT_ID)), "string");
     assert.equal(posted(), 1);
+  });
+
+  it("a 5xx answer that names an error is not a decision, an unreadable 200 isn't either, a valid 200 is", async () => {
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+    const refused = (err: unknown) => err instanceof PiPaymentError && err.code === "unknown_error";
+    const reply = (r: Reply) => {
+      override = (req) => (req.method === "POST" && req.path.endsWith("/cancel") ? r : undefined);
+    };
+    for (const r of [{ status: 503, body: { error: "service_unavailable" } }, { status: 200, body: {} }]) {
+      reply(r);
+      await assert.rejects(pi.cancelPayment(PAYMENT_ID), (err: unknown) => err instanceof PiPaymentError);
+      await assert.rejects(pi.submitPayment(PAYMENT_ID), refused);
+    }
+    reply({ status: 200, body: payment() }); // a valid answer: the payment is still open, the cancel not applied
+    await pi.cancelPayment(PAYMENT_ID);
+    override = null;
+    assert.equal(typeof (await pi.submitPayment(PAYMENT_ID)), "string");
+  });
+
+  it("a cancel that times out after another one was confirmed doesn't block the payment", async () => {
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+    const cancelled = { ...payment(), status: { ...payment().status, cancelled: true } };
+    let n = 0;
+    override = (req) => {
+      if (!(req.method === "POST" && req.path.endsWith("/cancel"))) return undefined;
+      return ++n === 1 ? { status: 503, body: {}, delayMs: 100 } as Reply : { status: 200, body: cancelled };
+    };
+    const slow = pi.cancelPayment(PAYMENT_ID).catch(() => undefined);
+    await new Promise((r) => setTimeout(r, 20));
+    await pi.cancelPayment(PAYMENT_ID);
+    await slow;
+    override = null;
+    // The payment is open again on the platform stub; the instance must not refuse it for an old unanswered cancel.
+    assert.equal(typeof (await pi.submitPayment(PAYMENT_ID)), "string");
   });
 
   it("a confirmed cancel also settles an unanswered one", async () => {
