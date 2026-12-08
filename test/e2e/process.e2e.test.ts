@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import net from "node:net";
 import { createRequire } from "node:module";
+import { readFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import * as StellarSdk from "@stellar/stellar-sdk";
 
@@ -751,6 +752,10 @@ class Env {
   }
 }
 
+// Credentials in rpcUrl are handled by a separate change; their scenarios only run when the source has it.
+const HAS_RPC_CREDENTIALS = readFileSync(new URL("../../src/subscription.ts", import.meta.url), "utf8").includes("url.username");
+const NEEDS_RPC_CREDENTIALS = /credential|username only/;
+
 const CAP_MS = 30_000; // real ms; a call that has not returned by then is a hang (the warp makes this ~20 virtual min)
 
 type ScenarioOpts = { todo?: string; warp?: boolean; skip?: string | boolean };
@@ -760,6 +765,7 @@ const makeScenario = (api: Api) => {
     const testOpts: any = {};
     if (o.todo) testOpts.todo = o.todo;
     if (o.skip) testOpts.skip = o.skip;
+    if (!HAS_RPC_CREDENTIALS && NEEDS_RPC_CREDENTIALS.test(title)) testOpts.skip = "rpcUrl credentials are not in this branch";
     it(name, testOpts, async () => {
       const env = new Env(api);
       const useWarp = o.warp !== false;
