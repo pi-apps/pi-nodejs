@@ -1298,6 +1298,35 @@ describe("A2U submitPayment against a Horizon stub", () => {
     assert.equal(typeof (await new PiNetwork(API_KEY, appWallet.secret()).submitPayment(PAYMENT_ID)), "string");
   });
 
+  it("doesn't pay a payment whose cancel got no platform decision, until a cancel is settled", async () => {
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+    const cancelWith = (reply: Reply | undefined) => {
+      override = (req) => (req.method === "POST" && req.path.endsWith("/cancel") ? reply : undefined);
+    };
+    const posted = () => requests.filter((r) => r.method === "POST" && r.path === "/transactions").length;
+    cancelWith({ status: 503, body: { title: "Service Unavailable", status: 503 } });
+    await assert.rejects(pi.cancelPayment(PAYMENT_ID), (err: unknown) => err instanceof PiPaymentError && err.code === "unknown_error");
+    await assert.rejects(pi.submitPayment(PAYMENT_ID), (err: unknown) => err instanceof PiPaymentError && err.code === "unknown_error");
+    assert.equal(posted(), 0);
+    // A platform answer with a reason settles it: the cancel was not applied.
+    cancelWith({ status: 400, body: { error: "cancelled_payment", error_message: "no" } });
+    await assert.rejects(pi.cancelPayment(PAYMENT_ID), (err: unknown) => err instanceof PiPaymentError && err.code === "cancelled_payment");
+    cancelWith(undefined);
+    assert.equal(typeof (await pi.submitPayment(PAYMENT_ID)), "string");
+    assert.equal(posted(), 1);
+  });
+
+  it("a confirmed cancel also settles an unanswered one", async () => {
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+    const cancelled = { ...payment(), status: { ...payment().status, cancelled: true } };
+    override = (req) => (req.method === "POST" && req.path.endsWith("/cancel") ? { status: 503, body: {} } : undefined);
+    await assert.rejects(pi.cancelPayment(PAYMENT_ID), (err: unknown) => err instanceof PiPaymentError);
+    override = (req) => (req.method === "POST" && req.path.endsWith("/cancel") ? { status: 200, body: cancelled } : undefined);
+    assert.equal((await pi.cancelPayment(PAYMENT_ID)).status.cancelled, true);
+    override = null;
+    assert.equal(typeof (await pi.submitPayment(PAYMENT_ID)), "string");
+  });
+
   it("refuses an id that can't be URL-encoded, without a request", async () => {
     const pi = new PiNetwork(API_KEY, appWallet.secret());
     for (const call of [pi.submitPayment, pi.getPayment, pi.cancelPayment]) {

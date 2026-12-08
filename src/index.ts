@@ -243,6 +243,9 @@ export default class PiNetwork {
   // they don't protect across restarts or several server processes.
   private sentTransactions = new Map<string, { txid: string; transaction: StellarSdk.Transaction; validUntilMs: number; validUntilMono: number; maxTimeMs: number; network: NetworkPassphrase; confirmed: boolean }>();
   private cancelsInFlight = new Map<string, number>();
+  // Payments whose cancel request ended without a platform decision (timeout, dropped connection, unreadable
+  // answer): the platform may still cancel them, so this instance doesn't pay them until a cancel is settled.
+  private cancelsUnsettled = new Set<string>();
   private submissionsInFlight = new Map<string, Promise<string>>();
 
   public submitPayment = (paymentId: string): Promise<string> => {
@@ -272,6 +275,8 @@ export default class PiNetwork {
       }
       // A cancel is being asked of the platform: paying now could pay a payment that is being cancelled.
       if ((this.cancelsInFlight.get(paymentId) ?? 0) > 0) throw new PiPaymentError("cancelled_payment", { data: { paymentId } });
+      // An earlier cancel request got no answer: it may still be applied. Call cancelPayment again to settle it.
+      if (this.cancelsUnsettled.has(paymentId)) throw new PiPaymentError("unknown_error", { data: { paymentId } });
       // Always read the payment again: what it was when it was created, or when it was last read, may have changed
       // (cancelled, completed, linked to a transaction).
       const payment = await withDeadline(this.getPayment(paymentId), config.PI_BACKEND_HORIZON_TIMEOUT_MS);
@@ -432,6 +437,7 @@ export default class PiNetwork {
     // The hash held when the call started: another call may clear the guard meanwhile, and it is what the caller
     // needs to settle an unknown outcome.
     const heldTxid = this.sentTransactions.get(paymentId)?.txid;
+    let asked = false; // the cancel request was sent to the platform
     try {
       const path = paymentPath(paymentId);
       // A transaction that may still be included must not be cancelled under: while a call is sending it, or its
@@ -522,12 +528,14 @@ export default class PiNetwork {
       // While the platform is asked, a submitPayment for this payment is refused.
       this.cancelsInFlight.set(paymentId, (this.cancelsInFlight.get(paymentId) ?? 0) + 1);
       try {
+        asked = true;
         const response = await this.#api.post<PaymentDTO>(`${path}/cancel`);
         // An answer that can't be trusted: the hash this instance holds goes along, to settle the payment.
         const heldData = sent === undefined ? undefined : { paymentId, txid: sent.txid };
         if (!isPaymentAnswer(response.data, paymentId)) throw new PiPaymentError("unknown_error", { data: heldData });
         const state = paymentState(response.data);
         if (state === undefined) throw new PiPaymentError("unknown_error", { data: heldData });
+        this.cancelsUnsettled.delete(paymentId); // the platform decided
         // The guard is lifted only when the platform confirms the payment is cancelled.
         if (state.cancelled) this.sentTransactions.delete(paymentId);
         return response.data;
@@ -537,6 +545,9 @@ export default class PiNetwork {
         else this.cancelsInFlight.delete(paymentId);
       }
     } catch (err) {
+      const decided = isAxiosError<PiPaymentApiCancelError>(err) && typeof err.response?.data?.error === "string";
+      if (decided) this.cancelsUnsettled.delete(paymentId); // the platform answered with a reason
+      else if (asked && !(err instanceof PiPaymentError && err.code !== "unknown_error")) this.cancelsUnsettled.add(paymentId);
       if (err instanceof PiPaymentError) throw err;
       if (isAxiosError<PiPaymentApiCancelError>(err) && typeof err.response?.data?.error === "string") {
         throw new PiPaymentError(err.response.data.error, {
