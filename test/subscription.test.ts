@@ -443,6 +443,16 @@ describe("Subscription.process", () => {
       await rejectsWith(Subscription.process(merchant.secret(), 7, 0, 20, options), "account_not_found");
     });
 
+    it("refuses an account answer whose latestLedger isn't a ledger number, before signing anything", async () => {
+      for (const latestLedger of [0, -1, 100.5, 2 ** 32]) {
+        const calls = stubServer({ ledgerEntries: () => ({ ...accountEntries(), latestLedger }) });
+        await rejectsWith(Subscription.process(merchant.secret(), 7, 0, 20, options), "unexpected_response");
+        assert.equal(calls.simulated.length, 0, String(latestLedger));
+        assert.equal(calls.sent.length, 0, String(latestLedger));
+        mock.restoreAll();
+      }
+    });
+
     it("refuses an account entry that belongs to another account, before signing anything", async () => {
       const other = StellarSdk.Keypair.random();
       const reply = accountEntries();
@@ -753,6 +763,55 @@ describe("Subscription.process", () => {
       assert.equal(calls.sent.length, 1);
     });
 
+    it("polls again when the looked-up envelope is another transaction's, and accepts the sent one", async () => {
+      const other = new StellarSdk.TransactionBuilder(new StellarSdk.Account(merchant.publicKey(), "1"), {
+        fee: "100",
+        networkPassphrase: "Pi Testnet",
+        timebounds: { minTime: 0, maxTime: 0 },
+      })
+        .addOperation(StellarSdk.Operation.bumpSequence({ bumpTo: "2" }))
+        .build()
+        .toEnvelope()
+        .toXDR("base64");
+      let polls = 0;
+      const calls: ReturnType<typeof stubServer> = stubServer({
+        transaction: () => {
+          const envelopeXdr = ++polls === 1 ? other : calls.sent[0].toEnvelope().toXDR("base64");
+          return { ...rawSuccess(undefined, 100), envelopeXdr };
+        },
+      });
+      const result = await Subscription.process(merchant.secret(), 7, 0, 20, options);
+      assert.equal(result.txid, calls.sent[0].hash().toString("hex"));
+      assert.equal(calls.polled.length, 2);
+    });
+
+    it("accepts a fee-bump envelope whose inner transaction is the sent one", async () => {
+      const calls: ReturnType<typeof stubServer> = stubServer({
+        transaction: () => {
+          const bump = StellarSdk.TransactionBuilder.buildFeeBumpTransaction(
+            merchant,
+            "100000000",
+            calls.sent[0],
+            "Pi Testnet"
+          );
+          return { ...rawSuccess(undefined, 100), envelopeXdr: bump.toEnvelope().toXDR("base64") };
+        },
+      });
+      const result = await Subscription.process(merchant.secret(), 7, 0, 20, options);
+      assert.equal(result.txid, calls.sent[0].hash().toString("hex"));
+      assert.equal(calls.polled.length, 1);
+    });
+
+    it("refuses an account row keyed to another account", async () => {
+      const reply = accountEntries();
+      reply.entries[0].key = xdr.LedgerKey.account(
+        new xdr.LedgerKeyAccount({ accountId: StellarSdk.Keypair.random().xdrAccountId() })
+      ).toXDR("base64");
+      const calls = stubServer({ ledgerEntries: () => reply });
+      await rejectsWith(Subscription.process(merchant.secret(), 7, 0, 20, options), "unexpected_response");
+      assert.equal(calls.sent.length, 0);
+    });
+
     it("polls again when a successful lookup contains a failed transaction result", async () => {
       let polls = 0;
       const calls = stubServer({
@@ -951,6 +1010,65 @@ describe("Subscription.process", () => {
           assert.equal(sign.mock.callCount(), 0);
           assert.equal(calls.sent.length, 0);
         });
+      });
+
+      it("retries after a fee-bumped failure only when its inner result names the sent transaction", async () => {
+        for (const ours of [true, false]) {
+          // A result naming another transaction confirms nothing: polling goes on until the deadline.
+          const expire = expireAfterFirstPoll();
+          const calls: ReturnType<typeof stubServer> = stubServer({
+            transaction: () => (!ours && expire(), {
+              status: "FAILED",
+              ledger: 100,
+              resultXdr: transactionResultXdr(
+                xdr.TransactionResultResult.txFeeBumpInnerFailed(
+                  new xdr.InnerTransactionResultPair({
+                    transactionHash: ours ? calls.sent[calls.sent.length - 1].hash() : Buffer.alloc(32),
+                    result: new xdr.InnerTransactionResult({
+                      feeCharged: xdr.Int64.fromString("100"),
+                      result: xdr.InnerTransactionResultResult.txFailed([
+                        xdr.OperationResult.opInner(
+                          xdr.OperationResultTr.invokeHostFunction(xdr.InvokeHostFunctionResult.invokeHostFunctionTrapped())
+                        ),
+                      ]),
+                      ext: new xdr.InnerTransactionResultExt(0),
+                    }),
+                  })
+                )
+              ),
+            }),
+          });
+          await Subscription.process(merchant.secret(), 7, 0, 20, options).catch(() => undefined);
+          assert.equal(calls.sent.length > 1, ours, ours ? "retried" : "not retried");
+          mock.restoreAll();
+        }
+      });
+
+      it("doesn't take a failed fee-bump wrapping a successful inner result as a confirmed failure", async () => {
+        const expire = expireAfterFirstPoll();
+        const calls: ReturnType<typeof stubServer> = stubServer({
+          transaction: () => (
+            expire(),
+            {
+              status: "FAILED",
+              ledger: 100,
+              resultXdr: transactionResultXdr(
+                xdr.TransactionResultResult.txFeeBumpInnerFailed(
+                  new xdr.InnerTransactionResultPair({
+                    transactionHash: calls.sent[0].hash(),
+                    result: new xdr.InnerTransactionResult({
+                      feeCharged: xdr.Int64.fromString("100"),
+                      result: xdr.InnerTransactionResultResult.txSuccess([]),
+                      ext: new xdr.InnerTransactionResultExt(0),
+                    }),
+                  })
+                )
+              ),
+            }
+          ),
+        });
+        await rejectsWith(Subscription.process(merchant.secret(), 7, 0, 20, options), "transaction_not_confirmed");
+        assert.equal(calls.sent.length, 1);
       });
 
       it("doesn't retry an apparent failure with a missing or different transaction hash", async () => {

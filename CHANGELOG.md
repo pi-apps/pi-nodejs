@@ -28,6 +28,7 @@ Published under the npm `next` tag (`npm install pi-backend@next`). The default 
 ### Fixed
 
 - Requests to the Soroban RPC server made by `process` are aborted when they time out, so their connections are closed instead of being left reading a response that never ends.
+- `Subscription.process`: the retry also reads the inner result of a fee-bump around the sent transaction; a getTransaction reply whose envelope isn't the sent transaction is polled again, `latestLedger` must be a valid ledger number in getLedgerEntries answers, and each returned entry must be the one its key names.
 - The package's config file is found when the package is loaded as an ES module.
 - Dependencies are no longer bundled into the build, so the Stellar SDK's own `require()` calls keep working.
 

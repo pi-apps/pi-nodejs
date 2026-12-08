@@ -175,6 +175,11 @@ const loadAccount = async (
   if (!isObject(raw) || typeof raw.latestLedger !== "number") {
     throw new PiSubscriptionError("rpc_error", { data: { detail: "getLedgerEntries: no result" } });
   }
+  if (toLedger(raw.latestLedger) === undefined) {
+    throw new PiSubscriptionError("unexpected_response", {
+      data: { detail: `getLedgerEntries: latestLedger is not a ledger number: ${valueText(raw.latestLedger)}` },
+    });
+  }
   const entries = raw.entries ?? [];
   if (!Array.isArray(entries)) {
     throw new PiSubscriptionError("unexpected_response", {
@@ -184,6 +189,11 @@ const loadAccount = async (
   if (entries.length === 0) throw new PiSubscriptionError("account_not_found");
   let sequence: bigint;
   try {
+    // A row that names another key than the one asked for isn't this account's entry.
+    const rowKey = (entries[0] as { key?: unknown }).key;
+    if (typeof rowKey === "string" && rowKey !== "" && rowKey !== key.toXDR("base64")) {
+      throw new Error("the entry is for another key");
+    }
     const data = StellarSdk.xdr.LedgerEntryData.fromXDR((entries[0] as { xdr: string }).xdr, "base64");
     const entryAccount = StellarSdk.StrKey.encodeEd25519PublicKey(data.account().accountId().ed25519());
     // The entry must be the merchant's own account: its sequence number is what gets signed.
@@ -198,6 +208,33 @@ const loadAccount = async (
     });
   }
   return new StellarSdk.Account(publicKey, sequence.toString());
+};
+
+// Whether an entry's own identity is the one its key names, for the types the guard reads. Other types are only
+// compared by type.
+const entryMatchesKey = (key: StellarSdk.xdr.LedgerKey, data: StellarSdk.xdr.LedgerEntryData): boolean => {
+  const same = (a: { toXDR(): Buffer }, b: { toXDR(): Buffer }) => a.toXDR().equals(b.toXDR());
+  switch (key.switch().name) {
+    case "account":
+      return same(data.account().accountId(), key.account().accountId());
+    case "trustline":
+      return (
+        same(data.trustLine().accountId(), key.trustLine().accountId()) &&
+        same(data.trustLine().asset(), key.trustLine().asset())
+      );
+    case "contractData":
+      return (
+        same(data.contractData().contract(), key.contractData().contract()) &&
+        same(data.contractData().key(), key.contractData().key()) &&
+        data.contractData().durability().value === key.contractData().durability().value
+      );
+    case "contractCode":
+      return data.contractCode().hash().equals(key.contractCode().hash());
+    case "configSetting":
+      return data.configSetting().switch().value === key.configSetting().configSettingId().value;
+    default:
+      return true;
+  }
 };
 
 // The most keys one getLedgerEntries request may hold: the limit of the reference Soroban RPC server, which Pi's
@@ -227,6 +264,11 @@ const fetchLedgerEntries = async (
     if (!isObject(raw) || typeof raw.latestLedger !== "number") {
       throw new PiSubscriptionError("rpc_error", { data: { detail: "getLedgerEntries: no result" } });
     }
+    if (toLedger(raw.latestLedger) === undefined) {
+      throw new PiSubscriptionError("unexpected_response", {
+        data: { detail: `getLedgerEntries: latestLedger is not a ledger number: ${valueText(raw.latestLedger)}` },
+      });
+    }
     const list = raw.entries ?? [];
     const requested = new Set(chunk.map((key) => key.toXDR("base64")));
     try {
@@ -239,6 +281,7 @@ const fetchLedgerEntries = async (
         if (entries.has(id)) throw new Error("the same entry twice");
         const data = decodeXdr("entry xdr", item.xdr, (text) => StellarSdk.xdr.LedgerEntryData.fromXDR(text, "base64"));
         if (data.switch().value !== key.switch().value) throw new Error("an entry of another type than its key");
+        if (!entryMatchesKey(key, data)) throw new Error("an entry that isn't the one its key names");
         // The network counts a written entry as its whole LedgerEntry: the data, lastModifiedLedgerSeq and ext.
         const extSize =
           item.extXdr === undefined
@@ -387,16 +430,26 @@ const simulate = async (
 // What a TransactionResult says: its result code (e.g. "txBadSeq") and, when the transaction failed because its one
 // contract call failed, that call's result code (e.g. "invokeHostFunctionTrapped"). Each is undefined when it can't
 // be read.
-type TxResult = { code: string | undefined; invokeCode: string | undefined };
+type TxResult = { code: string | undefined; invokeCode: string | undefined; foreign?: boolean };
 
-const readTxResult = (resultXdr: unknown): TxResult => {
+const readTxResult = (resultXdr: unknown, txid?: string): TxResult => {
   let code: string | undefined;
   let invokeCode: string | undefined;
+  let foreign = false;
   if (typeof resultXdr !== "string") return { code, invokeCode };
   try {
     const result = StellarSdk.xdr.TransactionResult.fromXDR(resultXdr, "base64").result();
     code = result.switch().name;
-    const ops = code === "txFailed" ? result.results() : [];
+    // A fee-bump around the transaction carries the inner transaction's operation results.
+    // It must name the transaction asked about: another transaction's failure says nothing about this one.
+    const pair =
+      code === "txFeeBumpInnerFailed" || code === "txFeeBumpInnerSuccess" ? result.innerResultPair() : undefined;
+    const ownPair = pair === undefined || txid === undefined || pair.transactionHash().toString("hex") === txid;
+    const inner = pair !== undefined ? pair.result().result() : result;
+    // The inner result must say the same as the outer one (a failed fee-bump wraps a failed inner transaction).
+    const consistent = pair === undefined || (code === "txFeeBumpInnerSuccess") === (pair.result().result().switch().name === "txSuccess");
+    foreign = !ownPair || !consistent;
+    const ops = ownPair && inner.switch().name === "txFailed" ? inner.results() : [];
     const op = ops.length === 1 ? ops[0] : undefined;
     if (op?.switch().name === "opInner" && op.tr().switch().name === "invokeHostFunction") {
       invokeCode = op.tr().invokeHostFunctionResult().switch().name;
@@ -404,7 +457,7 @@ const readTxResult = (resultXdr: unknown): TxResult => {
   } catch {
     // Whatever was read before the failure stands.
   }
-  return { code, invokeCode };
+  return { code, invokeCode, foreign };
 };
 
 const isSuccessCode = (code: string | undefined): boolean => code === "txSuccess" || code === "txFeeBumpInnerSuccess";
@@ -494,7 +547,11 @@ type Outcome =
 // A getTransaction reply for txid as the outcome it confirms, or as unknown (with the reason) when it confirms none:
 // still pending, about another transaction, or contradicting itself. Throws unexpected_response when the
 // transaction succeeded but its result can't be read.
-const readLookup = (raw: Record<string, unknown>, txid: string): Outcome | { kind: "unknown"; detail: string } => {
+const readLookup = (
+  raw: Record<string, unknown>,
+  txid: string,
+  networkPassphrase: string
+): Outcome | { kind: "unknown"; detail: string } => {
   const unknown = (detail: string) => ({ kind: "unknown" as const, detail });
   if (raw.status !== "SUCCESS" && raw.status !== "FAILED") {
     return unknown(typeof raw.status === "string" ? raw.status : "getTransaction: invalid status");
@@ -502,7 +559,29 @@ const readLookup = (raw: Record<string, unknown>, txid: string): Outcome | { kin
   if (typeof raw.txHash !== "string" || raw.txHash.toLowerCase() !== txid) {
     return unknown("getTransaction: result hash did not match the requested transaction");
   }
-  const { code, invokeCode } = readTxResult(raw.resultXdr);
+  // An envelope in the reply must be this transaction's: it is hashed with the network passphrase.
+  let envelopeIsFeeBump: boolean | undefined;
+  if (raw.envelopeXdr !== undefined) {
+    let envelopeHash: string | undefined;
+    try {
+      if (typeof raw.envelopeXdr === "string") {
+        const envelope = StellarSdk.TransactionBuilder.fromXDR(raw.envelopeXdr, networkPassphrase);
+        // RPC resolves the inner hash of a fee-bump transaction to the fee-bump envelope: its inner transaction is ours.
+        envelopeIsFeeBump = "innerTransaction" in envelope;
+        const inner = "innerTransaction" in envelope ? envelope.innerTransaction : envelope;
+        envelopeHash = inner.hash().toString("hex");
+      }
+    } catch {
+      // Unreadable: treated like a mismatch below.
+    }
+    if (envelopeHash !== txid) return unknown("getTransaction: envelope did not match the requested transaction");
+  }
+  const { code, invokeCode, foreign } = readTxResult(raw.resultXdr, txid);
+  if (foreign) return unknown("getTransaction: the fee-bump result names another transaction");
+  // A fee-bump result belongs with a fee-bump envelope, and the other way round.
+  if (envelopeIsFeeBump !== undefined && typeof code === "string" && code.startsWith("txFeeBump") !== envelopeIsFeeBump) {
+    return unknown("getTransaction: the result and the envelope disagree about a fee-bump");
+  }
   if (raw.status === "SUCCESS") {
     // An unreadable result code is accepted: successResult still requires the result meta to hold a ProcessResult
     // return value, which only a successful contract call produces. A success never leads to a retry, so this
@@ -537,7 +616,8 @@ const readLookup = (raw: Record<string, unknown>, txid: string): Outcome | { kin
 const waitForTransaction = async (
   server: StellarSdk.rpc.Server,
   txid: string,
-  deadlineMs: number
+  deadlineMs: number,
+  networkPassphrase: string
 ): Promise<Outcome> => {
   let lastDetail: string | undefined;
   for (;;) {
@@ -550,7 +630,7 @@ const waitForTransaction = async (
       lastDetail = errorText(err);
     }
     if (isObject(raw)) {
-      const lookup = readLookup(raw, txid);
+      const lookup = readLookup(raw, txid, networkPassphrase);
       if (lookup.kind !== "unknown") return lookup;
       lastDetail = lookup.detail;
     } else if (raw !== undefined || lastDetail === undefined) {
@@ -854,7 +934,7 @@ async function processSubscriptions(
     // Poll past the transaction's validity window to give the RPC server time to ingest the result.
     // A lookup that still can't find the transaction leaves its outcome unknown.
     const maxTime = Number(prepared.timeBounds?.maxTime);
-    const outcome = await waitForTransaction(server, txid, (maxTime + 10) * 1000);
+    const outcome = await waitForTransaction(server, txid, (maxTime + 10) * 1000, networkPassphrase);
     return { txid, sequence: prepared.sequence, maxTime, outcome };
   };
 

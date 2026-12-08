@@ -775,6 +775,40 @@ describe("footprint guard", () => {
         ],
         [() => ({ latestLedger: 100, entries: "none" }), "unexpected_response"],
         [() => ({ entries: [] }), "rpc_error"],
+        [() => ({ latestLedger: 0, entries: [] }), "unexpected_response"],
+        [() => ({ latestLedger: 100.5, entries: [] }), "unexpected_response"],
+        // An entry of the right type that isn't the one its key names.
+        [
+          () => ({
+            latestLedger: 100,
+            entries: [{ key: accountKey(subscriber).toXDR("base64"), xdr: entryFor(accountKey(merchant)).toXDR("base64") }],
+          }),
+          "unexpected_response",
+        ],
+        [
+          () => ({
+            latestLedger: 100,
+            entries: [
+              {
+                key: dataKey("Service", 557).toXDR("base64"),
+                xdr: entryFor(dataKey("Service", 558)).toXDR("base64"),
+              },
+            ],
+          }),
+          "unexpected_response",
+        ],
+        [
+          () => ({
+            latestLedger: 100,
+            entries: [
+              {
+                key: dataKey("Service", 557).toXDR("base64"),
+                xdr: entryFor(dataKey("Service", 557, TOKEN)).toXDR("base64"),
+              },
+            ],
+          }),
+          "unexpected_response",
+        ],
       ] as const) {
         const base = ledger();
         const calls = stubServer({
