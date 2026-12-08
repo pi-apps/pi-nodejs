@@ -24,6 +24,9 @@ export interface ProcessOptions {
   timeoutSecs?: number;
   // Whether to retry once when the contract call fails on chain in a way a fresh simulation can fix. Default true.
   retry?: boolean;
+  // Whether to prepare the transaction for charges the simulation counted as failed but the network may allow
+  // (it reads extra ledger entries and widens the footprint, resources and fee). Default true.
+  footprintGuard?: boolean;
 }
 
 export interface ProcessSubmitResult {

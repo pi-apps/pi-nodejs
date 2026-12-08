@@ -111,6 +111,15 @@ export const planWidening = (
   costs: NetworkCosts,
   failedCharges: number
 ): Widening | null => {
+  // Settings an RPC server reports must make sense before they are used to size and price a transaction.
+  const U32_MAX_VALUE = BigInt(4294967295);
+  if (
+    costs.feeWriteEntry < BigInt(0) ||
+    costs.feeWrite1Kb < BigInt(0) ||
+    costs.feeRatePerInstructionsIncrement < BigInt(0)
+  ) {
+    return null;
+  }
   const promote = candidates.filter((key) => entries.has(keyId(key)));
   if (promote.length === 0) return null;
   const promotedIds = new Set(promote.map(keyId));
@@ -123,6 +132,8 @@ export const planWidening = (
   const writeBytes = BigInt(resources.writeBytes()) + BigInt(addedWriteBytes);
   const writeEntries = BigInt(data.getReadWrite().length + promote.length);
   if (
+    instructions > U32_MAX_VALUE ||
+    writeBytes > U32_MAX_VALUE ||
     instructions > costs.txMaxInstructions ||
     writeBytes > costs.txMaxWriteBytes ||
     writeEntries > costs.txMaxWriteEntries

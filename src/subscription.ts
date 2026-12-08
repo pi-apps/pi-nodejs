@@ -107,23 +107,28 @@ const errorText = (err: unknown): string => {
 
 // txid is set once the transaction has been sent, so an unreadable result still says which transaction it was.
 const toProcessResult = (value: StellarSdk.xdr.ScVal, txid?: string): ProcessResult => {
-  let native: Record<string, unknown> | null;
-  try {
-    native = StellarSdk.scValToNative(value) as Record<string, unknown> | null;
-  } catch (err) {
-    throw new PiSubscriptionError("unexpected_response", { data: { txid, detail: errorText(err) } });
+  const unreadable = (detail: string) => new PiSubscriptionError("unexpected_response", { data: { txid, detail } });
+  const fields = ["charged", "failed", "skipped", "total"] as const;
+  // Read the raw map: each count must be the one u32 value of its own symbol key. (Converting to a JavaScript object
+  // first would hide another encoding, or a duplicate key, behind the last value.)
+  if (value.switch().name !== "scvMap") throw unreadable("The contract did not return a ProcessResult.");
+  const counts = new Map<string, number>();
+  for (const entry of value.map() ?? []) {
+    if (entry.key().switch().name !== "scvSymbol") throw unreadable("The contract did not return a ProcessResult.");
+    const name = entry.key().sym().toString();
+    if (!(fields as readonly string[]).includes(name)) continue;
+    if (counts.has(name)) throw unreadable("The contract returned a ProcessResult with a repeated field.");
+    if (entry.val().switch().name !== "scvU32") {
+      throw unreadable("The contract returned a ProcessResult with counts that are not u32.");
+    }
+    counts.set(name, entry.val().u32());
   }
-  const keys = ["charged", "failed", "skipped", "total"];
-  if (!native || typeof native !== "object" || !keys.every((key) => typeof native[key] === "number")) {
-    throw new PiSubscriptionError("unexpected_response", {
-      data: { txid, detail: "The contract did not return a ProcessResult." },
-    });
-  }
+  if (!fields.every((name) => counts.has(name))) throw unreadable("The contract did not return a ProcessResult.");
   return {
-    charged: native.charged as number,
-    failed: native.failed as number,
-    skipped: native.skipped as number,
-    total: native.total as number,
+    charged: counts.get("charged") as number,
+    failed: counts.get("failed") as number,
+    skipped: counts.get("skipped") as number,
+    total: counts.get("total") as number,
   };
 };
 
@@ -180,6 +185,9 @@ const loadAccount = async (
   let sequence: bigint;
   try {
     const data = StellarSdk.xdr.LedgerEntryData.fromXDR((entries[0] as { xdr: string }).xdr, "base64");
+    const entryAccount = StellarSdk.StrKey.encodeEd25519PublicKey(data.account().accountId().ed25519());
+    // The entry must be the merchant's own account: its sequence number is what gets signed.
+    if (entryAccount !== publicKey) throw new Error("the entry is for another account");
     sequence = BigInt(data.account().seqNum().toString());
   } catch (err) {
     throw new PiSubscriptionError("unexpected_response", { data: { detail: `Account entry: ${errorText(err)}` } });
@@ -201,10 +209,14 @@ const MAX_LEDGER_KEYS_PER_REQUEST = 200;
 // request), returned once, readable, and of its key's type.
 const fetchLedgerEntries = async (
   server: StellarSdk.rpc.Server,
-  keys: StellarSdk.xdr.LedgerKey[]
+  keys: StellarSdk.xdr.LedgerKey[],
+  // The end of the transaction's validity window (seconds): no further request is made once it has passed.
+  maxTime?: number
 ): Promise<Map<string, FetchedEntry>> => {
   const entries = new Map<string, FetchedEntry>();
   for (let start = 0; start < keys.length; start += MAX_LEDGER_KEYS_PER_REQUEST) {
+    if (maxTime !== undefined && windowLeftSecs(maxTime) <= 0)
+      throw new PiSubscriptionError("rpc_error", { data: { detail: WINDOW_ENDED_DETAIL } });
     const chunk = keys.slice(start, start + MAX_LEDGER_KEYS_PER_REQUEST);
     let raw: unknown;
     try {
@@ -561,6 +573,7 @@ type RetryBasis = { afterSequence: string; afterLedger: number; maxTime: number;
 class RetryWindowClosed extends Error {}
 
 const windowLeftSecs = (maxTime: number) => maxTime - Date.now() / 1000;
+const WINDOW_ENDED_DETAIL = "The transaction's validity window ended before it could be sent. Nothing was sent.";
 
 // An error after a retry, with the first attempt added: it was included and its fee was paid, so the caller must
 // learn about it whatever happened next. It goes in firstAttempt and the message; detail keeps its exact value
@@ -641,17 +654,28 @@ async function processSubscriptions(
   const limitValue = toU32(limit, "invalid_limit");
   // From JavaScript, a mode passed as the 5th argument ("simulate") would otherwise be ignored and submit.
   if (!isObject(options)) throw new PiSubscriptionError("invalid_options");
-  const {
-    mode = "submit",
-    retry: retryEnabled = true,
-    timeoutSecs = DEFAULT_TIMEOUT_SECS,
-    rpcUrl: rpcUrlInput = DEFAULT_RPC_URL,
-    networkPassphrase = DEFAULT_NETWORK_PASSPHRASE,
-    contractAddress = DEFAULT_CONTRACT_ADDRESS,
-  } = options;
+  let mode, retryEnabled, footprintGuardEnabled, timeoutSecs, rpcUrlInput, networkPassphrase, contractAddress;
+  try {
+    // Read once, inherited and getter-provided values included.
+    ({
+      mode = "submit",
+      retry: retryEnabled = true,
+      footprintGuard: footprintGuardEnabled = true,
+      timeoutSecs = DEFAULT_TIMEOUT_SECS,
+      rpcUrl: rpcUrlInput = DEFAULT_RPC_URL,
+      networkPassphrase = DEFAULT_NETWORK_PASSPHRASE,
+      contractAddress = DEFAULT_CONTRACT_ADDRESS,
+    } = options);
+  } catch {
+    // A getter or proxy that throws.
+    throw new PiSubscriptionError("invalid_options");
+  }
   if (mode !== "simulate" && mode !== "submit") throw new PiSubscriptionError("invalid_mode");
   if (typeof retryEnabled !== "boolean") {
     throw new PiSubscriptionError("invalid_options", { data: { detail: "retry must be true or false" } });
+  }
+  if (typeof footprintGuardEnabled !== "boolean") {
+    throw new PiSubscriptionError("invalid_options", { data: { detail: "footprintGuard must be true or false" } });
   }
   // Bounded so the transaction's time bounds (u64) can't wrap around.
   if (typeof timeoutSecs !== "number" || !Number.isInteger(timeoutSecs) || timeoutSecs <= 0 || timeoutSecs > U32_MAX) {
@@ -669,6 +693,9 @@ async function processSubscriptions(
 
   const keypair = StellarSdk.Keypair.fromSecret(merchantSecret);
   const server = new StellarSdk.rpc.Server(rpcUrl.href, { allowHttp: rpcUrl.protocol === "http:" });
+  // A request that reaches the timeout is aborted, so its connection is closed and its body no longer read.
+  // (withTimeout only stops waiting for it.)
+  server.httpClient.defaults.timeout = REQUEST_TIMEOUT_MS;
   const operation = new StellarSdk.Contract(contractAddress).call(
     "process",
     new StellarSdk.Address(keypair.publicKey()).toScVal(),
@@ -749,14 +776,15 @@ async function processSubscriptions(
 
   // The footprint guard (see footprintGuard.ts): plans the widening of a simulated transaction for failedCharges
   // charges that the network may allow, or returns null when there is nothing to widen or it wouldn't fit.
-  const planGuard = async (data: StellarSdk.SorobanDataBuilder, failedCharges: number) => {
+  const planGuard = async (data: StellarSdk.SorobanDataBuilder, failedCharges: number, maxTime: number) => {
     const candidates = keysToPromote(data);
     if (candidates.length === 0 || networkCosts === null) return null;
     const entries = await fetchLedgerEntries(
       server,
       networkCosts === undefined
         ? [...candidates, ...data.getReadWrite(), ...NETWORK_COST_KEYS]
-        : [...candidates, ...data.getReadWrite()]
+        : [...candidates, ...data.getReadWrite()],
+      maxTime
     );
     if (networkCosts === undefined) {
       try {
@@ -779,8 +807,23 @@ async function processSubscriptions(
     // A charge the simulation counted as failed may go through on chain, and a retry after an access outside the
     // footprint may meet changed state: prepare the transaction so such a charge can be written. The added
     // resources' fee goes in before the margin. If the widened fee can't be carried, it is sent as simulated.
-    if (result.failed > 0 || retry?.footprintError) {
-      const widening = await planGuard(simulation.response.transactionData, result.failed);
+    if (footprintGuardEnabled && (result.failed > 0 || retry?.footprintError)) {
+      let widening: Awaited<ReturnType<typeof planGuard>> = null;
+      try {
+        widening = await planGuard(
+          simulation.response.transactionData,
+          result.failed,
+          Number(transaction.timeBounds?.maxTime)
+        );
+      } catch (err) {
+        // On the first attempt a failed preparation must not stop the batch: send it as simulated, as without the
+        // guard. A retry has a first transaction behind it, so there the failure is reported.
+        // A retry's window can run out while the guard reads: report it like the other retry that wasn't sent.
+        if (retry && err instanceof PiSubscriptionError && err.detail === WINDOW_ENDED_DETAIL) {
+          throw new RetryWindowClosed();
+        }
+        if (retry || !(err instanceof PiSubscriptionError)) throw err;
+      }
       if (
         widening &&
         BigInt(INCLUSION_FEE) + resourceFeeFor(minResourceFee + widening.addedFee, feeMarginPercent) <= U32_MAX_BIGINT
@@ -791,7 +834,8 @@ async function processSubscriptions(
     }
     const resourceFee = resourceFeeFor(minResourceFee, feeMarginPercent);
     const fee = BigInt(INCLUSION_FEE) + resourceFee;
-    if (fee > U32_MAX_BIGINT) throw new PiSubscriptionError("fee_too_high", { data: { detail: `${fee} stroops` } });
+    if (fee > U32_MAX_BIGINT)
+      throw new PiSubscriptionError("fee_too_high", { data: { detail: `${String(fee).slice(0, 40)} stroops` } });
     simulation.response.transactionData.setResourceFee(resourceFee);
     const prepared = StellarSdk.rpc.assembleTransaction(transaction, simulation.response).build();
     prepared.sign(keypair);
@@ -799,6 +843,13 @@ async function processSubscriptions(
 
     // The wait for the RPC server and the requests above take time: send a retry only if it still has time to land.
     if (retry && windowLeftSecs(retry.maxTime) < MIN_RETRY_WINDOW_SECS) throw new RetryWindowClosed();
+    // The first attempt's validity window can run out while the requests above are slow. A transaction sent after
+    // its maxTime is refused (txTooLate), so say so now: nothing was sent and the batch can be run again.
+    if (!retry && windowLeftSecs(Number(prepared.timeBounds?.maxTime)) <= 0) {
+      throw new PiSubscriptionError("rpc_error", {
+        data: { detail: WINDOW_ENDED_DETAIL },
+      });
+    }
     await send(server, prepared, txid);
     // Poll past the transaction's validity window to give the RPC server time to ingest the result.
     // A lookup that still can't find the transaction leaves its outcome unknown.

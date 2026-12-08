@@ -617,6 +617,33 @@ describe("footprint guard", () => {
       assert.equal(calls.ledgerRequests.length, 1);
     });
 
+    it("sends as simulated, reading nothing extra, with footprintGuard: false", async () => {
+      const calls = stubServer({ simulate: () => rawSimulation(1) });
+      await Subscription.process(merchant.secret(), 7, 0, 20, { ...options, footprintGuard: false });
+      assert.equal(calls.ledgerRequests.length, 1, "only the account");
+      assert.equal(sorobanData(calls.sent[0]).toXDR("base64"), asSimulated(60000));
+    });
+
+    it("refuses a footprintGuard that isn't a boolean", async () => {
+      const err = await rejectsWith(
+        Subscription.process(merchant.secret(), 7, 0, 20, { ...options, footprintGuard: "no" as unknown as boolean }),
+        "invalid_options"
+      );
+      assert.match(String(err.detail), /footprintGuard/);
+    });
+
+    for (const [name, costs] of [
+      ["a negative write fee", { ...COSTS, feeWriteEntry: -1 }],
+      ["a negative per-KB fee", { ...COSTS, feeWrite1Kb: -1 }],
+    ] as const) {
+      it(`sends as simulated, never throwing, when the network settings hold ${name}`, async () => {
+        const calls = stubServer({ simulate: () => rawSimulation(1), entries: ledger({ costs: costEntries(costs as Costs) }) });
+        await Subscription.process(merchant.secret(), 7, 0, 20, options);
+        assert.equal(calls.sent.length, 1);
+        assert.equal(sorobanData(calls.sent[0]).toXDR("base64"), asSimulated(60000));
+      });
+    }
+
     it("sends as simulated when the widened transaction would exceed a network limit", async () => {
       const calls = stubServer({
         simulate: () => rawSimulation(1),
@@ -665,7 +692,27 @@ describe("footprint guard", () => {
         assert.deepEqual(ids(footprint.readOnly()), ids([instanceKey(), codeKey()]));
       });
 
-      it("rejects an entry returned twice across the split requests", async () => {
+      it("stops reading entries once the validity window has ended", async () => {
+        const base = ledger();
+        const realNow = Date.now;
+        let guardRequests = 0;
+        const calls = stubServer({
+          simulate: simulateMany,
+          entries: (keys) => {
+            if (keys.length > 1 && ++guardRequests === 1) mock.method(Date, "now", () => realNow() + 101_000);
+            return base(keys);
+          },
+        });
+        const err = await rejectsWith(
+          Subscription.process(merchant.secret(), 7, 0, 20, { ...options, timeoutSecs: 100 }),
+          "rpc_error"
+        );
+        assert.match(String(err.detail), /validity window ended/);
+        assert.equal(guardRequests, 1, "no second chunk was requested");
+        assert.equal(calls.sent.length, 0);
+      });
+
+      it("sends as simulated when an entry is returned twice across the split requests", async () => {
         const base = ledger();
         const repeated = manyRo()[0];
         let entriesRequests = 0;
@@ -679,12 +726,10 @@ describe("footprint guard", () => {
             return reply;
           },
         });
-        const err = await rejectsWith(
-          Subscription.process(merchant.secret(), 7, 0, 20, options),
-          "unexpected_response"
-        );
-        assert.match(String(err.detail), /^getLedgerEntries: /);
-        assert.equal(calls.sent.length, 0);
+        // The guard can't be trusted, so the first attempt goes out as simulated rather than failing the batch.
+        await Subscription.process(merchant.secret(), 7, 0, 20, options);
+        assert.equal(calls.sent.length, 1);
+        assert.equal(sorobanData(calls.sent[0]).resources().footprint().readWrite().length, manyRw().length);
       });
     });
 
@@ -705,7 +750,7 @@ describe("footprint guard", () => {
       assert.equal(sorobanData(calls.sent[0]).resources().writeBytes(), SIM_WRITE_BYTES);
     });
 
-    it("reports a failed entries request as rpc_error and a reply with an unrequested entry as unexpected_response, before signing", async () => {
+    it("sends as simulated when the entries request fails or its reply is unusable", async () => {
       for (const [reply, code] of [
         [() => Promise.reject(new Error("socket hang up")), "rpc_error"],
         [
@@ -736,22 +781,22 @@ describe("footprint guard", () => {
           simulate: () => rawSimulation(1),
           entries: (keys) => (keys.length === 1 ? base(keys) : (reply as () => unknown)()),
         });
-        const err = await rejectsWith(Subscription.process(merchant.secret(), 7, 0, 20, options), code);
-        assert.match(String(err.detail), /^getLedgerEntries: /);
-        assert.equal(calls.sent.length, 0, code);
+        await Subscription.process(merchant.secret(), 7, 0, 20, options);
+        assert.equal(calls.sent.length, 1, code);
+        assert.equal(sorobanData(calls.sent[0]).toXDR("base64"), asSimulated(60000), code);
         mock.restoreAll();
       }
     });
 
-    it("reports a ConfigSetting entry of the wrong kind as unexpected_response, before signing", async () => {
+    it("sends as simulated when a ConfigSetting entry is of the wrong kind", async () => {
       const swapped = costEntries();
       const calls = stubServer({
         simulate: () => rawSimulation(1),
         entries: ledger({ costs: [swapped[1], swapped[0], swapped[2]] }),
       });
-      const err = await rejectsWith(Subscription.process(merchant.secret(), 7, 0, 20, options), "unexpected_response");
-      assert.match(String(err.detail), /^Network settings: /);
-      assert.equal(calls.sent.length, 0);
+      await Subscription.process(merchant.secret(), 7, 0, 20, options);
+      assert.equal(calls.sent.length, 1);
+      assert.equal(sorobanData(calls.sent[0]).toXDR("base64"), asSimulated(60000));
     });
 
     describe("the retry", () => {

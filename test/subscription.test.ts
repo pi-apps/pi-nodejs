@@ -353,6 +353,84 @@ describe("Subscription.process", () => {
     assert.equal(calls.simulated.length, 1);
   });
 
+  it("refuses a result with a negative count", async () => {
+    const negative = StellarSdk.nativeToScVal(
+      { charged: -3, failed: 1, skipped: 3, total: 6 },
+      {
+        type: {
+          charged: ["symbol", "i32"],
+          failed: ["symbol", "u32"],
+          skipped: ["symbol", "u32"],
+          total: ["symbol", "u32"],
+        },
+      }
+    );
+    stubServer({ simulate: () => rawSimulation(negative) });
+    const err = await rejectsWith(
+      Subscription.process(merchant.secret(), 7, 0, 20, { ...options, mode: "simulate" }),
+      "unexpected_response"
+    );
+    assert.match(String(err.detail), /not u32/);
+  });
+
+  it("refuses a result whose counts are not encoded as u32", async () => {
+    const asI32 = StellarSdk.nativeToScVal(RESULT, {
+      type: {
+        charged: ["symbol", "i32"],
+        failed: ["symbol", "i32"],
+        skipped: ["symbol", "i32"],
+        total: ["symbol", "i32"],
+      },
+    });
+    stubServer({ simulate: () => rawSimulation(asI32) });
+    const err = await rejectsWith(
+      Subscription.process(merchant.secret(), 7, 0, 20, { ...options, mode: "simulate" }),
+      "unexpected_response"
+    );
+    assert.match(String(err.detail), /not u32/);
+  });
+
+  it("refuses a result map with a repeated or non-symbol field", async () => {
+    const entry = (key: StellarSdk.xdr.ScVal, n: number) => new xdr.ScMapEntry({ key, val: xdr.ScVal.scvU32(n) });
+    const sym = (name: string) => xdr.ScVal.scvSymbol(name);
+    const base = [entry(sym("charged"), 2), entry(sym("failed"), 1), entry(sym("skipped"), 3), entry(sym("total"), 6)];
+    for (const entries of [
+      [...base, entry(sym("charged"), 9)],
+      [...base, entry(xdr.ScVal.scvString("charged"), 9)],
+      base.slice(1),
+    ]) {
+      stubServer({ simulate: () => rawSimulation(xdr.ScVal.scvMap(entries)) });
+      await rejectsWith(
+        Subscription.process(merchant.secret(), 7, 0, 20, { ...options, mode: "simulate" }),
+        "unexpected_response"
+      );
+      mock.restoreAll();
+    }
+  });
+
+  it("reports options whose getter throws as invalid_options, without the getter's text", async () => {
+    const hostile = {
+      get mode(): string {
+        throw new Error("secret-text");
+      },
+    };
+    stubServer();
+    const err = await rejectsWith(
+      Subscription.process(merchant.secret(), 7, 0, 20, hostile as never),
+      "invalid_options"
+    );
+    assert.doesNotMatch(String(err.message) + String(err.detail), /secret-text/);
+  });
+
+  it("reads options inherited from a prototype, so a simulate request never submits", async () => {
+    const calls = stubServer();
+    const inherited = Object.create({ mode: "simulate" });
+    Object.assign(inherited, options);
+    const result = await Subscription.process(merchant.secret(), 7, 0, 20, inherited);
+    assert.ok(!("txid" in result));
+    assert.equal(calls.sent.length, 0);
+  });
+
   it("uses the submit defaults when options are omitted", async () => {
     const calls = stubServer();
     const result = await Subscription.process(merchant.secret(), 7, 0, 20);
@@ -363,6 +441,17 @@ describe("Subscription.process", () => {
     it("reports an account the RPC server doesn't have as account_not_found", async () => {
       stubServer({ ledgerEntries: () => ({ latestLedger: 100, entries: [] }) });
       await rejectsWith(Subscription.process(merchant.secret(), 7, 0, 20, options), "account_not_found");
+    });
+
+    it("refuses an account entry that belongs to another account, before signing anything", async () => {
+      const other = StellarSdk.Keypair.random();
+      const reply = accountEntries();
+      const entry = xdr.LedgerEntryData.fromXDR(reply.entries[0].xdr, "base64");
+      entry.account().accountId(other.xdrAccountId());
+      reply.entries[0].xdr = entry.toXDR("base64");
+      const calls = stubServer({ ledgerEntries: () => reply });
+      await rejectsWith(Subscription.process(merchant.secret(), 7, 0, 20, options), "unexpected_response");
+      assert.equal(calls.sent.length, 0);
     });
 
     it("keeps the message of a JSON-RPC error, which the Stellar SDK throws as a plain object", async () => {
@@ -840,7 +929,10 @@ describe("Subscription.process", () => {
             transaction: () => failedCall("invokeHostFunctionTrapped"),
           });
           let sign = mock.method(StellarSdk.Transaction.prototype, "sign");
-          const err = await rejectsWith(Subscription.process(merchant.secret(), 7, 0, 20, options), "unexpected_response");
+          const err = await rejectsWith(
+            Subscription.process(merchant.secret(), 7, 0, 20, options),
+            "unexpected_response"
+          );
           assert.match(err.detail ?? "", /did not return a ProcessResult/);
           assert.equal(sign.mock.callCount(), 1);
           assert.equal(calls.sent.length, 1);
@@ -1173,6 +1265,24 @@ describe("Subscription.process", () => {
         assert.equal(err.detail, "txFailed: invokeHostFunctionTrapped");
         assert.equal(err.firstAttempt, undefined);
         assert.equal(err.message, "The transaction failed on chain.");
+      });
+
+      it("doesn't send the first transaction after its validity window has ended", async () => {
+        const realNow = Date.now;
+        const calls = stubServer({
+          simulate: () => {
+            // The simulation ends after the 100 s validity window.
+            mock.method(Date, "now", () => realNow() + 101_000);
+            return rawSimulation();
+          },
+        });
+        const err = await rejectsWith(
+          Subscription.process(merchant.secret(), 7, 0, 20, { ...options, timeoutSecs: 100 }),
+          "rpc_error"
+        );
+        assert.match(String(err.detail), /validity window ended/);
+        assert.equal(err.txid, undefined);
+        assert.equal(calls.sent.length, 0);
       });
 
       it("is retried only once, and the error names both attempts", async () => {
