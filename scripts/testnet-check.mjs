@@ -4,6 +4,7 @@
 //   PI_MERCHANT_SECRET=... PI_SUBSCRIPTION_SERVICE_ID=... node scripts/testnet-check.mjs [a2u|process|all]
 // `process` sends a real transaction only when PI_PROCESS_SUBMIT=1; otherwise it previews (simulate).
 // Don't run the two steps at the same moment from the same wallet (see README).
+import * as StellarSdk from "@stellar/stellar-sdk";
 import PiNetwork, { SmartContract, PiSubscriptionError } from "../dist/index.js";
 
 const need = (name) => {
@@ -24,6 +25,8 @@ async function a2u() {
   // This script is for Testnet: a payment on another network is not submitted.
   const created = await pi.getPayment(id);
   if (created.network !== "Pi Testnet") {
+    // Don't leave an open payment behind: it would block the app's next A2U payment.
+    await pi.cancelPayment(id).catch((e) => console.error("Could not cancel it:", e?.code ?? e));
     throw new Error(`Payment ${id} is on "${created.network}", not "Pi Testnet": not submitting it`);
   }
   const txid = await pi.submitPayment(id);
@@ -51,7 +54,13 @@ try {
   // Every variable the chosen steps need is checked before anything is sent, so a missing one can't stop a run
   // halfway (a rerun of "all" would pay out again).
   if (step !== "process") ["PI_API_KEY", "PI_WALLET_SEED", "PI_USER_UID"].forEach(need);
-  if (step !== "a2u") ["PI_MERCHANT_SECRET", "PI_SUBSCRIPTION_SERVICE_ID"].forEach(need);
+  if (step !== "a2u") {
+    ["PI_MERCHANT_SECRET", "PI_SUBSCRIPTION_SERVICE_ID"].forEach(need);
+    StellarSdk.Keypair.fromSecret(need("PI_MERCHANT_SECRET")); // throws on a malformed secret
+    if (!/^\d+$/.test(need("PI_SUBSCRIPTION_SERVICE_ID"))) throw new Error("PI_SUBSCRIPTION_SERVICE_ID must be a number");
+    if (!/^\d+$/.test(process.env.PI_PROCESS_LIMIT ?? "20")) throw new Error("PI_PROCESS_LIMIT must be a whole number");
+  }
+  if (step !== "process" && !(Number(process.env.PI_A2U_AMOUNT ?? "0.1") > 0)) throw new Error("PI_A2U_AMOUNT must be a positive number");
   if (step === "a2u" || step === "all") await a2u();
   if (step === "process" || step === "all") await processCall();
 } catch (e) {
