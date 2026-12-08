@@ -1264,7 +1264,7 @@ describe("A2U submitPayment against a Horizon stub", () => {
         : undefined;
     await assert.rejects(
       pi.cancelPayment(PAYMENT_ID),
-      (err: unknown) => err instanceof PiPaymentError && err.code === "already_completed" && err.txid === undefined
+      (err: unknown) => err instanceof PiPaymentError && err.code === "already_completed" && err.txid === undefined && err.payment === undefined
     );
     override = (req) =>
       req.method === "POST" && req.path.endsWith("/cancel")
@@ -1276,6 +1276,28 @@ describe("A2U submitPayment against a Horizon stub", () => {
     );
   });
 
+  it("signs on sequence 0 and refuses a negative sequence before signing", async () => {
+    const account = (sequence: string) => ({
+      status: 200,
+      body: {
+        id: appWallet.publicKey(), account_id: appWallet.publicKey(), sequence, subentry_count: 0,
+        balances: [{ asset_type: "native", balance: "100.0000000" }],
+        signers: [{ key: appWallet.publicKey(), weight: 1, type: "ed25519_public_key" }],
+        thresholds: { low_threshold: 0, med_threshold: 0, high_threshold: 0 },
+        flags: { auth_required: false, auth_revocable: false, auth_immutable: false, auth_clawback_enabled: false },
+        data: {}, _links: {},
+      },
+    });
+    override = (req) => (req.path === `/accounts/${appWallet.publicKey()}` ? account("-5") : undefined);
+    await assert.rejects(
+      new PiNetwork(API_KEY, appWallet.secret()).submitPayment(PAYMENT_ID),
+      (err: unknown) => err instanceof PiPaymentError && err.code === "unknown_error" && err.txid === undefined
+    );
+    assert.equal(requests.filter((r) => r.method === "POST" && r.path === "/transactions").length, 0);
+    override = (req) => (req.path === `/accounts/${appWallet.publicKey()}` ? account("0") : undefined);
+    assert.equal(typeof (await new PiNetwork(API_KEY, appWallet.secret()).submitPayment(PAYMENT_ID)), "string");
+  });
+
   it("refuses an id that can't be URL-encoded, without a request", async () => {
     const pi = new PiNetwork(API_KEY, appWallet.secret());
     for (const call of [pi.submitPayment, pi.getPayment, pi.cancelPayment]) {
@@ -1285,7 +1307,7 @@ describe("A2U submitPayment against a Horizon stub", () => {
   });
 
   it("has messages for the Horizon transaction codes it can report", () => {
-    for (const code of ["tx_no_source_account", "tx_bad_minseq_age_or_gap", "tx_not_supported", "tx_bad_sponsorship", "tx_fee_bump_inner_failed"]) {
+    for (const code of ["tx_no_source_account", "tx_bad_minseq_age_or_gap", "tx_not_supported", "tx_bad_sponsorship", "tx_fee_bump_inner_failed", "tx_frozen_key_accessed"]) {
       assert.notEqual(new PiPaymentError(code as never).message, new PiPaymentError("unknown_error").message, code);
     }
   });

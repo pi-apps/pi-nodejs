@@ -549,7 +549,10 @@ export default class PiNetwork {
             ...(err.response.data.error === "forbidden" ||
             err.response.data.error === "already_completed" ||
             err.response.data.error === "cancelled_payment"
-              ? { payment: err.response.data.payment }
+              ? // Only the payment asked about: another payment's data (and hash) is no use here.
+                isPaymentAnswer(err.response.data.payment, paymentId)
+                ? { payment: err.response.data.payment }
+                : undefined
               : undefined),
           },
         });
@@ -630,8 +633,8 @@ export default class PiNetwork {
 
     const timeoutMs = config.PI_BACKEND_HORIZON_TIMEOUT_MS;
     const myAccount = await withDeadline(piHorizon.loadAccount(this.#myKeypair.publicKey()), timeoutMs);
-    // A sequence number below 1 is no real account's; signing on it would send a transaction Horizon can't accept.
-    if (!/^[1-9]\d*$/.test(myAccount.sequenceNumber())) throw new PiPaymentError("unknown_error");
+    // A negative or non-numeric sequence number is no real account's; signing on it would send a transaction Horizon can't accept.
+    if (!/^(0|[1-9]\d*)$/.test(myAccount.sequenceNumber())) throw new PiPaymentError("unknown_error");
     const baseFee = await withDeadline(piHorizon.fetchBaseFee(), timeoutMs);
     // An unusable or absurd fee answer must not become a signed transaction.
     if (!Number.isInteger(baseFee) || baseFee <= 0 || baseFee > config.PI_BACKEND_MAX_BASE_FEE_STROOPS) {

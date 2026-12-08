@@ -69,6 +69,7 @@ const errorMessages: Record<PiPaymentSdkErrorCode, string> = {
   tx_not_supported: "Transaction type is not supported.",
   tx_bad_sponsorship: "Transaction has invalid sponsorship.",
   tx_fee_bump_inner_failed: "The inner transaction of the fee bump failed.",
+  tx_frozen_key_accessed: "Transaction involves a frozen account.",
   tx_insufficient_fee: "Transaction was submitted with insufficient fee.",
   tx_bad_auth_extra: "Transaction contains unused signatures attached.",
   tx_internal_error: "Transaction internal error.",

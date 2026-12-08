@@ -37,6 +37,7 @@ export type TransactionResultCode =
   | "tx_not_supported"
   | "tx_bad_sponsorship"
   | "tx_fee_bump_inner_failed"
+  | "tx_frozen_key_accessed"
   | "tx_insufficient_fee"
   | "tx_bad_auth_extra"
   | "tx_internal_error";
