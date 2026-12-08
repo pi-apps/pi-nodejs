@@ -9,6 +9,13 @@ export const createPlatformApiClient = (apiKey: string) => {
     headers: { Authorization: `Key ${apiKey}`, "Content-Type": "application/json" },
   });
 
+  // The axios timeout above is a socket-idle timeout: a body that trickles in never reaches it. Every request also
+  // gets a hard deadline, which aborts it and closes its connection.
+  axiosClient.interceptors.request.use((requestConfig) => {
+    requestConfig.signal = AbortSignal.timeout(config.PI_BACKEND_HORIZON_TIMEOUT_MS);
+    return requestConfig;
+  });
+
   return axiosClient;
 };
 
@@ -30,7 +37,21 @@ export type TransactionResultCode =
   | "tx_internal_error";
 
 export type OperationResultCode =
-  "op_bad_auth" | "op_no_source_account" | "op_not_supported" | "op_too_many_subentries" | "op_exceeded_work_limit";
+  | "op_bad_auth"
+  | "op_no_source_account"
+  | "op_not_supported"
+  | "op_too_many_subentries"
+  | "op_exceeded_work_limit"
+  // Result codes of a payment operation.
+  | "op_malformed"
+  | "op_underfunded"
+  | "op_src_no_trust"
+  | "op_src_not_authorized"
+  | "op_no_destination"
+  | "op_no_trust"
+  | "op_not_authorized"
+  | "op_line_full"
+  | "op_no_issuer";
 
 export interface SubmitTransactionErrorResponse {
   detail: string;

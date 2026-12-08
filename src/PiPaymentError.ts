@@ -72,6 +72,15 @@ const errorMessages: Record<PiPaymentSdkErrorCode, string> = {
   op_not_supported: "Operation is not supported.",
   op_too_many_subentries: "Account reached max number (1000) of subentries.",
   op_exceeded_work_limit: "Operation exceeded the work limit.",
+  op_malformed: "The payment is malformed.",
+  op_underfunded: "The app wallet doesn't have enough balance for this payment.",
+  op_src_no_trust: "The app wallet has no trustline for the payment's asset.",
+  op_src_not_authorized: "The app wallet isn't authorized to send the payment's asset.",
+  op_no_destination: "The destination account doesn't exist.",
+  op_no_trust: "The destination has no trustline for the payment's asset.",
+  op_not_authorized: "The destination isn't authorized to hold the payment's asset.",
+  op_line_full: "The destination's trustline is full.",
+  op_no_issuer: "The payment's asset issuer doesn't exist.",
 };
 
 export interface PiPaymentErrorAdditionalData {
@@ -101,7 +110,10 @@ export class PiPaymentError extends Error implements IPiPaymentError {
 
   constructor(code: PiPaymentErrorCode, data?: PiPaymentErrorAdditionalData) {
     super(
-      data?.messageOverride || (Object.prototype.hasOwnProperty.call(errorMessages, code) ? errorMessages[code as PiPaymentSdkErrorCode] : "Unknown error")
+      data?.messageOverride ||
+        (Object.prototype.hasOwnProperty.call(errorMessages, code)
+          ? errorMessages[code as PiPaymentSdkErrorCode]
+          : "Unknown error")
     );
     this.code = code;
     this.payment = data?.data?.payment;

@@ -28,7 +28,8 @@
     "lint:fix": "eslint . --ext .ts --fix",
     "format": "prettier --write \"src/**/*.ts\"",
     "type-check": "tsc --noEmit && tsc -p tsconfig.test.json",
-    "test": "PI_ENV=production node --import tsx --test test/*.test.ts"
+    "test": "PI_ENV=production node --import tsx --test test/*.test.ts",
+    "test:e2e": "yarn build && PI_ENV=production node --import tsx --test test/e2e/*.e2e.test.ts"
   },
   "devDependencies": {
     "@types/node": "22",
