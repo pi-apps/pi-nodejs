@@ -83,6 +83,9 @@ try {
   if (step === "a2u" || step === "all") {
     await a2u();
     a2uDone = true;
+    if (step === "all") {
+      console.log("A2U payment done. If `process` fails, rerun with `process` only: rerunning `all` sends another A2U payment.");
+    }
   }
   if (step === "process" || step === "all") await processCall();
 } catch (e) {
