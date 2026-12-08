@@ -101,7 +101,7 @@ export class PiPaymentError extends Error implements IPiPaymentError {
 
   constructor(code: PiPaymentErrorCode, data?: PiPaymentErrorAdditionalData) {
     super(
-      data?.messageOverride || (code in errorMessages ? errorMessages[code as PiPaymentSdkErrorCode] : "Unknown error")
+      data?.messageOverride || (Object.prototype.hasOwnProperty.call(errorMessages, code) ? errorMessages[code as PiPaymentSdkErrorCode] : "Unknown error")
     );
     this.code = code;
     this.payment = data?.data?.payment;

@@ -24,6 +24,12 @@ Published under the npm `next` tag (`npm install pi-backend@next`). The default 
 
 ### Fixed
 
+- A `PiNetwork` instance no longer exposes the wallet seed or the API key to `util.inspect`, `JSON.stringify` or `Object.keys`. Payment ids are URL-encoded, and an id that is empty, not a string, `.` or `..` throws `payment_not_found` without a request.
+- `submitPayment` also requires the Horizon answer to carry the ledger that closed the transaction (a positive integer) before it reports success; otherwise it throws `unknown_error` with the `txid`.
+- `submitPayment` throws `cancelled_payment` or `already_completed` for a payment the platform has closed, and a `PiNetwork` instance no longer sends a second transaction for a payment it already sent one for (it throws `payment_already_has_linked_txid` with the earlier `txid`; concurrent calls share one outcome).
+- A2U `submitPayment` gives up on a Horizon request that doesn't answer (20 s; 60 s for the submission itself) instead of waiting forever. After the submission it throws `unknown_error` with the signed `txid`. A Horizon answer with result codes is reported as a rejection only when its status is 400, and an unexpected shape no longer loses the `txid`.
+- The payment methods throw a `PiPaymentError` with a `code` for platform answers they can't read (a proxy's HTML or `null` body, or a 200 answer without the expected fields). `submitPayment` refuses a platform answer for another payment than the one asked for.
+- Horizon requests made for A2U payments are aborted when they time out, so their connections are closed instead of being left reading a response that never ends.
 - `@stellar/stellar-sdk` 16 replaces the `toml` package with `smol-toml`. Pi Platform API requests use `axios` 1.21.1 or later. Stellar SDK 16.4.1 installs a separate copy of `axios` 1.20.0 for its opt-in axios entry points. Pi Blockchain requests use the Stellar SDK's default fetch client.
 - `submitPayment` verifies that Horizon confirmed the signed transaction. When submission fails after signing, `PiPaymentError` preserves the signed transaction hash for recovery.
 - The package's config file is found when the package is loaded as an ES module.

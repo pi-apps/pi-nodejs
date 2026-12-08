@@ -290,3 +290,12 @@ describe("Subscription.process with credentials in rpcUrl", () => {
     assert.equal(requests.length, 0);
   });
 });
+
+describe("credential redaction in error details", () => {
+  it("removes credentials whatever characters the password holds", () => {
+    for (const password of ["pa'ss", 'pa"ss', "p<w>", "p`w", "p,w;x!"]) {
+      const err = new PiSubscriptionError("simulation_failed", { data: { detail: `at https://u:${password}@h.example/rpc end` } });
+      assert.equal(err.detail, "at https://h.example/rpc end", password);
+    }
+  });
+});
