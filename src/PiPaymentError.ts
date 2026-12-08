@@ -12,6 +12,8 @@ export type PiPaymentSdkErrorCode =
   | OperationResultCode
   | "amount_not_number"
   | "api_key_not_string"
+  | "envelope_expired"
+  | "envelope_mismatch"
   | "invalid_wallet_private_seed"
   | "memo_not_string"
   | "metadata_not_object"
@@ -40,6 +42,9 @@ export type PiPaymentErrorCode = PiPaymentSdkErrorCode | PiPaymentApiErrorCode;
 const errorMessages: Record<PiPaymentSdkErrorCode, string> = {
   amount_not_number: "Amount must be a number.",
   api_key_not_string: "API key must be a string.",
+  envelope_expired:
+    "The transaction's validity window (maxTime) has passed: it can no longer be included, so it was not resubmitted. Look its txid up on Horizon to see whether an earlier submission landed.",
+  envelope_mismatch: "The envelope is not a transaction this app wallet signed for this payment.",
   invalid_wallet_private_seed: "Invalid wallet private seed.",
   memo_not_string: "Memo must be a string.",
   metadata_not_object: "Metadata must be an object.",
@@ -97,6 +102,9 @@ export interface PiPaymentErrorAdditionalData {
     // With a txid this SDK signed: the transaction's maxTime (Unix seconds, on the network's clock). It can't be
     // included in a ledger that closes after it.
     maxTime?: number;
+    // With a txid this SDK signed: the signed transaction envelope (base64 XDR). It holds no secret (signatures are
+    // public). Resubmitting it (resubmitPayment) can't pay twice: its sequence number lets it land at most once.
+    envelopeXdr?: string;
     verificationError?: string;
   };
   messageOverride?: string;
@@ -108,6 +116,7 @@ export interface IPiPaymentError {
   paymentId?: string;
   txid?: string;
   maxTime?: number;
+  envelopeXdr?: string;
   verificationError?: string;
 }
 
@@ -117,6 +126,7 @@ export class PiPaymentError extends Error implements IPiPaymentError {
   public paymentId?: string;
   public txid?: string;
   public maxTime?: number;
+  public envelopeXdr?: string;
   public verificationError?: string;
 
   constructor(code: PiPaymentErrorCode, data?: PiPaymentErrorAdditionalData) {
@@ -131,6 +141,7 @@ export class PiPaymentError extends Error implements IPiPaymentError {
     this.paymentId = data?.data?.paymentId;
     this.txid = data?.data?.txid;
     if (data?.data?.maxTime !== undefined) this.maxTime = data.data.maxTime;
+    if (data?.data?.envelopeXdr !== undefined) this.envelopeXdr = data.data.envelopeXdr;
     this.verificationError = data?.data?.verificationError;
   }
 }

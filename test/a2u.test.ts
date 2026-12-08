@@ -1567,3 +1567,288 @@ describe("A2U submitPayment against a Horizon stub", () => {
     }
   });
 });
+
+describe("A2U envelopeXdr on errors and resubmitPayment", () => {
+  const posted = () => requests.filter((r) => r.method === "POST" && r.path === "/transactions");
+  const postedHashes = () =>
+    posted().map((r) => new StellarSdk.Transaction(new URLSearchParams(r.body).get("tx") ?? "", "Pi Testnet").hash().toString("hex"));
+  const notFound = { status: 404, body: { type: "not_found", title: "Resource Missing", status: 404 } };
+  const rejectWith = (code: string, resultXdr: () => string) => () => ({
+    status: 400,
+    body: {
+      title: "Transaction Failed",
+      status: 400,
+      extras: { envelope_xdr: postedEnvelope(), result_codes: { transaction: code }, result_xdr: resultXdr() },
+    },
+  });
+  // A submission whose reply is lost (503): an unknown outcome, holding the signed envelope.
+  const lostSubmit = async (pi: PiNetwork): Promise<PiPaymentError> => {
+    submitReply = () => ({ status: 503, body: { title: "Service Unavailable", status: 503 } });
+    const err = await pi.submitPayment(PAYMENT_ID).then(
+      () => assert.fail("expected an unknown outcome"),
+      (e: unknown) => e as PiPaymentError
+    );
+    assert.ok(err instanceof PiPaymentError && err.code === "unknown_error");
+    return err;
+  };
+  const success = () => {
+    submitReply = (body) => {
+      const tx = new StellarSdk.Transaction(new URLSearchParams(body).get("tx") ?? "", "Pi Testnet");
+      return { status: 200, body: { hash: tx.hash().toString("hex"), successful: true, ledger: 7, result_xdr: paymentSuccessResultXdr() } };
+    };
+  };
+  const hasEnvelope = (err: unknown, envelopeXdr: string, code: string) =>
+    err instanceof PiPaymentError && err.code === code && err.envelopeXdr === envelopeXdr;
+
+  it("puts the signed envelope next to txid and maxTime on every error about a transaction the SDK signed", async (t) => {
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+    const err = await lostSubmit(pi);
+    const tx = postedTransaction();
+    // The envelope is exactly the one that was posted, and decodes to the txid and maxTime the error reports.
+    assert.equal(err.envelopeXdr, postedEnvelope());
+    const decoded = new StellarSdk.Transaction(err.envelopeXdr as string, "Pi Testnet");
+    assert.equal(decoded.hash().toString("hex"), err.txid);
+    assert.equal(Number(decoded.timeBounds?.maxTime), err.maxTime);
+    assert.equal(decoded.hash().toString("hex"), tx.hash().toString("hex"));
+    const logged = JSON.parse(JSON.stringify(err));
+    assert.equal(logged.envelopeXdr, err.envelopeXdr, "the envelope survives JSON logging");
+    // It holds no secret.
+    for (const text of [inspect(err, { showHidden: true, depth: 6 }), JSON.stringify(err), Buffer.from(err.envelopeXdr as string, "base64").toString("latin1")]) {
+      assert.ok(!text.includes(appWallet.secret()) && !text.includes(API_KEY));
+    }
+    const envelope = err.envelopeXdr as string;
+    // The guard's refusal, and cancelPayment's refusal while the transaction may still be included.
+    await assert.rejects(pi.submitPayment(PAYMENT_ID), (e: unknown) => hasEnvelope(e, envelope, "payment_already_has_linked_txid"));
+    await assert.rejects(pi.cancelPayment(PAYMENT_ID), (e: unknown) => hasEnvelope(e, envelope, "payment_tx_present"));
+    warpClocks(t, pastWindow());
+    // cancelPayment's unknown outcome: Horizon can't be asked about the transaction.
+    override = (req) => (req.path === `/transactions/${err.txid}` ? { status: 503, body: {} } : undefined);
+    await assert.rejects(pi.cancelPayment(PAYMENT_ID), (e: unknown) => hasEnvelope(e, envelope, "unknown_error"));
+    // cancelPayment's unknown outcome: the platform's answer to the cancel is lost.
+    override = (req) =>
+      req.path === `/transactions/${err.txid}` ? notFound : req.path.endsWith("/cancel") ? { status: 500, body: {} } : undefined;
+    await assert.rejects(pi.cancelPayment(PAYMENT_ID), (e: unknown) => hasEnvelope(e, envelope, "unknown_error"));
+    // The platform's own refusal of the cancel.
+    override = (req) =>
+      req.path === `/transactions/${err.txid}`
+        ? notFound
+        : req.path.endsWith("/cancel")
+          ? { status: 400, body: { error: "payment_tx_present", error_message: "tx" } }
+          : undefined;
+    await assert.rejects(pi.cancelPayment(PAYMENT_ID), (e: unknown) => hasEnvelope(e, envelope, "payment_tx_present"));
+  });
+
+  it("puts no envelope on a definite rejection, a platform-linked txid or an error before signing", async () => {
+    submitReply = rejectWith("tx_bad_seq", badSeqResultXdr);
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+    await assert.rejects(pi.submitPayment(PAYMENT_ID), (e: unknown) => e instanceof PiPaymentError && e.code === "tx_bad_seq" && !("envelopeXdr" in e));
+    platformPayment = { ...payment(), transaction: { txid: "ab".repeat(32), verified: false, _link: "" } };
+    await assert.rejects(
+      new PiNetwork(API_KEY, appWallet.secret()).submitPayment(PAYMENT_ID),
+      (e: unknown) => e instanceof PiPaymentError && e.code === "payment_already_has_linked_txid" && e.envelopeXdr === undefined && !("envelopeXdr" in e)
+    );
+    platformPayment = payment();
+    override = (req) => (req.path === `/v2/payments/${PAYMENT_ID}` ? { status: 503, body: {} } : undefined);
+    await assert.rejects(
+      new PiNetwork(API_KEY, appWallet.secret()).submitPayment(PAYMENT_ID),
+      (e: unknown) => e instanceof PiPaymentError && e.code === "unknown_error" && !("envelopeXdr" in e)
+    );
+  });
+
+  it("after a restart, resubmits the same envelope (nothing new signed) and resolves with its txid; the new instance then guards the payment", async () => {
+    const err = await lostSubmit(new PiNetwork(API_KEY, appWallet.secret()));
+    requests = [];
+    success();
+    const restarted = new PiNetwork(API_KEY, appWallet.secret());
+    const txid = await restarted.resubmitPayment(PAYMENT_ID, err.envelopeXdr as string);
+    assert.equal(txid, err.txid);
+    assert.deepEqual(postedHashes(), [err.txid]);
+    assert.equal(new URLSearchParams(posted()[0].body).get("tx"), err.envelopeXdr, "the very same envelope was sent");
+    // Nothing was built: no account load and no fee lookup.
+    assert.ok(!requests.some((r) => r.path.startsWith("/accounts/") || r.path === "/fee_stats"));
+    // A rebuilt transaction is refused now, and the cancel too (Horizon confirmed it).
+    await assert.rejects(
+      restarted.submitPayment(PAYMENT_ID),
+      (e: unknown) => e instanceof PiPaymentError && e.code === "payment_already_has_linked_txid" && e.txid === txid
+    );
+    await assert.rejects(restarted.cancelPayment(PAYMENT_ID), (e: unknown) => e instanceof PiPaymentError && e.code === "payment_tx_present");
+    // Resubmitting it again is harmless: the same transaction, the same txid.
+    assert.equal(await restarted.resubmitPayment(PAYMENT_ID, err.envelopeXdr as string), txid);
+    assert.deepEqual(postedHashes(), [txid, txid]);
+  });
+
+  it("keeps the guard when a resubmission is rejected: an earlier copy may have landed", async (t) => {
+    const err = await lostSubmit(new PiNetwork(API_KEY, appWallet.secret()));
+    requests = [];
+    submitReply = rejectWith("tx_bad_seq", badSeqResultXdr);
+    const restarted = new PiNetwork(API_KEY, appWallet.secret());
+    await assert.rejects(restarted.resubmitPayment(PAYMENT_ID, err.envelopeXdr as string), (e: unknown) => {
+      assert.ok(e instanceof PiPaymentError);
+      assert.equal(e.code, "tx_bad_seq");
+      assert.equal(e.txid, err.txid);
+      assert.equal(e.maxTime, err.maxTime);
+      assert.equal(e.envelopeXdr, err.envelopeXdr);
+      return true;
+    });
+    await assert.rejects(
+      restarted.submitPayment(PAYMENT_ID),
+      (e: unknown) => e instanceof PiPaymentError && e.code === "payment_already_has_linked_txid" && e.txid === err.txid
+    );
+    assert.equal(posted().length, 1);
+    // After the window, cancelPayment asks Horizon about it as usual.
+    warpClocks(t, pastWindow());
+    override = (req) => (req.path === `/transactions/${err.txid}` ? notFound : undefined);
+    platformPayment = { ...payment(), status: { ...payment().status, cancelled: true } };
+    override = (req) =>
+      req.path === `/transactions/${err.txid}` ? notFound : req.path.endsWith("/cancel") ? { status: 200, body: platformPayment } : undefined;
+    const cancelled = await restarted.cancelPayment(PAYMENT_ID);
+    assert.equal(cancelled.status.cancelled, true);
+  });
+
+  it("refuses an envelope whose maxTime has passed, without sending it", async (t) => {
+    const err = await lostSubmit(new PiNetwork(API_KEY, appWallet.secret()));
+    requests = [];
+    success();
+    warpClocks(t, (err.maxTime as number) * 1000 - Date.now());
+    await assert.rejects(new PiNetwork(API_KEY, appWallet.secret()).resubmitPayment(PAYMENT_ID, err.envelopeXdr as string), (e: unknown) => {
+      assert.ok(e instanceof PiPaymentError);
+      assert.equal(e.code, "envelope_expired");
+      assert.match(e.message, /can no longer be included/);
+      assert.equal(e.txid, err.txid);
+      assert.equal(e.maxTime, err.maxTime);
+      return true;
+    });
+    assert.equal(posted().length, 0);
+  });
+
+  it("refuses an envelope that isn't this wallet's signed transaction for this payment, without sending anything", async () => {
+    const err = await lostSubmit(new PiNetwork(API_KEY, appWallet.secret()));
+    const original = new StellarSdk.Transaction(err.envelopeXdr as string, "Pi Testnet");
+    const stranger = StellarSdk.Keypair.random();
+    const resign = (signer: StellarSdk.Keypair | null, edit?: (b: StellarSdk.TransactionBuilder) => void) => {
+      const builder = StellarSdk.TransactionBuilder.cloneFrom(original);
+      edit?.(builder);
+      const tx = builder.build();
+      if (signer) tx.sign(signer);
+      return tx.toXDR();
+    };
+    const build = (amount: string, destination: string, memo: string, passphrase = "Pi Testnet", signer = appWallet) => {
+      const tx = new StellarSdk.TransactionBuilder(new StellarSdk.Account(appWallet.publicKey(), SEQUENCE), {
+        fee: BASE_FEE,
+        networkPassphrase: passphrase,
+        timebounds: { minTime: 0, maxTime: Number(original.timeBounds?.maxTime) },
+      })
+        .addOperation(StellarSdk.Operation.payment({ destination, asset: StellarSdk.Asset.native(), amount }))
+        .addMemo(StellarSdk.Memo.text(memo))
+        .build();
+      tx.sign(signer);
+      return tx.toXDR();
+    };
+    const feeBump = StellarSdk.TransactionBuilder.buildFeeBumpTransaction(appWallet, String(Number(BASE_FEE) * 2), original, "Pi Testnet");
+    feeBump.sign(appWallet);
+    const other = StellarSdk.Keypair.random().publicKey();
+    const cases: Array<[string, unknown]> = [
+      ["not a string", 42],
+      ["empty", ""],
+      ["not XDR", "not-an-envelope"],
+      ["unsigned", resign(null)],
+      ["signed by another wallet", resign(stranger)],
+      ["a fee-bump around it", feeBump.toXDR()],
+      ["another amount", build("2.5", user.publicKey(), PAYMENT_ID)],
+      ["another destination", build("1.5", other, PAYMENT_ID)],
+      ["another payment's memo", build("1.5", user.publicKey(), "payment-456")],
+      ["signed for the mainnet", build("1.5", user.publicKey(), PAYMENT_ID, "Pi Network")],
+      ["two operations", resign(appWallet, (b) => b.addOperation(StellarSdk.Operation.payment({ destination: other, asset: StellarSdk.Asset.native(), amount: "1" })))],
+    ];
+    // The control: the same fields signed by this wallet are accepted.
+    assert.doesNotThrow(() => new StellarSdk.Transaction(build("1.5", user.publicKey(), PAYMENT_ID), "Pi Testnet"));
+    for (const [name, envelope] of cases) {
+      requests = [];
+      success();
+      await assert.rejects(
+        new PiNetwork(API_KEY, appWallet.secret()).resubmitPayment(PAYMENT_ID, envelope as string),
+        (e: unknown) => e instanceof PiPaymentError && e.code === "envelope_mismatch" && e.paymentId === PAYMENT_ID,
+        name
+      );
+      assert.equal(posted().length, 0, name);
+    }
+    // A seed that isn't the payment's wallet is refused as for submitPayment.
+    await assert.rejects(
+      new PiNetwork(API_KEY, stranger.secret()).resubmitPayment(PAYMENT_ID, err.envelopeXdr as string),
+      (e: unknown) => e instanceof PiPaymentError && e.code === "private_seed_mismatch"
+    );
+    // The control: a well-formed envelope for this payment, signed by this wallet, is sent.
+    requests = [];
+    const good = build("1.5", user.publicKey(), PAYMENT_ID);
+    assert.equal(
+      await new PiNetwork(API_KEY, appWallet.secret()).resubmitPayment(PAYMENT_ID, good),
+      new StellarSdk.Transaction(good, "Pi Testnet").hash().toString("hex")
+    );
+  });
+
+  it("refuses to resubmit for a closed, linked or cancelling payment, or while this instance holds another transaction", async () => {
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+    const err = await lostSubmit(pi);
+    const envelope = err.envelopeXdr as string;
+    requests = [];
+    success();
+    const fresh = () => new PiNetwork(API_KEY, appWallet.secret());
+    const states: Array<[string, PaymentDTO, string]> = [
+      ["completed", { ...payment(), status: { ...payment().status, developer_completed: true } }, "already_completed"],
+      ["cancelled", { ...payment(), status: { ...payment().status, cancelled: true } }, "cancelled_payment"],
+      ["user-cancelled", { ...payment(), status: { ...payment().status, user_cancelled: true } }, "cancelled_payment"],
+      ["linked", { ...payment(), transaction: { txid: err.txid as string, verified: false, _link: "" } }, "payment_already_has_linked_txid"],
+    ];
+    for (const [name, state, code] of states) {
+      platformPayment = state;
+      await assert.rejects(fresh().resubmitPayment(PAYMENT_ID, envelope), (e: unknown) => e instanceof PiPaymentError && e.code === code, name);
+    }
+    platformPayment = payment();
+    // An instance that sent another transaction for the payment refuses a different envelope.
+    const other = new StellarSdk.TransactionBuilder(new StellarSdk.Account(appWallet.publicKey(), "99"), {
+      fee: BASE_FEE,
+      networkPassphrase: "Pi Testnet",
+      timebounds: { minTime: 0, maxTime: err.maxTime as number },
+    })
+      .addOperation(StellarSdk.Operation.payment({ destination: user.publicKey(), asset: StellarSdk.Asset.native(), amount: "1.5" }))
+      .addMemo(StellarSdk.Memo.text(PAYMENT_ID))
+      .build();
+    other.sign(appWallet);
+    await assert.rejects(
+      pi.resubmitPayment(PAYMENT_ID, other.toXDR()),
+      (e: unknown) => e instanceof PiPaymentError && e.code === "payment_already_has_linked_txid" && e.txid === err.txid
+    );
+    // An undecided cancel blocks it, as it blocks submitPayment.
+    const cancelling = fresh();
+    override = (req) => (req.path.endsWith("/cancel") ? { status: 503, body: {} } : undefined);
+    await assert.rejects(cancelling.cancelPayment(PAYMENT_ID), (e: unknown) => e instanceof PiPaymentError && e.code === "unknown_error");
+    override = null;
+    await assert.rejects(cancelling.resubmitPayment(PAYMENT_ID, envelope), (e: unknown) => e instanceof PiPaymentError && e.code === "unknown_error");
+    assert.equal(posted().length, 0);
+    // The instance that sent it may send the same envelope again.
+    assert.equal(await pi.resubmitPayment(PAYMENT_ID, envelope), err.txid);
+    assert.equal(posted().length, 1);
+  });
+
+  it("shares one outcome between concurrent resubmissions and refuses an invalid id without a request", async () => {
+    const err = await lostSubmit(new PiNetwork(API_KEY, appWallet.secret()));
+    requests = [];
+    success();
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+    const [a, b] = await Promise.all([
+      pi.resubmitPayment(PAYMENT_ID, err.envelopeXdr as string),
+      pi.resubmitPayment(PAYMENT_ID, err.envelopeXdr as string),
+    ]);
+    assert.equal(a, err.txid);
+    assert.equal(b, err.txid);
+    assert.equal(posted().length, 1);
+    requests = [];
+    await assert.rejects(pi.resubmitPayment("..", err.envelopeXdr as string), (e: unknown) => e instanceof PiPaymentError && e.code === "payment_not_found");
+    assert.equal(requests.length, 0);
+  });
+
+  it("has messages for the resubmission refusals", () => {
+    assert.match(new PiPaymentError("envelope_expired").message, /maxTime/);
+    assert.match(new PiPaymentError("envelope_mismatch").message, /signed for this payment/);
+  });
+});

@@ -272,19 +272,27 @@ export default class PiNetwork {
   private cancelDecisions = new Map<string, number>(); // platform decisions seen per payment (orders overlapping cancels)
   private submissionsInFlight = new Map<string, Promise<string>>();
 
-  // The error data for a transaction this instance sent: its hash, and its maxTime (Unix seconds) so a caller can
-  // wait out the validity window, even after a restart, before deciding it never landed.
+  // The error data for a transaction this instance sent: its hash, its maxTime (Unix seconds) so a caller can wait
+  // out the validity window, even after a restart, before deciding it never landed, and its signed envelope, which
+  // resubmitPayment can send again after a restart (same sequence number: it lands at most once).
   private sentData = (
     paymentId: string,
-    sent: { txid: string; maxTimeMs: number } | undefined
-  ): { paymentId: string; txid: string; maxTime?: number } | undefined =>
-    sent === undefined
-      ? undefined
-      : {
-          paymentId,
-          txid: sent.txid,
-          ...(Number.isFinite(sent.maxTimeMs) && sent.maxTimeMs > 0 ? { maxTime: sent.maxTimeMs / 1000 } : undefined),
-        };
+    sent: { txid: string; maxTimeMs: number; transaction?: StellarSdk.Transaction } | undefined
+  ): { paymentId: string; txid: string; maxTime?: number; envelopeXdr?: string } | undefined => {
+    if (sent === undefined) return undefined;
+    let envelopeXdr: string | undefined;
+    try {
+      envelopeXdr = sent.transaction?.toXDR();
+    } catch {
+      envelopeXdr = undefined; // the hash and maxTime still go along
+    }
+    return {
+      paymentId,
+      txid: sent.txid,
+      ...(Number.isFinite(sent.maxTimeMs) && sent.maxTimeMs > 0 ? { maxTime: sent.maxTimeMs / 1000 } : undefined),
+      ...(typeof envelopeXdr === "string" && envelopeXdr !== "" ? { envelopeXdr } : undefined),
+    };
+  };
 
   // Forgets sent transactions and undecided cancels GUARD_RETENTION_MS after the transaction's validity window, by
   // both clocks, unless a call for the payment is running. At most once per PRUNE_INTERVAL_MS.
@@ -307,84 +315,191 @@ export default class PiNetwork {
     }
   };
 
-  public submitPayment = (paymentId: string): Promise<string> => {
+  public submitPayment = (paymentId: string): Promise<string> => this.runSubmission(paymentId, this.submitPaymentOnce);
+
+  // Sends again the signed envelope an error gave (PiPaymentError.envelopeXdr), e.g. after a restart, when this
+  // instance no longer remembers the transaction. Nothing new is signed: the envelope must be a transaction this
+  // wallet signed for this payment (amount, destination, memo = payment id, network), and its sequence number lets
+  // it land at most once, however often it is sent. Resolves with its txid when Horizon confirms it is on chain
+  // (also when an earlier submission already landed it).
+  public resubmitPayment = (paymentId: string, envelopeXdr: string): Promise<string> =>
+    this.runSubmission(paymentId, (id) => this.resubmitPaymentOnce(id, envelopeXdr));
+
+  // A concurrent call for the same payment shares the running call's outcome instead of sending a second transaction.
+  private runSubmission = (paymentId: string, once: (paymentId: string) => Promise<string>): Promise<string> => {
     // The id is checked before it keys anything: it must be a plain string (not a String object) a path can carry.
     try {
       paymentPath(paymentId);
     } catch (err) {
       return Promise.reject(err);
     }
-    // A concurrent call for the same payment shares the running call's outcome instead of building a second transaction.
     const running = this.submissionsInFlight.get(paymentId);
     if (running) return running;
     this.pruneExpired();
-    const call = this.submitPaymentOnce(paymentId).finally(() => {
+    const call = once(paymentId).finally(() => {
       this.submissionsInFlight.delete(paymentId);
     });
     this.submissionsInFlight.set(paymentId, call);
     return call;
   };
 
+  // Reads the payment and refuses to pay one that is closed, linked to a transaction, being cancelled, or answered
+  // in a shape that can't be trusted.
+  private openPayment = async (paymentId: string): Promise<PaymentDTO> => {
+    // A cancel is being asked of the platform: paying now could pay a payment that is being cancelled.
+    if ((this.cancelsInFlight.get(paymentId) ?? 0) > 0) throw new PiPaymentError("cancelled_payment", { data: { paymentId } });
+    // Always read the payment again: what it was when it was created, or when it was last read, may have changed
+    // (cancelled, completed, linked to a transaction).
+    const payment = await withDeadline(this.getPayment(paymentId), config.PI_BACKEND_HORIZON_TIMEOUT_MS);
+    // The platform must have answered for the payment that was asked for: its identifier goes on chain as the memo.
+    if (payment.identifier !== paymentId) throw new PiPaymentError("unknown_error");
+    // The platform reports "no transaction yet" as null and the state as a status object. An answer without them
+    // can't be trusted to say that the payment is open. A linked transaction is reported first: its txid is what
+    // the caller needs, whatever else is wrong with the answer.
+    const linkedTxid = payment.transaction?.txid;
+    if (typeof linkedTxid === "string" && linkedTxid !== "") {
+      throw new PiPaymentError("payment_already_has_linked_txid", { data: { paymentId, txid: linkedTxid } });
+    }
+    if (payment.transaction === undefined || paymentState(payment) === undefined) {
+      throw new PiPaymentError("unknown_error");
+    }
+    // Money must not go out for a payment the platform has closed.
+    const { status } = payment;
+    if (status.cancelled || status.user_cancelled) {
+      throw new PiPaymentError("cancelled_payment", { data: { paymentId } });
+    }
+    if (status.developer_completed) throw new PiPaymentError("already_completed", { data: { paymentId } });
+    // An earlier cancel request got no decision: it may still be applied. Call cancelPayment again to settle it.
+    if (this.cancelsUnsettled.has(paymentId)) throw new PiPaymentError("unknown_error", { data: { paymentId } });
+    return payment;
+  };
+
   private submitPaymentOnce = async (paymentId: string): Promise<string> => {
-    let submittedTxid: string | undefined;
-    let submittedTransaction: StellarSdk.Transaction | undefined;
-    let submittedMaxTimeMs = Infinity;
+    let transaction: StellarSdk.Transaction;
+    let payment: PaymentDTO;
+    let piHorizon: StellarSdk.Horizon.Server;
     try {
       const earlier = this.sentTransactions.get(paymentId);
       if (earlier !== undefined) {
         throw new PiPaymentError("payment_already_has_linked_txid", { data: this.sentData(paymentId, earlier) });
       }
-      // A cancel is being asked of the platform: paying now could pay a payment that is being cancelled.
-      if ((this.cancelsInFlight.get(paymentId) ?? 0) > 0) throw new PiPaymentError("cancelled_payment", { data: { paymentId } });
-      // Always read the payment again: what it was when it was created, or when it was last read, may have changed
-      // (cancelled, completed, linked to a transaction).
-      const payment = await withDeadline(this.getPayment(paymentId), config.PI_BACKEND_HORIZON_TIMEOUT_MS);
-      // The platform must have answered for the payment that was asked for: its identifier goes on chain as the memo.
-      if (payment.identifier !== paymentId) throw new PiPaymentError("unknown_error");
-      // The platform reports "no transaction yet" as null and the state as a status object. An answer without them
-      // can't be trusted to say that the payment is open. A linked transaction is reported first: its txid is what
-      // the caller needs, whatever else is wrong with the answer.
-      const linkedTxid = payment.transaction?.txid;
-      if (typeof linkedTxid === "string" && linkedTxid !== "") {
-        throw new PiPaymentError("payment_already_has_linked_txid", { data: { paymentId, txid: linkedTxid } });
-      }
-      if (payment.transaction === undefined || paymentState(payment) === undefined) {
-        throw new PiPaymentError("unknown_error");
-      }
-      // Money must not go out for a payment the platform has closed.
-      const { status } = payment;
-      if (status.cancelled || status.user_cancelled) {
-        throw new PiPaymentError("cancelled_payment", { data: { paymentId } });
-      }
-      if (status.developer_completed) throw new PiPaymentError("already_completed", { data: { paymentId } });
-      // An earlier cancel request got no decision: it may still be applied. Call cancelPayment again to settle it.
-      if (this.cancelsUnsettled.has(paymentId)) throw new PiPaymentError("unknown_error", { data: { paymentId } });
-
+      payment = await this.openPayment(paymentId);
       const { amount, identifier: paymentIdentifier, from_address: fromAddress, to_address: toAddress } = payment;
-
-      const piHorizon = this.getHorizonClient(payment.network);
+      piHorizon = this.getHorizonClient(payment.network);
       const transactionData: TransactionData = {
         amount,
         paymentIdentifier,
         fromAddress,
         toAddress,
       };
+      transaction = await this.buildA2UTransaction(piHorizon, transactionData, payment.network);
+    } catch (err) {
+      if (err instanceof PiPaymentError) throw err;
+      // Nothing was signed.
+      throw new PiPaymentError("unknown_error");
+    }
+    return this.sendSigned(paymentId, transaction, payment.network, piHorizon, false);
+  };
 
-      const transaction = await this.buildA2UTransaction(piHorizon, transactionData, payment.network);
-      submittedTxid = transaction.hash().toString("hex");
-      submittedTransaction = transaction as StellarSdk.Transaction;
-      // The transaction can be included until its validity window has ended. The window is 180 s from the moment
-      // the time bounds were fetched, which is before this point, so counting 180 s of this machine's clock from here
-      // ends no earlier than the real window, whatever the difference between this machine's clock and Horizon's. The
-      // later of that and the transaction's own maxTime is used, in case this clock is behind.
+  private resubmitPaymentOnce = async (paymentId: string, envelopeXdr: unknown): Promise<string> => {
+    let transaction: StellarSdk.Transaction;
+    let payment: PaymentDTO;
+    try {
+      payment = await this.openPayment(paymentId);
+      if (payment.from_address !== this.#myKeypair.publicKey()) throw new PiPaymentError("private_seed_mismatch");
+      transaction = this.signedEnvelopeFor(payment, envelopeXdr);
+      const txid = transaction.hash().toString("hex");
+      // This instance sent another transaction for the payment: it may still land, so this one must not be sent.
+      const earlier = this.sentTransactions.get(paymentId);
+      if (earlier !== undefined && earlier.txid !== txid) {
+        throw new PiPaymentError("payment_already_has_linked_txid", { data: this.sentData(paymentId, earlier) });
+      }
+      // A transaction whose window has passed can't be included any more: sending it again is pointless. (A clock
+      // ahead of the network's only refuses earlier; one behind gets Horizon's tx_too_late.)
       const maxTimeMs = Number(transaction.timeBounds?.maxTime) * 1000;
-      const localEndMs = Date.now() + config.PI_BACKEND_HORIZON_DEFAULT_TIMEBOUNDS * 1000;
-      const validUntilMs = Math.max(localEndMs, Number.isFinite(maxTimeMs) ? maxTimeMs : 0) + INCLUSION_GRACE_MS;
-      // The same window on the monotonic clock: a step of the wall clock (e.g. a time sync) can't end it early.
-      const unbounded = !(Number.isFinite(maxTimeMs) && maxTimeMs > 0); // maxTime 0 means no limit at all
-      submittedMaxTimeMs = unbounded ? Infinity : maxTimeMs;
-      const validUntilMono = unbounded ? Infinity : performance.now() + (localEndMs - Date.now()) + INCLUSION_GRACE_MS;
-      this.sentTransactions.set(paymentId, { txid: submittedTxid, transaction: submittedTransaction ?? (transaction as StellarSdk.Transaction), validUntilMs: unbounded ? Infinity : validUntilMs, validUntilMono, maxTimeMs: unbounded ? Infinity : maxTimeMs, network: payment.network, confirmed: false });
+      if (Number.isFinite(maxTimeMs) && maxTimeMs > 0 && Date.now() >= maxTimeMs) {
+        throw new PiPaymentError("envelope_expired", { data: this.sentData(paymentId, { txid, maxTimeMs, transaction }) });
+      }
+    } catch (err) {
+      if (err instanceof PiPaymentError) throw err;
+      throw new PiPaymentError("unknown_error");
+    }
+    return this.sendSigned(paymentId, transaction, payment.network, this.getHorizonClient(payment.network), true);
+  };
+
+  // The transaction in a signed envelope, if it is one this wallet signed for this payment: a single native payment
+  // of the payment's amount to its destination, with the payment id as the memo, signed for the payment's network.
+  private signedEnvelopeFor = (payment: PaymentDTO, envelopeXdr: unknown): StellarSdk.Transaction => {
+    const mismatch = () => new PiPaymentError("envelope_mismatch", { data: { paymentId: payment.identifier } });
+    if (typeof envelopeXdr !== "string" || envelopeXdr === "") throw mismatch();
+    try {
+      const parsed = StellarSdk.TransactionBuilder.fromXDR(envelopeXdr, payment.network);
+      // A fee-bump isn't what this SDK signs.
+      if ("innerTransaction" in parsed) throw new Error("fee-bump");
+      const transaction = parsed as StellarSdk.Transaction;
+      const me = this.#myKeypair;
+      // The hash covers the network passphrase: a signature for another network doesn't verify.
+      const hash = transaction.hash();
+      const signed = transaction.signatures.some(
+        (signature) => signature.hint().equals(me.signatureHint()) && me.verify(hash, signature.signature())
+      );
+      const raw = transaction.tx as StellarSdk.xdr.Transaction;
+      const operations = raw.operations();
+      const expectedOperation = StellarSdk.Operation.payment({
+        destination: payment.to_address,
+        asset: StellarSdk.Asset.native(),
+        amount: payment.amount.toString(),
+      });
+      const ok =
+        transaction.toEnvelope().switch().name === "envelopeTypeTx" &&
+        transaction.source === me.publicKey() &&
+        signed &&
+        operations.length === 1 &&
+        operations[0].toXDR("base64") === expectedOperation.toXDR("base64") &&
+        raw.memo().toXDR("base64") === StellarSdk.Memo.text(payment.identifier).toXDRObject().toXDR("base64");
+      if (!ok) throw new Error("not this payment's");
+      return transaction;
+    } catch {
+      throw mismatch();
+    }
+  };
+
+  // Sends a transaction this instance signed (or a resubmitted envelope it signed earlier) and reads Horizon's
+  // answer. The double-pay guard is set before the request goes out.
+  private sendSigned = async (
+    paymentId: string,
+    transaction: StellarSdk.Transaction,
+    network: NetworkPassphrase,
+    piHorizon: StellarSdk.Horizon.Server,
+    resubmit: boolean
+  ): Promise<string> => {
+    const submittedTxid = transaction.hash().toString("hex");
+    // The transaction can be included until its validity window has ended. The window is 180 s from the moment
+    // the time bounds were fetched, which is before this point, so counting 180 s of this machine's clock from here
+    // ends no earlier than the real window, whatever the difference between this machine's clock and Horizon's. The
+    // later of that and the transaction's own maxTime is used, in case this clock is behind. (For a resubmitted
+    // envelope this is longer than its window: the guard errs on the side of staying.)
+    const maxTimeMs = Number(transaction.timeBounds?.maxTime) * 1000;
+    const localEndMs = Date.now() + config.PI_BACKEND_HORIZON_DEFAULT_TIMEBOUNDS * 1000;
+    const validUntilMs = Math.max(localEndMs, Number.isFinite(maxTimeMs) ? maxTimeMs : 0) + INCLUSION_GRACE_MS;
+    // The same window on the monotonic clock: a step of the wall clock (e.g. a time sync) can't end it early.
+    const unbounded = !(Number.isFinite(maxTimeMs) && maxTimeMs > 0); // maxTime 0 means no limit at all
+    const submittedMaxTimeMs = unbounded ? Infinity : maxTimeMs;
+    const validUntilMono = unbounded ? Infinity : performance.now() + (localEndMs - Date.now()) + INCLUSION_GRACE_MS;
+    // A resubmission of the transaction this instance already holds keeps what is known about it.
+    const earlier = this.sentTransactions.get(paymentId);
+    const same = earlier !== undefined && earlier.txid === submittedTxid;
+    this.sentTransactions.set(paymentId, {
+      txid: submittedTxid,
+      transaction,
+      validUntilMs: Math.max(unbounded ? Infinity : validUntilMs, same ? earlier.validUntilMs : -Infinity),
+      validUntilMono: Math.max(validUntilMono, same ? earlier.validUntilMono : -Infinity),
+      maxTimeMs: submittedMaxTimeMs,
+      network,
+      confirmed: same ? earlier.confirmed : false,
+    });
+    const held = this.sentData(paymentId, { txid: submittedTxid, maxTimeMs: submittedMaxTimeMs, transaction });
+    try {
       const response = await withDeadline(
         piHorizon.submitTransaction(transaction),
         config.PI_BACKEND_HORIZON_SUBMIT_TIMEOUT_MS
@@ -416,8 +531,7 @@ export default class PiNetwork {
       const resultCode = rejectionResultCode(err);
       const extras = (err as { response?: { data?: { extras?: { envelope_xdr?: unknown; result_xdr?: unknown } } } })
         ?.response?.data?.extras;
-      if (resultCode && submittedTxid !== undefined && submittedTransaction !== undefined) {
-        const held = this.sentData(paymentId, { txid: submittedTxid, maxTimeMs: submittedMaxTimeMs });
+      if (resultCode) {
         const txCode = (err as { response?: { data?: { extras?: { result_codes?: { transaction?: unknown } } } } })
           ?.response?.data?.extras?.result_codes?.transaction;
         const operations = (
@@ -432,24 +546,22 @@ export default class PiNetwork {
           typeof txCode !== "string" ||
           typeof extras?.envelope_xdr !== "string" ||
           typeof extras?.result_xdr !== "string" ||
-          !xdrAgrees(extras, submittedTransaction, false, txCode, firstOperationCode)
+          !xdrAgrees(extras, transaction, false, txCode, firstOperationCode)
         ) {
           throw new PiPaymentError("unknown_error", { data: held });
         }
+        // A resubmission's rejection says only that this copy wasn't included: an earlier copy of the same envelope
+        // may have landed (tx_bad_seq is what a landed one gets before Horizon has it). The guard stays.
+        if (resubmit) throw new PiPaymentError(resultCode as PiPaymentErrorCode, { data: held });
         // Rejected: the transaction was not included, so the payment may be submitted again.
         this.sentTransactions.delete(paymentId);
         throw new PiPaymentError(resultCode as PiPaymentErrorCode, { data: { paymentId, txid: submittedTxid } });
       }
     }
 
-    // Horizon may already have accepted the transaction. Its signed hash lets the caller look it up, and its maxTime
-    // says when it can no longer be included.
-    throw new PiPaymentError("unknown_error", {
-      data:
-        submittedTxid === undefined
-          ? undefined
-          : this.sentData(paymentId, { txid: submittedTxid, maxTimeMs: submittedMaxTimeMs }),
-    });
+    // Horizon may already have accepted the transaction. Its signed hash lets the caller look it up, its maxTime
+    // says when it can no longer be included, and its envelope can be resubmitted.
+    throw new PiPaymentError("unknown_error", { data: held });
   };
 
   public completePayment = async (paymentId: string, txid: string): Promise<PaymentDTO> => {
