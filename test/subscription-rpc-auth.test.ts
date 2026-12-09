@@ -76,6 +76,8 @@ let port: number;
 let requests: Request[];
 let failSimulation: boolean;
 let simulationError: string | undefined;
+// When set, the stub answers this RPC method with a 307 to `location`, `times` times, after checking the credentials.
+let redirect: { method: string; times: number; location: string } | undefined;
 
 const reply = (request: Request): Record<string, unknown> => {
   switch (request.method) {
@@ -109,8 +111,8 @@ const reply = (request: Request): Record<string, unknown> => {
   }
 };
 
-before(async () => {
-  server = http.createServer((req, res) => {
+const handle = (req: http.IncomingMessage, res: http.ServerResponse) => {
+  {
     let body = "";
     req.on("data", (chunk) => (body += chunk));
     req.on("end", () => {
@@ -127,10 +129,20 @@ before(async () => {
         res.end("unauthorized");
         return;
       }
+      if (redirect && redirect.method === request.method && redirect.times > 0) {
+        redirect.times -= 1;
+        res.writeHead(307, { Location: redirect.location });
+        res.end();
+        return;
+      }
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, ...reply(request) }));
     });
-  });
+  }
+};
+
+before(async () => {
+  server = http.createServer(handle);
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   port = (server.address() as AddressInfo).port;
 });
@@ -143,7 +155,22 @@ beforeEach(() => {
   requests = [];
   failSimulation = false;
   simulationError = undefined;
+  redirect = undefined;
 });
+
+// Another origin (another port) that records the Authorization header of whatever reaches it.
+const startOtherServer = async () => {
+  const reached: Array<string | undefined> = [];
+  const other = http.createServer((req, res) => {
+    reached.push(req.headers.authorization);
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ jsonrpc: "2.0", id: 1, result: {} }));
+  });
+  await new Promise<void>((resolve) => other.listen(0, "127.0.0.1", resolve));
+  const location = `http://127.0.0.1:${(other.address() as AddressInfo).port}/collect`;
+  const close = () => new Promise<void>((resolve) => other.close(() => resolve()));
+  return { reached, location, close };
+};
 
 const authUrl = (user = USER, password = PASSWORD, path = "/soroban/rpc") =>
   `http://${encodeURIComponent(user)}:${encodeURIComponent(password)}@127.0.0.1:${port}${path}`;
@@ -359,6 +386,49 @@ describe("credentials in rpcUrl: redirects and plain http", () => {
     }
   });
 
+  it("doesn't follow a redirect on sendTransaction: transaction_not_confirmed with the txid", async () => {
+    const other = await startOtherServer();
+    redirect = { method: "sendTransaction", times: Infinity, location: other.location };
+    try {
+      await assert.rejects(SmartContract.Subscription.process(merchant.secret(), 7, 0, 20, options()), (err: unknown) => {
+        assert.ok(err instanceof PiSubscriptionError);
+        // The request reached the RPC server, so the transaction may still land under this hash.
+        assert.equal(err.code, "transaction_not_confirmed");
+        assert.equal(err.txid, sentHash());
+        assert.match(err.detail ?? "", /307/);
+        assertNoCredentials(err);
+        return true;
+      });
+      assert.deepEqual(other.reached, [], "the redirect target was never contacted");
+      assert.deepEqual(
+        requests.map((r) => r.method),
+        ["getLedgerEntries", "simulateTransaction", "sendTransaction"]
+      );
+      assertCredentialsInHeaderOnly();
+    } finally {
+      await other.close();
+    }
+  });
+
+  it("doesn't follow a redirect on getTransaction: the lookup is retried, never sent elsewhere", async () => {
+    const other = await startOtherServer();
+    redirect = { method: "getTransaction", times: 2, location: other.location };
+    try {
+      const outcome = await SmartContract.Subscription.process(merchant.secret(), 7, 0, 20, options());
+
+      assert.deepEqual(outcome.result, RESULT);
+      assert.equal(outcome.txid, sentHash());
+      assert.deepEqual(other.reached, [], "the redirect target was never contacted");
+      assert.deepEqual(
+        requests.map((r) => r.method),
+        ["getLedgerEntries", "simulateTransaction", "sendTransaction", "getTransaction", "getTransaction", "getTransaction"]
+      );
+      assertCredentialsInHeaderOnly();
+    } finally {
+      await other.close();
+    }
+  });
+
   it("refuses credentials in an http rpcUrl unless the host is this machine, without a request", async () => {
     for (const host of ["rpc.example.com", "10.0.0.1", "127.0.0.1.example.com", "[::2]"]) {
       await assert.rejects(
@@ -379,6 +449,21 @@ describe("credentials in rpcUrl: redirects and plain http", () => {
         mode: "simulate",
       });
       assert.deepEqual(result, RESULT, host);
+    }
+    // [::1], against the same stub listening on the IPv6 loopback address.
+    const server6 = http.createServer(handle);
+    await new Promise<void>((resolve) => server6.listen(0, "::1", resolve));
+    try {
+      const port6 = (server6.address() as AddressInfo).port;
+      const result = await SmartContract.Subscription.process(merchant.secret(), 7, 0, 20, {
+        ...options(`http://${USER}:${encodeURIComponent(PASSWORD)}@[::1]:${port6}/soroban/rpc`),
+        mode: "simulate",
+      });
+      assert.deepEqual(result, RESULT, "[::1]");
+      assert.ok(requests.length > 0);
+      assertCredentialsInHeaderOnly();
+    } finally {
+      await new Promise<void>((resolve) => server6.close(() => resolve()));
     }
   });
 });
