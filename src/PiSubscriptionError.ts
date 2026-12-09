@@ -66,8 +66,8 @@ const errorMessages: Record<PiSubscriptionErrorCode, string> = {
 
 export interface PiSubscriptionErrorAdditionalData {
   data?: {
-    // The sent transaction's id (hash), when there is one. With transaction_not_confirmed the transaction may
-    // still land: look it up by this id before calling process again.
+    // The attempted transaction's hash, when available. With transaction_not_confirmed, look it up to check
+    // whether the transaction landed.
     txid?: string;
     // The contract error behind simulation_failed, when the contract raised one.
     contractErrorCode?: number;
