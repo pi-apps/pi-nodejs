@@ -33,6 +33,10 @@ Published under the npm `next` tag (`npm install pi-backend@next`). The default 
 - The `PiNetwork` constructor no longer takes a third `options` argument (`{ baseUrl }`); the Platform API URL is always `https://api.minepi.com`.
 - Payment methods throw `PiPaymentError` (with a `code`) instead of plain `Error`s or raw axios errors, and validate their arguments up front (e.g. `missing_api_key`, `invalid_wallet_private_seed`).
 
+### Changed
+
+- Dependencies: `@stellar/stellar-sdk` ^14.5.0 → ^16.4.1 (the Stellar SDK's LTS line) and `axios` ^1.8.4 → ^1.21.1. Loading 1.x on Node.js older than 22.12 throws an error that says so.
+
 ### Fixed
 
 - Requests to the Soroban RPC server made by `process` are aborted when they time out, so their connections are closed instead of being left reading a response that never ends.
