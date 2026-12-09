@@ -356,6 +356,8 @@ describe("A2U submitPayment against a Horizon stub", () => {
         assert.ok(err instanceof PiPaymentError);
         assert.equal(err.code, "unknown_error");
         assert.equal(err.txid, undefined);
+        assert.equal(err.paymentId, PAYMENT_ID);
+        assert.match(err.message, /This call signed and sent nothing: submitPayment can be called again/);
         return true;
       });
       assert.ok(!requests.some((r) => r.method === "POST" && r.path === "/transactions"));

@@ -196,6 +196,14 @@ const PRUNE_INTERVAL_MS = 60_000;
 // cancel may still have been applied by the platform, so its error says to read the payment before retrying.
 const COMPLETE_UNDECIDED_MESSAGE =
   "The platform's answer to the completion was lost, late (a platform request is aborted after 20 s) or unreadable: the payment may have been completed. Check it with getPayment before calling completePayment again.";
+// A submit that failed before anything was signed (the platform or Horizon didn't answer, or answered something the
+// SDK can't use): this call made no transaction, so it can be retried.
+const NOT_SIGNED_MESSAGE =
+  "The payment transaction couldn't be prepared (the Pi Platform or Horizon didn't answer usably). This call signed and sent nothing: submitPayment can be called again.";
+// A resubmission that failed before the envelope was sent again: this call sent nothing, and the envelope's earlier
+// sending is as unknown as before.
+const NOT_RESENT_MESSAGE =
+  "The envelope couldn't be sent again (the Pi Platform or Horizon didn't answer usably). This call sent nothing; the earlier transaction's outcome is still unknown.";
 // cancelPayment's own refusal (the platform's carries its own message): the sent transaction is on chain, or may
 // still be included until its maxTime.
 const TX_PRESENT_MESSAGE =
@@ -458,7 +466,7 @@ export default class PiNetwork {
     } catch (err) {
       if (err instanceof PiPaymentError) throw err;
       // Nothing was signed.
-      throw new PiPaymentError("unknown_error");
+      throw new PiPaymentError("unknown_error", { messageOverride: NOT_SIGNED_MESSAGE, data: { paymentId } });
     }
     return this.sendSigned(paymentId, transaction, payment.network, piHorizon, false);
   };
@@ -484,7 +492,7 @@ export default class PiNetwork {
       }
     } catch (err) {
       if (err instanceof PiPaymentError) throw err;
-      throw new PiPaymentError("unknown_error");
+      throw new PiPaymentError("unknown_error", { messageOverride: NOT_RESENT_MESSAGE, data: { paymentId } });
     }
     return this.sendSigned(paymentId, transaction, payment.network, this.getHorizonClient(payment.network), true);
   };
