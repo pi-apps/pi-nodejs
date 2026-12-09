@@ -2227,7 +2227,7 @@ for (const version of VERSIONS) {
         env.expect(s, { code: "rpc_error", sends: 0 });
       });
 
-      scenario("[cross-origin 307 redirect with credentials in rpcUrl] Authorization is not forwarded to the other origin", async (env) => {
+      scenario("[cross-origin 307 redirect with credentials in rpcUrl] not followed: rpc_error, the other origin is never contacted", async (env) => {
         const other = new Chain(env.merchant);
         const otherRpc = await startRpc(other);
         const USER = "redir-user";
@@ -2243,9 +2243,9 @@ for (const version of VERSIONS) {
             }
           };
           const s = await env.call({ rpcUrl: `http://${USER}:redirpw@127.0.0.1:${env.rpc.port}/` });
-          assert.ok(other.log.length >= 1, "the redirect was not followed");
-          for (const l of other.log) assert.equal(l.headers.authorization, undefined, "the Basic credentials were forwarded to another origin");
-          void s;
+          // With credentials the SDK follows no redirect, so the Authorization header can only reach rpcUrl's server.
+          env.expect(s, { code: "rpc_error", sends: 0 });
+          assert.equal(other.log.length, 0, "the redirect was followed to another origin");
         } finally {
           await otherRpc.close();
         }
