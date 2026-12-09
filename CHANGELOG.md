@@ -20,6 +20,11 @@ Published under the npm `next` tag (`npm install pi-backend@next`). The default 
 - The `PiNetwork` constructor no longer takes a third `options` argument (`{ baseUrl }`); the Platform API URL is always `https://api.minepi.com`.
 - Payment methods throw `PiPaymentError` (with a `code`) instead of plain `Error`s or raw axios errors, and validate their arguments up front (e.g. `missing_api_key`, `invalid_wallet_private_seed`).
 
+### Changed
+
+- Dependencies: `@stellar/stellar-sdk` ^14.5.0 → ^16.4.1 (the Stellar SDK's LTS line) and `axios` ^1.8.4 → ^1.21.1. Loading 1.x on Node.js older than 22.12 throws an error that says so.
+- Pi Blockchain requests (Horizon and Soroban RPC) go through `@stellar/stellar-sdk` 16's `fetch`-based client instead of axios, so they no longer follow `HTTP_PROXY`/`HTTPS_PROXY` by default (see "Proxies" in the README's upgrade notes). Pi Platform API requests still use axios.
+
 ### Fixed
 
 - `npm audit` reported no vulnerabilities at release time: `@stellar/stellar-sdk` 16 replaces the `toml` package (high-severity advisories) with `smol-toml`, and `axios` requires 1.21.1 or later. (`@stellar/stellar-sdk` pins its own copy of `axios`, currently 1.20.0, for its network requests; a later advisory against it is fixed by updating the Stellar SDK, or with an `overrides` entry in your app.)
