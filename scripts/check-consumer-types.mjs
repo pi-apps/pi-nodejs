@@ -1,7 +1,9 @@
 // Checks the installed tarball with Node.js and TypeScript. Run after `yarn clean && yarn build`, as a publish does,
 // so stale files in dist/ can't hide a broken build (`yarn check:consumers` does all three).
 // The type checks use the repo's own TypeScript (see devDependencies) for every setup, plus TypeScript 5.6 for the
-// CommonJS node16/nodenext setups, where TS1479 showed up before dist/cjs existed (5.6 is installed into the temp dir).
+// CommonJS node16/nodenext setups, where TS1479 showed up before dist/cjs existed, and TypeScript 5.0 (the oldest the
+// README supports) for every setup with skipLibCheck on: @types/node 22 doesn't compile on 5.0 by itself. Both older
+// versions are installed into the temp dir.
 // Child processes get a minimal environment (no npm auth tokens, a fresh npm cache and empty npmrc files; only the
 // registry, proxy and CA settings are passed on), so running this from `npm publish` doesn't hand the publish
 // credentials to `npm install`.
@@ -57,8 +59,10 @@ const npm = (args, cwd) => (npmCli ? run(process.execPath, [npmCli, ...args], cw
 
 // Exact versions, so a later release of either can't block a publish for reasons unrelated to pi-backend.
 const oldTsVersion = "5.6.3";
+const floorTsVersion = "5.0.4";
 const typesNodeVersion = "22.20.7";
 const oldTsc = path.join(tmp, "ts-old", "node_modules", "typescript", "bin", "tsc");
+const floorTsc = path.join(tmp, "ts-floor", "node_modules", "typescript", "bin", "tsc");
 
 let packed;
 try {
@@ -80,13 +84,15 @@ try {
     JSON.stringify({ private: true, dependencies: { "pi-backend": `file:./${packed.filename}`, "@types/node": typesNodeVersion } })
   );
   npm(["install", "--no-audit", "--no-fund", "--ignore-scripts", "--loglevel=error"], tmp);
-  // A separate TypeScript for the older-version checks, outside the consumer's node_modules.
-  fs.mkdirSync(path.join(tmp, "ts-old"));
-  fs.writeFileSync(
-    path.join(tmp, "ts-old", "package.json"),
-    JSON.stringify({ private: true, dependencies: { typescript: oldTsVersion } })
-  );
-  npm(["install", "--no-audit", "--no-fund", "--ignore-scripts", "--loglevel=error"], path.join(tmp, "ts-old"));
+  // Separate TypeScripts for the older-version checks, outside the consumer's node_modules.
+  for (const [dir, version] of [
+    ["ts-old", oldTsVersion],
+    ["ts-floor", floorTsVersion],
+  ]) {
+    fs.mkdirSync(path.join(tmp, dir));
+    fs.writeFileSync(path.join(tmp, dir, "package.json"), JSON.stringify({ private: true, dependencies: { typescript: version } }));
+    npm(["install", "--no-audit", "--no-fund", "--ignore-scripts", "--loglevel=error"], path.join(tmp, dir));
+  }
 } catch (error) {
   console.error(`Packing or installing failed. Files kept in ${tmp}`);
   throw error;
@@ -155,6 +161,8 @@ const runs = setups.flatMap((setup) => [
   ...(setup.oldTs
     ? [false, true].map((skipLibCheck) => ({ setup, skipLibCheck, tscPath: oldTsc, label: "-ts5.6" }))
     : []),
+  // module "preserve" (the CommonJS bundler setup) exists from TypeScript 5.4 on.
+  ...(setup.module === "preserve" ? [] : [{ setup, skipLibCheck: true, tscPath: floorTsc, label: "-ts5.0" }]),
 ]);
 for (const { setup, skipLibCheck, tscPath, label } of runs) {
   const dir = path.join(tmp, `${setup.name}${label}-skipLibCheck-${skipLibCheck}`);

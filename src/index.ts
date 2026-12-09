@@ -10,6 +10,7 @@ import { PiPaymentError, PiPaymentErrorCode } from "./PiPaymentError.js";
 import { PiPaymentApiCancelError, PiPaymentApiCompleteError, PiPaymentApiCreateError } from "./types/errors.js";
 import { SmartContract } from "./subscription.js";
 import { PiSubscriptionError } from "./PiSubscriptionError.js";
+import { warnIfProxyIgnored } from "./proxyWarning.js";
 
 // The first operation's result code, else the transaction's, from a Horizon error the SDK threw (or, for Pi Mainnet's
 // 200 answer carrying the error document, the error submitPaymentOnce makes from it). Only a 400 carries a definite
@@ -297,6 +298,7 @@ export default class PiNetwork {
     this.validateApiKey(apiKey);
 
     credentials.set(this, { keypair: StellarSdk.Keypair.fromSecret(walletPrivateSeed), api: createPlatformApiClient(apiKey) });
+    warnIfProxyIgnored();
   }
 
   public createPayment = async (payment: PaymentArgs): Promise<string> => {
