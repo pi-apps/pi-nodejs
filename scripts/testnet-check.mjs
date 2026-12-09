@@ -10,11 +10,17 @@
 //            payment id and the platform's `cancelled` status. Needs PI_API_KEY, PI_WALLET_SEED, PI_USER_UID.
 //   all      a2u then process (the default). `cancel` isn't part of it: it would only add a second payment to the
 //            run, and if its cancel call failed the open payment would block the a2u step; run it on its own.
-// Payments are only submitted on Pi Testnet: a payment the platform creates on another network is cancelled and the
-// run stops.
+// Payments are only created and submitted on Pi Testnet. Before creating one, the script checks the network on its
+// own, without asking the Platform: the Testnet Horizon URL from .env.production must report the "Pi Testnet"
+// passphrase, and the wallet of PI_WALLET_SEED must have an account there; otherwise it stops before creating
+// anything. Then a payment the platform creates on another network is cancelled and the run stops.
 // Don't run two steps at the same moment from the same wallet (see README).
 import * as StellarSdk from "@stellar/stellar-sdk";
+import dotenv from "dotenv";
+import fs from "fs";
 import PiNetwork, { SmartContract, PiSubscriptionError } from "../dist/index.js";
+
+const TESTNET_PASSPHRASE = "Pi Testnet";
 
 const need = (name) => {
   const v = process.env[name];
@@ -22,9 +28,49 @@ const need = (name) => {
   return v;
 };
 
-// Creates an A2U payment to PI_USER_UID and returns its id once the platform says it is on Pi Testnet. A payment on
-// another network is cancelled and the call throws.
+// Fetches JSON from Horizon with a timeout. Returns { status, body }; body is undefined when it isn't JSON.
+async function horizonGet(url) {
+  const response = await fetch(url, { headers: { Accept: "application/json" }, signal: AbortSignal.timeout(20000) });
+  const body = await response.json().catch(() => undefined);
+  return { status: response.status, body };
+}
+
+// Confirms, without the Platform, that the SDK's Testnet Horizon (from .env.production, which the SDK uses for a
+// "Pi Testnet" payment) is Pi Testnet and that the app wallet has an account there. Throws otherwise.
+async function confirmTestnetWallet() {
+  const env = dotenv.parse(fs.readFileSync(new URL("../.env.production", import.meta.url)));
+  const url = env.PI_BACKEND_HORIZON_TESTNET_URL?.replace(/\/+$/, "");
+  if (!url) throw new Error("PI_BACKEND_HORIZON_TESTNET_URL is missing from .env.production");
+  if (env.PI_BACKEND_HORIZON_TESTNET_PASSPHRASE !== TESTNET_PASSPHRASE) {
+    throw new Error(`.env.production's Testnet passphrase is not "${TESTNET_PASSPHRASE}": not creating a payment`);
+  }
+  if (url === env.PI_BACKEND_HORIZON_MAINNET_URL?.replace(/\/+$/, "")) {
+    throw new Error(".env.production's Testnet Horizon URL is the Mainnet one: not creating a payment");
+  }
+
+  const root = await horizonGet(`${url}/`);
+  const passphrase = root.body?.network_passphrase;
+  if (root.status !== 200 || passphrase !== TESTNET_PASSPHRASE) {
+    throw new Error(
+      `${url} reports network ${JSON.stringify(passphrase)} (HTTP ${root.status}), not "${TESTNET_PASSPHRASE}": not creating a payment`
+    );
+  }
+
+  const publicKey = StellarSdk.Keypair.fromSecret(need("PI_WALLET_SEED")).publicKey();
+  const account = await horizonGet(`${url}/accounts/${encodeURIComponent(publicKey)}`);
+  if (account.status !== 200 || account.body?.account_id !== publicKey) {
+    throw new Error(
+      `The app wallet ${publicKey} has no account on Pi Testnet (${url}, HTTP ${account.status}): not creating a payment`
+    );
+  }
+  console.log(`Pi Testnet confirmed at ${url}; app wallet ${publicKey} has an account there.`);
+}
+
+// Confirms the wallet is on Pi Testnet (see confirmTestnetWallet), then creates an A2U payment to PI_USER_UID and
+// returns its id once the platform also says it is on Pi Testnet. A payment on another network is cancelled and the
+// call throws.
 async function createTestnetPayment(pi, check) {
+  await confirmTestnetWallet();
   const id = await pi.createPayment({
     amount: Number(process.env.PI_A2U_AMOUNT ?? "0.1"),
     memo: "SDK testnet check",
@@ -37,7 +83,7 @@ async function createTestnetPayment(pi, check) {
     await pi.cancelPayment(id).catch(() => undefined); // don't leave an open payment behind
     throw e;
   });
-  if (created.network !== "Pi Testnet") {
+  if (created.network !== TESTNET_PASSPHRASE) {
     // Don't leave an open payment behind: it would block the app's next A2U payment.
     await pi.cancelPayment(id).catch((e) => console.error("Could not cancel it:", e?.code ?? e));
     throw new Error(`Payment ${id} is on "${created.network}", not "Pi Testnet": not submitting it`);
