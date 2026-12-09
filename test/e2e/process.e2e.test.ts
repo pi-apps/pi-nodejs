@@ -1,4 +1,3 @@
-/* eslint-disable @typescript-eslint/no-explicit-any */
 import { before, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
@@ -7,6 +6,8 @@ import { createRequire } from "node:module";
 import { readFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import * as StellarSdk from "@stellar/stellar-sdk";
+import type * as Pi from "../../src/index.js";
+import type { ProcessResult as SdkProcessResult, ProcessSubmitResult } from "../../src/types/subscription.js";
 
 // End-to-end failure matrix for SmartContract.Subscription.process(), run against the BUILT package
 // (dist/index.js, and dist/index.cjs through createRequire) and a REAL local HTTP server that speaks Soroban
@@ -32,11 +33,11 @@ const require = createRequire(import.meta.url);
 // The ESM build is loaded in a root before() hook rather than with a top-level await, which the tsconfig's module
 // setting doesn't allow (the suite is type-checked by `yarn type-check`). The specifier is a computed URL so that
 // type-checking doesn't need dist/ to exist.
-let esm: any;
+let esm: typeof Pi;
 before(async () => {
   esm = await import(new URL("../../dist/index.js", import.meta.url).href);
 });
-const cjs: any = require("../../dist/index.cjs");
+const cjs: typeof Pi = require("../../dist/index.cjs");
 
 const { xdr } = StellarSdk;
 const PASSPHRASE = "Pi Testnet";
@@ -56,18 +57,19 @@ const warpOn = () => {
   const t0 = realDateNow();
   scale = WARP;
   Date.now = () => t0 + (realDateNow() - t0) * WARP;
-  (globalThis as any).setTimeout = (fn: any, ms?: number, ...args: any[]) => realSetTimeout(fn, (ms ?? 0) / WARP, ...args);
+  const warped = (fn: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => realSetTimeout(fn, (ms ?? 0) / WARP, ...args);
+  Object.assign(globalThis, { setTimeout: warped });
 };
 const warpOff = () => {
   scale = 1;
   Date.now = realDateNow;
-  (globalThis as any).setTimeout = realSetTimeout;
+  Object.assign(globalThis, { setTimeout: realSetTimeout });
 };
 const vsleep = (ms: number) => new Promise<void>((resolve) => realSetTimeout(resolve, ms / scale));
 
 // Stray failures anywhere in the process.
 const stray: string[] = [];
-process.on("unhandledRejection", (reason) => stray.push(`unhandledRejection: ${String((reason as any)?.stack ?? reason)}`));
+process.on("unhandledRejection", (reason) => stray.push(`unhandledRejection: ${String(reason instanceof Error ? reason.stack : reason)}`));
 process.on("uncaughtExceptionMonitor", (err) => stray.push(`uncaughtException: ${String(err?.stack ?? err)}`));
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -99,7 +101,10 @@ const accountData = (kp: StellarSdk.Keypair, sequence: bigint | string, balance 
 // A TransactionResult for a result code ("txSuccess", "txFailed", "txBadSeq", ...), with, for txFailed, the one
 // contract call's result code ("Trapped", "ResourceLimitExceeded", "InsufficientRefundableFee", "EntryArchived", ...).
 const txResultXdr = (code: string, invoke = "Trapped") => {
-  let result: any;
+  let result: StellarSdk.xdr.TransactionResultResult;
+  // The XDR unions' factories, by name.
+  const invokeResults = xdr.InvokeHostFunctionResult as unknown as Record<string, () => StellarSdk.xdr.InvokeHostFunctionResult>;
+  const txResults = xdr.TransactionResultResult as unknown as Record<string, () => StellarSdk.xdr.TransactionResultResult>;
   if (code === "txSuccess") {
     result = xdr.TransactionResultResult.txSuccess([
       xdr.OperationResult.opInner(
@@ -109,11 +114,11 @@ const txResultXdr = (code: string, invoke = "Trapped") => {
   } else if (code === "txFailed") {
     result = xdr.TransactionResultResult.txFailed([
       xdr.OperationResult.opInner(
-        xdr.OperationResultTr.invokeHostFunction((xdr.InvokeHostFunctionResult as any)[`invokeHostFunction${invoke}`]())
+        xdr.OperationResultTr.invokeHostFunction(invokeResults[`invokeHostFunction${invoke}`]())
       ),
     ]);
   } else {
-    result = (xdr.TransactionResultResult as any)[code]();
+    result = txResults[code]();
   }
   return new xdr.TransactionResult({ feeCharged: xdr.Int64.fromString("100"), result, ext: new xdr.TransactionResultExt(0) }).toXDR(
     "base64"
@@ -326,7 +331,18 @@ type Action =
   | { kind: "big"; bytes: number; valid: boolean }
   | { kind: "delay"; ms: number; then?: Action };
 
-type Ctx = { method: string; n: number; params: any; headers: http.IncomingHttpHeaders; chain: Chain; next: () => any };
+// A JSON object as the emulator sends or receives it; fields are read by name.
+type Fields = Record<string, unknown>;
+// The params of the JSON-RPC requests the SDK sends.
+type RpcParams = { transaction?: string; hash?: string; keys?: string[] };
+type RpcRequest = { id?: unknown; method: string; params: RpcParams };
+// A getLedgerEntries entry.
+type Entry = { key: string; xdr: string; lastModifiedLedgerSeq?: number };
+// A copy of a reply without these fields.
+const without = (reply: Fields, ...fields: string[]): Fields =>
+  Object.fromEntries(Object.entries(reply).filter(([name]) => !fields.includes(name)));
+
+type Ctx = { method: string; n: number; params: RpcParams; headers: http.IncomingHttpHeaders; chain: Chain; next: () => Fields };
 type Hook = (ctx: Ctx) => Action | void | Promise<Action | void>;
 
 class Chain {
@@ -363,12 +379,12 @@ class Chain {
   multiCaller = false;
   hook?: Hook;
   counts: Record<string, number> = {};
-  log: { method: string; params: any; headers: http.IncomingHttpHeaders; url: string; at: number }[] = [];
+  log: { method: string; params: RpcParams; headers: http.IncomingHttpHeaders; url: string; at: number }[] = [];
 
   constructor(public merchant: StellarSdk.Keypair) {}
 
   sentHashes = () => this.sendRequests.map((s) => s.hash);
-  hashOf = (params: any) => new StellarSdk.Transaction(params.transaction, PASSPHRASE).hash().toString("hex");
+  hashOf = (params: RpcParams) => new StellarSdk.Transaction(String(params.transaction), PASSPHRASE).hash().toString("hex");
   methods = () => this.log.map((l) => l.method);
   count = (m: string) => this.log.filter((l) => l.method === m).length;
   simulated = () => this.simFailed;
@@ -473,12 +489,12 @@ class Chain {
     }
   }
 
-  dispatch(method: string, params: any, n: number): any {
+  dispatch(method: string, params: RpcParams, n: number): Fields {
     this.tick();
     switch (method) {
       case "getLedgerEntries": {
         const entries: unknown[] = [];
-        for (const k of params.keys as string[]) {
+        for (const k of params.keys ?? []) {
           const data = this.entryFor(xdr.LedgerKey.fromXDR(k, "base64"));
           if (data) entries.push({ key: k, xdr: data.toXDR("base64"), lastModifiedLedgerSeq: this.ledger });
         }
@@ -486,7 +502,7 @@ class Chain {
       }
       case "simulateTransaction": {
         const latest = this.simLedger ? this.simLedger(n, this) : this.ledger;
-        const base: any = { latestLedger: latest };
+        const base: Fields = { latestLedger: latest };
         if (latest === "omit") delete base.latestLedger;
         if (this.simError !== undefined) return { ...base, error: this.simError };
         const data = new StellarSdk.SorobanDataBuilder();
@@ -508,7 +524,7 @@ class Chain {
       case "sendTransaction":
         return this.send(params);
       case "getTransaction":
-        return this.getTransaction(params.hash);
+        return this.getTransaction(String(params.hash));
       default:
         throw new Error(`method not found: ${method}`);
     }
@@ -518,8 +534,8 @@ class Chain {
     return { status: "ERROR", hash, ...this.latest(), errorResultXdr: txResultXdr(code) };
   }
 
-  private send(params: any) {
-    const tx = new StellarSdk.Transaction(params.transaction, PASSPHRASE);
+  private send(params: RpcParams) {
+    const tx = new StellarSdk.Transaction(String(params.transaction), PASSPHRASE);
     const hash = tx.hash().toString("hex");
     if (!this.multiCaller) {
       for (const r of this.order) {
@@ -555,7 +571,7 @@ class Chain {
     const rec = this.txs.get(hash);
     const notFound = { status: "NOT_FOUND", ...this.latest(), oldestLedger: 1, oldestLedgerCloseTime: "1" };
     if (!rec || rec.state === "pending" || rec.state === "dropped" || Date.now() < rec.visibleAt) return notFound;
-    const base: any = {
+    const base: Fields = {
       txHash: hash,
       ...this.latest(),
       createdAt: String(Math.floor(Date.now() / 1000)),
@@ -573,7 +589,7 @@ class Chain {
       };
     }
     const o = rec.outcome as Extract<Outcome, { kind: "fail" }>;
-    const reply: any = {
+    const reply: Fields = {
       ...base,
       status: "FAILED",
       ledger: rec.ledger,
@@ -609,7 +625,7 @@ async function startRpc(chain: Chain, opts: { auth?: string; path?: string; onOt
     // too), which would only make the last poll before a deadline time out and hide the real error.
     res.setHeader("Connection", "close");
     const body = await readBody(req);
-    let rpc: any;
+    let rpc: RpcRequest;
     try {
       rpc = JSON.parse(body);
     } catch {
@@ -625,7 +641,7 @@ async function startRpc(chain: Chain, opts: { auth?: string; path?: string; onOt
       res.end("unauthorized");
       return;
     }
-    let memo: any;
+    let memo: Fields | undefined;
     const next = () => (memo ??= chain.dispatch(rpc.method, rpc.params, chain.counts[rpc.method]));
     let action: Action | void;
     try {
@@ -651,7 +667,7 @@ async function startRpc(chain: Chain, opts: { auth?: string; path?: string; onOt
   };
 }
 
-async function perform(action: Action, rpc: any, req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+async function perform(action: Action, rpc: RpcRequest, req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
   const json = (obj: unknown) => {
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, ...(obj as object) }));
@@ -714,11 +730,21 @@ const closedPort = async () => {
 // Scenario harness
 // ---------------------------------------------------------------------------------------------------------------
 
-type Settled = { ok: true; value: any; ms: number } | { ok: false; err: any; ms: number };
-type Api = { name: string; mod: any };
+// What process() resolved with (either shape), or what it threw (checked to be a PiSubscriptionError by the
+// invariants).
+type Value = ProcessSubmitResult | SdkProcessResult;
+type Failure = Partial<Pick<Pi.PiSubscriptionError, "code" | "txid" | "detail" | "firstAttempt" | "footprintGuardError" | "contractErrorCode" | "contractErrorName">> & {
+  message?: string;
+  stack?: string;
+};
+type Settled = { ok: true; value: Value; ms: number } | { ok: false; err: Failure; ms: number };
+type Api = { name: string; mod: typeof Pi };
 
 const SECRET_SEED_RE = /\bS[A-Z2-7]{55}\b/;
 const VERSIONS = ["esm", "cjs"] as const;
+
+// process() arguments that replace the usual ones (invalid ones too).
+type CallArgs = { secret?: unknown; serviceId?: unknown; offset?: unknown; limit?: unknown; options?: unknown };
 
 class Env {
   rpc!: Rpc;
@@ -737,16 +763,18 @@ class Env {
     return { rpcUrl: this.url, networkPassphrase: PASSPHRASE, contractAddress: CONTRACT, ...extra };
   }
   // Calls process() and applies the invariants. Never throws for a process() failure: returns it.
-  async call(extra: Record<string, unknown> = {}, args: { secret?: any; serviceId?: any; offset?: any; limit?: any; options?: any } = {}): Promise<Settled> {
+  async call(extra: Record<string, unknown> = {}, args: CallArgs = {}): Promise<Settled> {
     const t0 = Date.now();
     const options = "options" in args ? args.options : this.opts(extra);
-    let capTimer: any;
+    let capTimer: ReturnType<typeof realSetTimeout> | undefined;
     const cap = new Promise<never>((_, reject) => {
       capTimer = realSetTimeout(() => reject(new Error("HANG: process() did not return")), scale === 1 ? 90_000 : CAP_MS);
     });
     let settled: Settled;
     try {
-      const p = this.api.mod.SmartContract.Subscription.process(
+      // Called with arguments of any type: invalid ones are part of the matrix.
+      const run = this.api.mod.SmartContract.Subscription.process as unknown as (...args: unknown[]) => Promise<Value>;
+      const p = run(
         "secret" in args ? args.secret : this.merchant.secret(),
         "serviceId" in args ? args.serviceId : 7,
         "offset" in args ? args.offset : 0,
@@ -757,7 +785,7 @@ class Env {
       settled = { ok: true, value, ms: Date.now() - t0 };
     } catch (err) {
       if ((err as Error)?.message === "HANG: process() did not return") assert.fail("process() did not return (hang)");
-      settled = { ok: false, err, ms: Date.now() - t0 };
+      settled = { ok: false, err: err as Failure, ms: Date.now() - t0 };
     } finally {
       clearTimeout(capTimer);
     }
@@ -810,7 +838,7 @@ class Env {
 
   expect(s: Settled, spec: { code: string; txid?: "last" | "first" | "none" | string; detail?: RegExp | string; first?: "none" | "first"; sends?: number; ms?: [number, number]; contract?: [number, string] }) {
     assert.ok(!s.ok, `expected ${spec.code}, but process() resolved: ${s.ok ? JSON.stringify(s.value).slice(0, 300) : ""}`);
-    const err = (s as any).err;
+    const err = s.err;
     assert.ok(err?.code !== undefined, `not a PiSubscriptionError: ${err}`);
     assert.equal(err.code, spec.code, `code (message: ${err.message}; detail: ${err.detail})`);
     const sent = this.chain.sentHashes();
@@ -822,7 +850,7 @@ class Env {
     if (spec.first === "first") {
       assert.ok(err.firstAttempt, "firstAttempt is missing");
       assert.equal(err.firstAttempt.txid, sent[0]);
-      assert.match(err.message, new RegExp(sent[0]), "message does not name the first attempt");
+      assert.match(String(err.message), new RegExp(sent[0]), "message does not name the first attempt");
     } else if ((spec.first ?? "none") === "none") assert.equal(err.firstAttempt, undefined, "unexpected firstAttempt");
     if (spec.detail instanceof RegExp) assert.match(String(err.detail), spec.detail);
     else if (spec.detail !== undefined) assert.equal(err.detail, spec.detail);
@@ -836,8 +864,16 @@ class Env {
   }
 
   value(s: Settled) {
-    assert.ok(s.ok, `expected success, got ${(s as any).err?.code}: ${(s as any).err?.message} | detail: ${(s as any).err?.detail}`);
-    return (s as any).value;
+    if (!s.ok) assert.fail(`expected success, got ${s.err?.code}: ${s.err?.message} | detail: ${s.err?.detail}`);
+    assert.ok("txid" in s.value, "expected a submit result (with a txid)");
+    return s.value;
+  }
+
+  // The result of a simulate-mode call.
+  preview(s: Settled): SdkProcessResult {
+    if (!s.ok) assert.fail(`expected success, got ${s.err?.code}: ${s.err?.message} | detail: ${s.err?.detail}`);
+    assert.ok(!("txid" in s.value), "expected a simulate result (no txid)");
+    return s.value;
   }
 }
 
@@ -851,7 +887,7 @@ type ScenarioOpts = { todo?: string; warp?: boolean; skip?: string | boolean };
 const makeScenario = (api: Api) => {
   const scenario = (title: string, body: (env: Env) => Promise<void>, o: ScenarioOpts = {}) => {
     const name = o.todo ? `BUG: ${title}` : title;
-    const testOpts: any = {};
+    const testOpts: { todo?: string; skip?: string | boolean } = {};
     if (o.todo) testOpts.todo = o.todo;
     if (o.skip) testOpts.skip = o.skip;
     if (!HAS_RPC_CREDENTIALS && NEEDS_RPC_CREDENTIALS.test(title)) testOpts.skip = "rpcUrl credentials are not in this branch";
@@ -915,7 +951,7 @@ for (const version of VERSIONS) {
     describe("simulate mode and the happy path", () => {
       scenario("[simulate] resolves with the ProcessResult and sends nothing", async (env) => {
         const s = await env.call({ mode: "simulate" });
-        assert.deepEqual(env.value(s), { charged: 2, failed: 0, skipped: 4, total: 6 });
+        assert.deepEqual(env.preview(s), { charged: 2, failed: 0, skipped: 4, total: 6 });
         assert.deepEqual(env.chain.methods(), ["getLedgerEntries", "simulateTransaction"]);
         assert.equal(env.chain.sendRequests.length, 0);
       });
@@ -996,7 +1032,7 @@ for (const version of VERSIONS) {
           const err = env.expect(s, { code: "transaction_not_confirmed", txid: "last", detail: new RegExp(String(status)), sends: 1 });
           // The txid is a real, includable transaction: the caller can look it up, and it is the one that landed.
           env.chain.tick();
-          assert.equal(env.chain.txs.get(err.txid)?.state, "success");
+          assert.equal(env.chain.txs.get(String(err.txid))?.state, "success");
           assert.equal(env.chain.count("getTransaction"), 0, "polled although the send's outcome was a transport failure");
         });
         scenario(`[http ${status} on every getTransaction poll] transaction_not_confirmed with the txid after the deadline`, async (env) => {
@@ -1021,15 +1057,13 @@ for (const version of VERSIONS) {
         const slow = HANGS.has(fault);
         scenario(`[${fault} on getLedgerEntries] rpc_error, nothing sent${slow ? " (returns after the 30 s request timeout)" : ""}`, async (env) => {
           env.chain.hook = ({ method }) => (method === "getLedgerEntries" ? action : undefined);
-          const s = await env.call();
-          env.expect(s, { code: "rpc_error", sends: 0, ms: slow ? [29_000, 36_000] : [0, 20_000] });
-          assert.ok(String((s as any).err.detail).length < 2000, "detail is not bounded");
+          const err = env.expect(await env.call(), { code: "rpc_error", sends: 0, ms: slow ? [29_000, 36_000] : [0, 20_000] });
+          assert.ok(String(err.detail).length < 2000, "detail is not bounded");
         });
         scenario(`[${fault} on simulateTransaction] rpc_error, nothing sent${slow ? " (returns after the 30 s request timeout)" : ""}`, async (env) => {
           env.chain.hook = ({ method }) => (method === "simulateTransaction" ? action : undefined);
-          const s = await env.call();
-          env.expect(s, { code: fault.startsWith("huge valid") ? "unexpected_response" : "rpc_error", sends: 0, ms: slow ? [29_000, 36_000] : [0, 20_000] });
-          assert.ok(String((s as any).err.detail).length < 2000, "detail is not bounded");
+          const err = env.expect(await env.call(), { code: fault.startsWith("huge valid") ? "unexpected_response" : "rpc_error", sends: 0, ms: slow ? [29_000, 36_000] : [0, 20_000] });
+          assert.ok(String(err.detail).length < 2000, "detail is not bounded");
         });
         scenario(`[${fault} on sendTransaction, though the node accepted it] transaction_not_confirmed with the txid, never re-sent`, async (env) => {
           env.chain.hook = ({ method, next }) => {
@@ -1104,7 +1138,7 @@ for (const version of VERSIONS) {
 
     // -------------------------------------------------------------------------------------------------------------
     describe("sendTransaction statuses", () => {
-      const withSend = (env: Env, patch: (reply: any, hash: string) => any, process = true) => {
+      const withSend = (env: Env, patch: (reply: Fields, hash: string) => Fields, process = true) => {
         env.chain.hook = ({ method, next, params }) => {
           if (method !== "sendTransaction") return;
           const hash = env.chain.hashOf(params);
@@ -1203,7 +1237,7 @@ for (const version of VERSIONS) {
 
     // -------------------------------------------------------------------------------------------------------------
     describe("getTransaction answers", () => {
-      const patchPoll = (env: Env, patch: (reply: any, n: number) => any) => {
+      const patchPoll = (env: Env, patch: (reply: Fields, n: number) => Fields) => {
         env.chain.hook = ({ method, next, n }) => {
           if (method !== "getTransaction") return;
           return { kind: "result", result: patch(next(), n) };
@@ -1234,7 +1268,7 @@ for (const version of VERSIONS) {
         const s = await env.call(SHORT);
         const err = env.expect(s, { code: "transaction_not_confirmed", txid: "last", detail: "NOT_FOUND", sends: 1 });
         env.chain.tick();
-        assert.equal(env.chain.txs.get(err.txid)?.state, "success", "the txid names a transaction that did land (verify by txid, as documented)");
+        assert.equal(env.chain.txs.get(String(err.txid))?.state, "success", "the txid names a transaction that did land (verify by txid, as documented)");
         assert.equal(env.chain.chargedIds.size, 2);
       });
 
@@ -1244,10 +1278,7 @@ for (const version of VERSIONS) {
       });
 
       scenario("[getTransaction SUCCESS without resultMetaXdr] unexpected_response with the txid", async (env) => {
-        patchPoll(env, (r) => {
-          const { resultMetaXdr, ...rest } = r;
-          return rest;
-        });
+        patchPoll(env, (r) => without(r, "resultMetaXdr"));
         env.expect(await env.call(), { code: "unexpected_response", txid: "last", detail: /metadata/, sends: 1 });
       });
 
@@ -1308,18 +1339,12 @@ for (const version of VERSIONS) {
       });
 
       scenario("[getTransaction answers without any hash or envelope] never taken as the outcome: transaction_not_confirmed", async (env) => {
-        patchPoll(env, (r) => {
-          const { txHash, envelopeXdr, ...rest } = r;
-          return rest;
-        });
+        patchPoll(env, (r) => without(r, "txHash", "envelopeXdr"));
         env.expect(await env.call(SHORT), { code: "transaction_not_confirmed", txid: "last", detail: /did not match/, sends: 1 });
       });
 
       scenario("[getTransaction answers without a hash but with the sent envelope] taken as the outcome", async (env) => {
-        patchPoll(env, (r) => {
-          const { txHash, ...rest } = r;
-          return rest;
-        });
+        patchPoll(env, (r) => without(r, "txHash"));
         const v = env.value(await env.call(SHORT));
         assert.equal(typeof v.txid, "string");
       });
@@ -1396,8 +1421,8 @@ for (const version of VERSIONS) {
         env.chain.plan = [{ kind: "fail" }, { kind: "fail", invoke: "ResourceLimitExceeded" }];
         const s = await env.call();
         const err = env.expect(s, { code: "transaction_failed", txid: "last", first: "first", detail: "txFailed: invokeHostFunctionResourceLimitExceeded", sends: 2 });
-        assert.notEqual(err.txid, err.firstAttempt.txid);
-        assert.equal(err.firstAttempt.detail, "txFailed: invokeHostFunctionTrapped");
+        assert.notEqual(err.txid, err.firstAttempt?.txid);
+        assert.equal(err.firstAttempt?.detail, "txFailed: invokeHostFunctionTrapped");
         assert.equal(env.chain.chargedIds.size, 0, "nobody is charged");
       });
 
@@ -1423,7 +1448,7 @@ for (const version of VERSIONS) {
       scenario("[first failure lands 80 s into a 180 s window: 100 s left] the retry still runs and succeeds", async (env) => {
         env.chain.plan = [{ kind: "fail", delay: 80_000 }, { kind: "success" }];
         const v = env.value(await env.call());
-        assert.equal(v.firstAttempt.txid, env.chain.order[0].hash);
+        assert.equal(v.firstAttempt?.txid, env.chain.order[0].hash);
       });
 
       scenario("[first failure lands 100 s into a 180 s window: 80 s left] no retry is sent; transaction_failed for the first txid", async (env) => {
@@ -1509,9 +1534,9 @@ for (const version of VERSIONS) {
           }
         };
         const err = env.expect(await env.call(), { code: "transaction_not_confirmed", txid: "last", first: "first", sends: 2 });
-        assert.notEqual(err.txid, err.firstAttempt.txid);
+        assert.notEqual(err.txid, err.firstAttempt?.txid);
         env.chain.tick();
-        assert.equal(env.chain.txs.get(err.txid)?.state, "success", "the named retry txid is the one that landed");
+        assert.equal(env.chain.txs.get(String(err.txid))?.state, "success", "the named retry txid is the one that landed");
       });
 
       scenario("[retry send is rejected: ERROR txInsufficientBalance] transaction_rejected for the retry's txid with firstAttempt", async (env) => {
@@ -1581,7 +1606,7 @@ for (const version of VERSIONS) {
         env.chain.simLedger = (n, chain) => (n === 2 || n === 3 ? chain.ledger - 5 : chain.ledger);
         const v = env.value(await env.call());
         assert.equal(env.chain.count("simulateTransaction"), 4);
-        assert.equal(v.firstAttempt.txid, env.chain.order[0].hash);
+        assert.equal(v.firstAttempt?.txid, env.chain.order[0].hash);
       });
 
       scenario("[RPC stays behind the failed ledger] rpc_error 'did not reach ledger' with firstAttempt after ~15 s, retry not sent", async (env) => {
@@ -1632,7 +1657,7 @@ for (const version of VERSIONS) {
         c.simRw = [accountKey(env.merchant), dataKey("Sub", 290), dataKey("Allowance", 1, TOKEN, xdr.ContractDataDurability.temporary())];
       };
       const footprintOf = (rec: Rec) => {
-        const data = (rec.tx.toEnvelope().v1().tx().ext() as any).sorobanData();
+        const data = rec.tx.toEnvelope().v1().tx().ext().sorobanData();
         return { ro: data.resources().footprint().readOnly(), rw: data.resources().footprint().readWrite(), resources: data.resources() };
       };
 
@@ -1678,7 +1703,7 @@ for (const version of VERSIONS) {
           if (method === "getLedgerEntries" && n >= 2) {
             const r = next();
             const stray = dataKey("Stray", 1);
-            return { kind: "result", result: { ...r, entries: [...r.entries, { key: stray.toXDR("base64"), xdr: env.chain.entryFor(stray)!.toXDR("base64") }] } };
+            return { kind: "result", result: { ...r, entries: [...(r.entries as Entry[]), { key: stray.toXDR("base64"), xdr: env.chain.entryFor(stray)!.toXDR("base64") }] } };
           }
         };
         const v = env.value(await env.call());
@@ -1734,7 +1759,7 @@ for (const version of VERSIONS) {
           if (method === "getLedgerEntries" && n >= 2) {
             const r = next();
             // return the compute setting's slot with a ledger-cost entry
-            const entries = r.entries.map((e: any) => {
+            const entries = (r.entries as Entry[]).map((e) => {
               const key = xdr.LedgerKey.fromXDR(e.key, "base64");
               if (key.switch().name === "configSetting" && key.configSetting().configSettingId().name === "configSettingContractComputeV0") {
                 return { ...e, xdr: costEntries(COSTS)[1].toXDR("base64") };
@@ -1873,11 +1898,14 @@ for (const version of VERSIONS) {
         const lost = results.filter((r) => !r.ok);
         assert.equal(won.length, 1, `exactly one call may succeed, got ${won.length}`);
         assert.equal(env.chain.sendRequests.length, 2);
-        const err = lost[0] as any;
-        assert.equal(err.err.code, "transaction_not_confirmed", `${err.err.code}: ${err.err.detail}`);
-        assert.equal(err.err.detail, "NOT_FOUND");
-        assert.ok(env.chain.sentHashes().includes(err.err.txid));
-        assert.notEqual(err.err.txid, (won[0] as any).value.txid);
+        const [loser] = lost;
+        const [winner] = won;
+        assert.ok(loser && !loser.ok && winner?.ok);
+        const err = loser.err;
+        assert.equal(err.code, "transaction_not_confirmed", `${err.code}: ${err.detail}`);
+        assert.equal(err.detail, "NOT_FOUND");
+        assert.ok(env.chain.sentHashes().includes(String(err.txid)));
+        assert.notEqual(err.txid, env.value(winner).txid);
         assert.equal(env.chain.chargedIds.size, 2);
         assert.equal(env.chain.doubleCharges, 0);
       });
@@ -1897,7 +1925,7 @@ for (const version of VERSIONS) {
         env.chain.plan = [{ kind: "fail" }, { kind: "success" }];
         const [a, b] = await Promise.all([env.call({ retry: false, ...SHORT }), env.call({ retry: false, ...SHORT })]);
         for (const r of [a, b]) {
-          if (!r.ok) assert.ok(["transaction_failed", "transaction_not_confirmed", "transaction_rejected"].includes(r.err.code), r.err.code);
+          if (!r.ok) assert.ok(["transaction_failed", "transaction_not_confirmed", "transaction_rejected"].includes(String(r.err.code)), r.err.code);
         }
         assert.equal(env.chain.sendRequests.length, 2);
       });
@@ -1905,7 +1933,7 @@ for (const version of VERSIONS) {
 
     // -------------------------------------------------------------------------------------------------------------
     describe("invalid options and arguments (nothing is sent)", () => {
-      const bad: [string, any, string][] = [
+      const bad: [string, CallArgs & { extra?: Record<string, unknown> }, string][] = [
         ["merchant secret: a public key", { secret: StellarSdk.Keypair.random().publicKey() }, "invalid_merchant_secret"],
         ["merchant secret: empty string", { secret: "" }, "invalid_merchant_secret"],
         ["merchant secret: not a string", { secret: 12 }, "invalid_merchant_secret"],
@@ -1959,9 +1987,7 @@ for (const version of VERSIONS) {
       ];
       for (const [name, spec, code] of bad) {
         scenario(`[invalid ${name}] ${code}, nothing sent`, async (env) => {
-          const args: any = { ...spec };
-          const extra = args.extra;
-          delete args.extra;
+          const { extra, ...args } = spec;
           const s = await env.call(extra ?? {}, args);
           const err = env.expect(s, { code, sends: 0 });
           assert.equal(env.chain.log.length, 0, "an RPC request was made");
@@ -1982,7 +2008,7 @@ for (const version of VERSIONS) {
       scenario("[options with inherited values] inherited mode is honoured (simulate)", async (env) => {
         const options = Object.create({ mode: "simulate" });
         Object.assign(options, env.opts());
-        env.value(await env.call({}, { options }));
+        env.preview(await env.call({}, { options }));
         assert.equal(env.chain.sendRequests.length, 0);
       });
 
@@ -2094,7 +2120,7 @@ for (const version of VERSIONS) {
             const s = await env.call({ rpcUrl: full, ...SHORT });
             assert.ok(!s.ok);
             // the shared invariants already forbid the password and `rpc-user:`; the user name alone must go too
-            const text = JSON.stringify((s as any).err) + (s as any).err.detail;
+            const text = JSON.stringify(s.err) + s.err.detail;
             assert.ok(!text.includes(USER), `error contains the user name: ${text}`);
           });
         });
@@ -2134,12 +2160,12 @@ for (const version of VERSIONS) {
           }
         };
         const s = await env.call();
-        assert.ok(s.ok, `a 307 should be followed: ${(s as any).err?.code} ${(s as any).err?.detail}`);
+        assert.ok(s.ok, `a 307 should be followed: ${s.ok ? "" : `${s.err.code} ${s.err.detail}`}`);
         assert.ok(env.chain.log.some((l) => l.url === "/moved"));
       });
 
       scenario("[302 redirect on sendTransaction (POST becomes GET, body dropped)] transaction_not_confirmed with the txid, not a success, never re-sent", async (env) => {
-        env.chain.hook = ({ method, next }) => {
+        env.chain.hook = ({ method }) => {
           if (method === "sendTransaction") {
             return { kind: "status", code: 302, headers: { Location: `${env.rpc.url}/elsewhere` }, body: "" };
           }
@@ -2196,7 +2222,7 @@ for (const version of VERSIONS) {
         env.chain.hook = ({ method, next }) => {
           if (method !== "getLedgerEntries") return;
           const r = next();
-          return { kind: "result", result: { ...r, entries: [{ key: r.entries[0].key, xdr: accountData(StellarSdk.Keypair.random(), "5").toXDR("base64") }] } };
+          return { kind: "result", result: { ...r, entries: [{ key: (r.entries as Entry[])[0].key, xdr: accountData(StellarSdk.Keypair.random(), "5").toXDR("base64") }] } };
         };
         env.expect(await env.call(), { code: "unexpected_response", sends: 0, detail: /another account/ });
       });
@@ -2226,15 +2252,15 @@ for (const version of VERSIONS) {
         env.expect(await env.call({ mode: "simulate" }), { code: "state_archived", sends: 0 });
       });
 
-      const simBad: Record<string, (r: any) => any> = {
-        "no minResourceFee": ({ minResourceFee, ...r }) => r,
+      const simBad: Record<string, (r: Fields) => Fields> = {
+        "no minResourceFee": (r) => without(r, "minResourceFee"),
         "negative minResourceFee": (r) => ({ ...r, minResourceFee: "-5" }),
         "non-numeric minResourceFee": (r) => ({ ...r, minResourceFee: "lots" }),
         "numeric (not string) minResourceFee": (r) => ({ ...r, minResourceFee: 1000 }),
-        "no transactionData": ({ transactionData, ...r }) => r,
+        "no transactionData": (r) => without(r, "transactionData"),
         "garbage transactionData": (r) => ({ ...r, transactionData: "garbage" }),
-        "no results": ({ results, ...r }) => r,
-        "two results": (r) => ({ ...r, results: [r.results[0], r.results[0]] }),
+        "no results": (r) => without(r, "results"),
+        "two results": (r) => ({ ...r, results: [(r.results as unknown[])[0], (r.results as unknown[])[0]] }),
         "empty results": (r) => ({ ...r, results: [] }),
         "result xdr that is garbage": (r) => ({ ...r, results: [{ auth: [], xdr: "nope" }] }),
         "result that is a void value": (r) => ({ ...r, results: [{ auth: [], xdr: xdr.ScVal.scvVoid().toXDR("base64") }] }),
@@ -2242,11 +2268,11 @@ for (const version of VERSIONS) {
           ...r,
           results: [{ auth: [], xdr: StellarSdk.nativeToScVal({ charged: 1, failed: 0, skipped: 0, total: 1 }, { type: { charged: ["symbol", "i32"], failed: ["symbol", "u32"], skipped: ["symbol", "u32"], total: ["symbol", "u32"] } }).toXDR("base64") }],
         }),
-        "no latestLedger": ({ latestLedger, ...r }) => r,
+        "no latestLedger": (r) => without(r, "latestLedger"),
         "latestLedger 0": (r) => ({ ...r, latestLedger: 0 }),
         "error together with transactionData": (r) => ({ ...r, error: "boom" }),
-        "empty error text": ({ minResourceFee, transactionData, results, ...r }) => ({ ...r, error: "" }),
-        "non-text error": ({ minResourceFee, transactionData, results, ...r }) => ({ ...r, error: { a: 1 } }),
+        "empty error text": (r) => ({ ...without(r, "minResourceFee", "transactionData", "results"), error: "" }),
+        "non-text error": (r) => ({ ...without(r, "minResourceFee", "transactionData", "results"), error: { a: 1 } }),
         "events that are not XDR strings": (r) => ({ ...r, events: [1, 2] }),
         "reply marked _parsed": (r) => ({ ...r, _parsed: true }),
       };
@@ -2302,7 +2328,7 @@ for (const version of VERSIONS) {
       });
 
       scenario("[sendTransaction after the window already passed (clock skew: RPC clock ahead)] transaction_rejected txTooLate with the txid", async (env) => {
-        env.chain.hook = ({ method, next, params }) => {
+        env.chain.hook = ({ method, params }) => {
           if (method === "sendTransaction") {
             const hash = env.chain.hashOf(params);
             return { kind: "result", result: { status: "ERROR", hash, errorResultXdr: txResultXdr("txTooLate") } };
