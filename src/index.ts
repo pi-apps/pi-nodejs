@@ -200,17 +200,18 @@ const COMPLETE_UNDECIDED_MESSAGE =
 const MAY_HAVE_LANDED_MESSAGE =
   "The transaction was signed and may have landed, or may still land until its maxTime. Don't submit again: send the same envelope with resubmitPayment, or look the txid up on Horizon after maxTime and then complete or cancel.";
 // A submit that failed before anything was signed (the platform or Horizon didn't answer, or answered something the
-// SDK can't use): this call made no transaction, so it can be retried.
+// SDK can't use). It states only what this submission did: a resubmitPayment that joined it (calls for one payment
+// share one run) may hold an envelope that was sent earlier, so the message gives no retry advice.
 const NOT_SIGNED_MESSAGE =
-  "The payment transaction couldn't be prepared (the Pi Platform or Horizon didn't answer usably). This call signed and sent nothing: submitPayment can be called again.";
-// A resubmission that failed before the envelope was sent again: this call sent nothing, and the envelope's earlier
-// sending is as unknown as before.
+  "The payment transaction couldn't be prepared (the Pi Platform or Horizon didn't answer usably): this submission signed and sent nothing.";
+// A resubmission that failed before the envelope was sent again (only the platform is asked before that): this call
+// sent nothing, and the envelope's earlier sending is as unknown as before.
 const NOT_RESENT_MESSAGE =
-  "The envelope couldn't be sent again (the Pi Platform or Horizon didn't answer usably). This call sent nothing; the earlier transaction's outcome is still unknown.";
-// cancelPayment's own refusal (the platform's carries its own message): the sent transaction is on chain, or may
-// still be included until its maxTime.
+  "The envelope couldn't be sent again (the Pi Platform didn't answer usably): this call sent nothing, and the earlier transaction's outcome is still unknown.";
+// cancelPayment's own refusal (the platform's carries its own message): a transaction for the payment is on chain,
+// may still be included until its maxTime, or is being submitted right now (then the error has no txid yet).
 const TX_PRESENT_MESSAGE =
-  "A transaction for this payment is on chain or may still be included: complete the payment with its txid, or cancel only after its maxTime if it never lands.";
+  "A transaction for this payment is on chain, may still be included, or is being submitted: complete the payment with its txid once known, or cancel only after its maxTime if it never lands.";
 const CANCEL_UNDECIDED_MESSAGE =
   "The platform's answer to the cancel was lost, late (a platform request is aborted after 20 s) or unreadable: the payment may have been cancelled. Check it with getPayment before calling cancelPayment again.";
 
