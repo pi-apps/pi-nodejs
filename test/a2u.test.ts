@@ -198,7 +198,8 @@ describe("A2U submitPayment against a Horizon stub", () => {
     });
     const pi = new PiNetwork(API_KEY, appWallet.secret());
 
-    // As in 0.1.x, a rejected submission is reported as unknown_error (the Horizon result codes aren't read).
+    // As on the #37 base, a rejected submission is reported as unknown_error (the Horizon result codes aren't read;
+    // 0.1.3 threw the Stellar SDK's own error).
     await assert.rejects(pi.submitPayment(PAYMENT_ID), (err: unknown) => {
       assert.ok(err instanceof PiPaymentError);
       assert.equal(err.code, "unknown_error");

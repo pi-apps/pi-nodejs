@@ -29,7 +29,6 @@ Published under the npm `next` tag (`npm install pi-backend@next`). The default 
 ### Fixed
 
 - `npm audit` reported no vulnerabilities at release time. `@stellar/stellar-sdk` 16 replaces the `toml` package (high-severity advisories) with `smol-toml`. Pi Platform API requests use `axios` 1.21.1 or later. Stellar SDK 16.4.1 also installs its own copy of `axios` 1.20.0, which shows up in `npm audit`, but pi-backend's requests don't go through it: the SDK loads it only in its opt-in `@stellar/stellar-sdk/axios` and `@stellar/stellar-sdk/http-client/axios` entry points, which pi-backend doesn't import. Pi Blockchain requests use the Stellar SDK's default `fetch` client. A later advisory against that copy is fixed by updating the Stellar SDK, or with an `overrides` entry in your app.
-- Removing URL credentials from a `PiSubscriptionError`'s `detail` no longer runs past the end of a URL without credentials to a later `@` (for example in JSON text), which removed unrelated text.
 - The package's config file is found when the package is loaded as an ES module.
 - Dependencies are no longer bundled into the build, so the Stellar SDK's own `require()` calls keep working.
 - The type declarations resolve in TypeScript's `node10`, `node16`, `nodenext` and `bundler` modes, with or without `skipLibCheck`. The bare `types` and `utils` imports are now relative, and relative imports carry `.js` extensions. CommonJS consumers using conditional exports get their own declarations in `dist/cjs/`, avoiding TS1479 when TypeScript requires a CommonJS declaration.
