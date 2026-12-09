@@ -27,8 +27,13 @@ const childEnv = {
   npm_config_globalconfig: emptyGlobalNpmrc,
   npm_config_update_notifier: "false",
 };
-// Windows needs these to start processes and resolve temp paths; none of them hold credentials.
-for (const name of ["SystemRoot", "SYSTEMROOT", "ComSpec", "PATHEXT", "TEMP", "TMP", "TMPDIR"]) {
+// Windows needs the first group to start processes and resolve temp paths. The rest let npm reach the registry from
+// behind a proxy or with a custom CA, as the publishing machine does. None of them hold publish credentials (a proxy
+// URL can hold proxy credentials, which npm only sends to the proxy).
+const passThrough = ["SystemRoot", "SYSTEMROOT", "ComSpec", "PATHEXT", "TEMP", "TMP", "TMPDIR"];
+passThrough.push("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "NO_PROXY", "no_proxy", "NODE_EXTRA_CA_CERTS");
+passThrough.push("npm_config_registry", "npm_config_proxy", "npm_config_https_proxy", "npm_config_noproxy", "npm_config_cafile");
+for (const name of passThrough) {
   if (process.env[name] !== undefined) childEnv[name] = process.env[name];
 }
 
@@ -49,7 +54,9 @@ const npmCli = findNpmCli();
 if (!npmCli && process.platform === "win32") throw new Error("Could not find npm-cli.js next to " + process.execPath);
 const npm = (args, cwd) => (npmCli ? run(process.execPath, [npmCli, ...args], cwd) : run("npm", args, cwd));
 
-const oldTsVersion = "~5.6.0";
+// Exact versions, so a later release of either can't block a publish for reasons unrelated to pi-backend.
+const oldTsVersion = "5.6.3";
+const typesNodeVersion = "22.20.7";
 const oldTsc = path.join(tmp, "ts-old", "node_modules", "typescript", "bin", "tsc");
 
 let packed;
@@ -69,7 +76,7 @@ try {
   if (missing.length) throw new Error(`${packed.filename} lacks ${missing.join(", ")}`);
   fs.writeFileSync(
     path.join(tmp, "package.json"),
-    JSON.stringify({ private: true, dependencies: { "pi-backend": `file:./${packed.filename}`, "@types/node": "22" } })
+    JSON.stringify({ private: true, dependencies: { "pi-backend": `file:./${packed.filename}`, "@types/node": typesNodeVersion } })
   );
   npm(["install", "--no-audit", "--no-fund", "--ignore-scripts", "--loglevel=error"], tmp);
   // A separate TypeScript for the older-version checks, outside the consumer's node_modules.
