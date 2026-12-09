@@ -1942,6 +1942,44 @@ describe("A2U cancelPayment: confirmed transactions and transactions the caller 
     assert.equal(posts(), 0);
   });
 
+  it("after a stored txid alone is found on chain, the instance refuses to pay again or cancel, also a day later, until completePayment confirms it", async (t) => {
+    const stored = await lostSubmit(new PiNetwork(API_KEY, appWallet.secret()));
+    const now = { wall: Date.now.bind(Date), mono: performance.now.bind(performance) };
+    const past = pastWindow();
+    let shift = past;
+    t.mock.method(Date, "now", () => now.wall() + shift);
+    t.mock.method(performance, "now", () => now.mono() + shift);
+    override = (req) =>
+      req.path === `/transactions/${stored.txid}`
+        ? { status: 200, body: { successful: true, hash: stored.txid } }
+        : req.path.endsWith("/cancel")
+          ? { status: 200, body: cancelled() }
+          : undefined;
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+    await assert.rejects(pi.cancelPayment(PAYMENT_ID, { txid: stored.txid, maxTime: stored.maxTime }), refusedWith("payment_tx_present", stored.txid));
+    // Another envelope this wallet signed for the payment (a rebuilt transaction): refused, nothing sent.
+    const rebuilt = StellarSdk.TransactionBuilder.cloneFrom(new StellarSdk.Transaction(stored.envelopeXdr, "Pi Testnet"), { fee: "200000" }).build();
+    rebuilt.sign(appWallet);
+    requests = [];
+    // A day and more later: still remembered, like a transaction the instance sent and Horizon confirmed.
+    for (const later of [0, 25 * 3600_000]) {
+      shift = past + later;
+      await assert.rejects(pi.submitPayment(PAYMENT_ID), refusedWith("payment_already_has_linked_txid", stored.txid));
+      await assert.rejects(pi.resubmitPayment(PAYMENT_ID, rebuilt.toXDR()), refusedWith("payment_already_has_linked_txid", stored.txid));
+      await assert.rejects(pi.cancelPayment(PAYMENT_ID), refusedWith("payment_tx_present", stored.txid));
+    }
+    assert.equal(posts(), 0);
+    assert.equal(cancelRequests(), 0);
+    const completed = {
+      ...payment(),
+      status: { ...payment().status, developer_completed: true, transaction_verified: true },
+      transaction: { txid: stored.txid, verified: true, _link: "" },
+    };
+    override = (req) => (req.path.endsWith("/complete") ? { status: 200, body: completed } : undefined);
+    await pi.completePayment(PAYMENT_ID, stored.txid);
+    assert.equal((pi as unknown as { sentTransactions: Map<string, unknown> }).sentTransactions.has(PAYMENT_ID), false);
+  });
+
   it("after a restart and the window, cancels when Horizon doesn't have the stored transaction once its ledgers are past maxTime, not before", async (t) => {
     const stored = await lostSubmit(new PiNetwork(API_KEY, appWallet.secret()));
     warpClocks(t, pastWindow());
