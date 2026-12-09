@@ -178,6 +178,7 @@ Use the full path that `which node` prints, and keep the secrets in the app's `.
    import PiNetwork from "pi-backend";                // ES modules / TypeScript
    const PiNetwork = require("pi-backend").default;  // CommonJS
    ```
+   Load it with one module system across your app. `import` and `require()` get separate copies of the package: `dist/index.js` and `dist/index.cjs` at runtime, and two sets of type declarations (`dist/` and `dist/cjs/`). If one file `import`s it and another `require()`s it, an error thrown by one copy isn't an instance of the other copy's class, so `err instanceof PiPaymentError` (or `PiSubscriptionError`) returns `false` at runtime. TypeScript doesn't warn about it: both declaration trees describe the same shapes, so the types match while the runtime check fails. If you can't avoid mixing them, check `err.code` instead of `instanceof`.
 4. **The constructor no longer takes a third `options` argument.** In 0.1.x, `new PiNetwork(apiKey, walletPrivateSeed, { baseUrl })` could point the SDK at another Platform API host. 1.x always uses `https://api.minepi.com`, so drop the third argument:
    ```javascript
    const pi = new PiNetwork(apiKey, walletPrivateSeed);

@@ -2,14 +2,14 @@
 // the ESM build the dependencies load first; see nodeVersion.ts).
 import "./nodeVersion.js";
 import * as StellarSdk from "@stellar/stellar-sdk";
-import { NetworkPassphrase, PaymentArgs, PaymentDTO, SentTransaction, TransactionData } from "./types";
-import { createPlatformApiClient, isMainnet, isSubmitTransactionErrorResponse } from "./utils";
-import { config } from "./config";
+import { NetworkPassphrase, PaymentArgs, PaymentDTO, SentTransaction, TransactionData } from "./types/index.js";
+import { createPlatformApiClient, isMainnet, isSubmitTransactionErrorResponse } from "./utils.js";
+import { config } from "./config.js";
 import { AxiosInstance, isAxiosError } from "axios";
-import { PiPaymentError, PiPaymentErrorCode } from "./PiPaymentError";
-import { PiPaymentApiCancelError, PiPaymentApiCompleteError, PiPaymentApiCreateError } from "./types/errors";
-import { SmartContract } from "./subscription";
-import { PiSubscriptionError } from "./PiSubscriptionError";
+import { PiPaymentError, PiPaymentErrorCode } from "./PiPaymentError.js";
+import { PiPaymentApiCancelError, PiPaymentApiCompleteError, PiPaymentApiCreateError } from "./types/errors.js";
+import { SmartContract } from "./subscription.js";
+import { PiSubscriptionError } from "./PiSubscriptionError.js";
 
 // The first operation's result code, else the transaction's, from a Horizon error the SDK threw. Only an HTTP 400
 // answer carries a definite rejection (a gateway's 5xx can wrap anything), and nothing here may throw: the caller
@@ -1053,6 +1053,6 @@ export type {
   ProcessOptions,
   ProcessResult,
   ProcessSubmitResult,
-} from "./types/subscription";
-export type { PiSubscriptionErrorCode } from "./PiSubscriptionError";
-export type { SentTransaction } from "./types";
+} from "./types/subscription.js";
+export type { PiSubscriptionErrorCode } from "./PiSubscriptionError.js";
+export type { SentTransaction } from "./types/index.js";

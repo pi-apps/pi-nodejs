@@ -1,6 +1,6 @@
 import axios from "axios";
-import { config } from "./config";
-import { NetworkPassphrase } from "./types";
+import { config } from "./config.js";
+import { NetworkPassphrase } from "./types/index.js";
 
 export const createPlatformApiClient = (apiKey: string) => {
   const axiosClient = axios.create({
@@ -71,7 +71,7 @@ export interface SubmitTransactionErrorResponse {
   type: string;
 }
 
-export const isSubmitTransactionErrorResponse = (response: any): response is SubmitTransactionErrorResponse => {
+export const isSubmitTransactionErrorResponse = (response: unknown): response is SubmitTransactionErrorResponse => {
   if (typeof response !== "object" || response === null) return false;
   const { title, status } = response as SubmitTransactionErrorResponse;
   return typeof title === "string" && typeof status === "number";
