@@ -10,6 +10,7 @@ import { PiPaymentError } from "./PiPaymentError.js";
 import { PiPaymentApiCancelError, PiPaymentApiCompleteError, PiPaymentApiCreateError } from "./types/errors.js";
 import { SmartContract } from "./subscription.js";
 import { PiSubscriptionError } from "./PiSubscriptionError.js";
+import { warnIfProxyIgnored } from "./proxyWarning.js";
 
 export default class PiNetwork {
   private api: AxiosInstance;
@@ -22,6 +23,7 @@ export default class PiNetwork {
 
     this.myKeypair = StellarSdk.Keypair.fromSecret(walletPrivateSeed);
     this.api = createPlatformApiClient(apiKey);
+    warnIfProxyIgnored();
   }
 
   public createPayment = async (payment: PaymentArgs): Promise<string> => {
