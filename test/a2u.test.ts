@@ -86,6 +86,10 @@ const pastWindow = () => SERVER_DATE + 3600_000 - Date.now();
 
 // The close time of the latest ledger the stub reports: far past any transaction window by default.
 let ledgerClosedAt = "2099-01-01T00:00:00Z";
+// The latest ledger's sequence, and the oldest ledger Horizon keeps history for (root history_elder_ledger): full
+// history by default. undefined leaves the field out.
+const LATEST_LEDGER = 1_000_000;
+let historyElder: unknown = 1;
 let server: http.Server;
 let requests: Request[];
 let platformPayment: PaymentDTO;
@@ -116,9 +120,9 @@ const route = (req: Request): Reply => {
   }
   if (req.method === "GET" && req.path === "/fee_stats")
     return { status: 200, body: { last_ledger_base_fee: BASE_FEE } };
-  if (req.method === "GET" && req.path === "/") return { status: 200, body: {} };
+  if (req.method === "GET" && req.path === "/") return { status: 200, body: { history_elder_ledger: historyElder } };
   if (req.method === "GET" && req.path === "/ledgers") {
-    return { status: 200, body: { _embedded: { records: [{ closed_at: ledgerClosedAt }] }, _links: {} } };
+    return { status: 200, body: { _embedded: { records: [{ sequence: LATEST_LEDGER, closed_at: ledgerClosedAt }] }, _links: {} } };
   }
   if (req.method === "POST" && req.path === "/transactions") return submitReply(req.body);
   return { status: 404, body: { title: "Resource Missing", status: 404 } };
@@ -181,6 +185,7 @@ beforeEach(() => {
   override = null;
   requests = [];
   ledgerClosedAt = "2099-01-01T00:00:00Z";
+  historyElder = 1;
   platformPayment = payment();
   submitReply = () => ({
     status: 200,
@@ -1246,6 +1251,31 @@ describe("A2U submitPayment against a Horizon stub", () => {
     });
   }
 
+  for (const resultXdr of [undefined, null, 7]) {
+    it(`reports an unknown outcome and keeps the guard unconfirmed for a success reply whose result_xdr is ${JSON.stringify(resultXdr)}`, async (t) => {
+      submitReply = () => ({
+        status: 200,
+        body: { hash: postedTransaction().hash().toString("hex"), successful: true, ledger: 7, ...(resultXdr === undefined ? {} : { result_xdr: resultXdr }) },
+      });
+      const pi = new PiNetwork(API_KEY, appWallet.secret());
+      await assert.rejects(pi.submitPayment(PAYMENT_ID), (err: unknown) => {
+        assert.ok(err instanceof PiPaymentError);
+        assert.equal(err.code, "unknown_error");
+        assert.equal(err.txid, postedTransaction().hash().toString("hex"));
+        return true;
+      });
+      const entry = (pi as unknown as { sentTransactions: Map<string, { confirmed: boolean }> }).sentTransactions.get(PAYMENT_ID);
+      assert.equal(entry?.confirmed, false, "not confirmed: the guard waits for the window and a lookup");
+      await assert.rejects(pi.submitPayment(PAYMENT_ID), (err: unknown) => err instanceof PiPaymentError && err.code === "payment_already_has_linked_txid");
+      // After the window, cancelPayment looks the transaction up instead of refusing outright.
+      warpClocks(t, pastWindow());
+      requests = [];
+      override = (req) => (req.path.endsWith("/cancel") ? { status: 200, body: { ...payment(), status: { ...payment().status, cancelled: true } } } : undefined);
+      await pi.cancelPayment(PAYMENT_ID);
+      assert.ok(requests.some((r) => r.path.startsWith("/transactions/")));
+    });
+  }
+
   it("rejects a successful response for a different transaction", async () => {
     const hash = "ab".repeat(32);
     submitReply = () => ({ status: 200, body: { id: hash, hash, successful: true } });
@@ -2244,5 +2274,141 @@ describe("A2U cancelPayment: confirmed transactions and transactions the caller 
       assert.doesNotMatch(err.message, /may have been cancelled/);
       return true;
     });
+  });
+});
+
+describe("A2U cancelPayment when Horizon's history may not reach the transaction's window", () => {
+  const notFound = { status: 404, body: { type: "not_found", title: "Resource Missing", status: 404 } };
+  const cancelled = () => ({ ...payment(), status: { ...payment().status, cancelled: true } });
+  const cancelRequests = () => requests.filter((r) => r.method === "POST" && r.path.endsWith("/cancel")).length;
+  const lostSubmit = async (pi: PiNetwork) => {
+    submitReply = () => ({ status: 503, body: { title: "Service Unavailable", status: 503 } });
+    const err = await pi.submitPayment(PAYMENT_ID).then(
+      () => assert.fail("expected an unknown outcome"),
+      (e: unknown) => e as PiPaymentError
+    );
+    assert.ok(err instanceof PiPaymentError && typeof err.txid === "string" && typeof err.maxTime === "number");
+    return { txid: err.txid, maxTime: err.maxTime };
+  };
+  const notFoundThenCancel = (txid: string, root?: Reply) => (req: Request): Reply | undefined =>
+    req.path === `/transactions/${txid}` ? notFound : req.path.endsWith("/cancel") ? { status: 200, body: cancelled() } : req.path === "/" ? root : undefined;
+  const prunedRefusal = (txid: string) => (err: unknown) => {
+    assert.ok(err instanceof PiPaymentError, String(err));
+    assert.equal(err.code, "unknown_error");
+    assert.equal(err.txid, txid);
+    assert.match(err.message, /no longer keeps history/);
+    return true;
+  };
+
+  it("doesn't cancel on a 404 when Horizon's oldest ledger is later than the first one the transaction could have landed in, or can't be read", async (t) => {
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+    const { txid } = await lostSubmit(pi);
+    warpClocks(t, pastWindow());
+    const roots: Array<[string, Reply | undefined, unknown]> = [
+      ["history pruned to the latest ledger", undefined, LATEST_LEDGER],
+      ["no history_elder_ledger", undefined, undefined],
+      ["a history_elder_ledger that isn't an integer", undefined, "1"],
+      ["history_elder_ledger 0", undefined, 0],
+      ["the root unreadable (503)", { status: 503, body: {} }, 1],
+    ];
+    for (const [label, root, elder] of roots) {
+      historyElder = elder;
+      override = notFoundThenCancel(txid, root);
+      requests = [];
+      await assert.rejects(pi.cancelPayment(PAYMENT_ID), prunedRefusal(txid), label);
+      assert.equal(cancelRequests(), 0, label);
+    }
+  });
+
+  it("counts back from the latest ledger at one ledger a second: history that reaches that far allows the cancel, one ledger less doesn't", async (t) => {
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+    const { txid, maxTime } = await lostSubmit(pi);
+    warpClocks(t, pastWindow());
+    // The latest ledger closed 10 s after maxTime: the transaction was signed at least 180 s (+ a 90 s margin) before
+    // maxTime, so it could have landed in a ledger up to 280 ledgers back.
+    ledgerClosedAt = new Date((maxTime + 10) * 1000).toISOString();
+    override = notFoundThenCancel(txid);
+    historyElder = LATEST_LEDGER - 280 + 1;
+    await assert.rejects(pi.cancelPayment(PAYMENT_ID), prunedRefusal(txid));
+    assert.equal(cancelRequests(), 0);
+    historyElder = LATEST_LEDGER - 280;
+    const answer = await pi.cancelPayment(PAYMENT_ID);
+    assert.equal(answer.status.cancelled, true);
+  });
+
+  it("applies the same rule to a transaction the caller stored, after a restart", async (t) => {
+    const stored = await lostSubmit(new PiNetwork(API_KEY, appWallet.secret()));
+    warpClocks(t, pastWindow());
+    historyElder = LATEST_LEDGER;
+    override = notFoundThenCancel(stored.txid);
+    await assert.rejects(new PiNetwork(API_KEY, appWallet.secret()).cancelPayment(PAYMENT_ID, stored), prunedRefusal(stored.txid));
+    assert.equal(cancelRequests(), 0);
+  });
+});
+
+describe("A2U platform answers: naming what is wrong, and completions without transaction.verified", () => {
+  it("names the missing or invalid field of an untrusted platform answer, without any of its values", async () => {
+    const secretLooking = "SB7SECRETLOOKINGVALUEXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX";
+    const flags = payment().status;
+    const cases: Array<[string, unknown]> = [
+      ["status.cancelled", { ...payment(), memo: secretLooking, status: { ...flags, cancelled: undefined } }],
+      ["status.developer_completed", { ...payment(), status: { ...flags, developer_completed: secretLooking } }],
+      ["status", { ...payment(), status: secretLooking }],
+      ["transaction", { ...payment(), transaction: undefined }],
+      ["transaction.txid", { ...payment(), transaction: { verified: false, _link: secretLooking } }],
+      ["transaction.verified", { ...payment(), transaction: null, status: { ...flags, transaction_verified: true } }],
+    ];
+    for (const [field, body] of cases) {
+      override = (req) => (req.method === "GET" && req.path === `/v2/payments/${PAYMENT_ID}` ? { status: 200, body } : undefined);
+      await assert.rejects(new PiNetwork(API_KEY, appWallet.secret()).submitPayment(PAYMENT_ID), (err: unknown) => {
+        assert.ok(err instanceof PiPaymentError && err.code === "unknown_error", field);
+        assert.ok(err.message.includes(field === "transaction.verified" ? "status.transaction_verified" : field), `${field}: ${err.message}`);
+        assert.ok(!err.message.includes(secretLooking) && !JSON.stringify(err).includes(secretLooking), field);
+        return true;
+      });
+    }
+    // completePayment and cancelPayment name it too, next to the advice to check the payment.
+    const txid = "ab".repeat(32);
+    override = (req) =>
+      req.method === "POST" && /\/(complete|cancel)$/.test(req.path)
+        ? { status: 200, body: { ...payment(), transaction: { txid, verified: "yes", _link: "" } } }
+        : undefined;
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+    await assert.rejects(pi.completePayment(PAYMENT_ID, txid), (err: unknown) => {
+      assert.ok(err instanceof PiPaymentError && err.code === "unknown_error");
+      assert.match(err.message, /getPayment.*transaction\.verified is missing, invalid or inconsistent/);
+      return true;
+    });
+    await assert.rejects(pi.cancelPayment(PAYMENT_ID), (err: unknown) => {
+      assert.ok(err instanceof PiPaymentError && err.code === "unknown_error");
+      assert.match(err.message, /getPayment.*transaction\.verified is missing/);
+      return true;
+    });
+    // getPayment names an answer for another payment.
+    override = (req) => (req.method === "GET" ? { status: 200, body: { ...payment(), identifier: "other" } } : undefined);
+    await assert.rejects(pi.getPayment(PAYMENT_ID), (err: unknown) => err instanceof PiPaymentError && /identifier/.test(err.message));
+  });
+
+  it("returns a completion whose transaction has no verified flag as it is, and keeps the guard", async () => {
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+    const txid = await pi.submitPayment(PAYMENT_ID);
+    const answer = {
+      ...payment(),
+      status: { ...payment().status, developer_completed: true, transaction_verified: true },
+      transaction: { txid, _link: "" }, // no `verified`
+    };
+    override = (req) => (req.path.endsWith("/complete") ? { status: 200, body: answer } : undefined);
+    const result = await pi.completePayment(PAYMENT_ID, txid);
+    assert.deepEqual(result, answer);
+    // The guard stays: the completion isn't confirmed as verified.
+    assert.equal((pi as unknown as { sentTransactions: Map<string, unknown> }).sentTransactions.has(PAYMENT_ID), true);
+    override = null;
+    await assert.rejects(pi.submitPayment(PAYMENT_ID), (err: unknown) => err instanceof PiPaymentError && err.code === "payment_already_has_linked_txid" && err.txid === txid);
+    await assert.rejects(pi.cancelPayment(PAYMENT_ID), (err: unknown) => err instanceof PiPaymentError && err.code === "payment_tx_present");
+    // Once the platform says verified, the guard is lifted.
+    override = (req) =>
+      req.path.endsWith("/complete") ? { status: 200, body: { ...answer, transaction: { txid, verified: true, _link: "" } } } : undefined;
+    await pi.completePayment(PAYMENT_ID, txid);
+    assert.equal((pi as unknown as { sentTransactions: Map<string, unknown> }).sentTransactions.has(PAYMENT_ID), false);
   });
 });

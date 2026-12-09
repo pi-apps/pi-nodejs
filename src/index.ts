@@ -126,41 +126,61 @@ const xdrAgrees = (
 
 // The state of a platform answer for a payment: booleans for the status flags, and the linked transaction as null or
 // an object with a string txid. Anything else can't be acted on.
-const paymentState = (
-  data: PaymentDTO
-): { cancelled: boolean; completed: boolean; verified: boolean; txid: string | null; txVerified: boolean | undefined } | undefined => {
+type PaymentState = { cancelled: boolean; completed: boolean; verified: boolean; txid: string | null; txVerified: boolean | undefined };
+
+// The same, or what is wrong with the answer: the name of the field that is missing, invalid or contradicts another
+// (names only, never values).
+const readPaymentState = (data: PaymentDTO): PaymentState | { problem: string } => {
   const { status, transaction } = data as { status?: Record<string, unknown>; transaction?: unknown };
-  if (typeof status !== "object" || status === null) return undefined;
-  if (
-    typeof status.developer_approved !== "boolean" ||
-    typeof status.transaction_verified !== "boolean" ||
-    typeof status.cancelled !== "boolean" ||
-    typeof status.user_cancelled !== "boolean" ||
-    typeof status.developer_completed !== "boolean"
-  ) {
-    return undefined;
+  if (typeof status !== "object" || status === null) return { problem: "status" };
+  for (const flag of ["developer_approved", "transaction_verified", "cancelled", "user_cancelled", "developer_completed"]) {
+    if (typeof status[flag] !== "boolean") return { problem: `status.${flag}` };
   }
   let txid: string | null = null;
   let txVerified: boolean | undefined;
   if (transaction !== null && transaction !== undefined) {
-    if (typeof transaction !== "object" || typeof (transaction as { txid?: unknown }).txid !== "string" || (transaction as { txid: string }).txid === "") {
-      return undefined;
+    if (typeof transaction !== "object") return { problem: "transaction" };
+    if (typeof (transaction as { txid?: unknown }).txid !== "string" || (transaction as { txid: string }).txid === "") {
+      return { problem: "transaction.txid" };
     }
     txid = (transaction as { txid: string }).txid;
     const verified = (transaction as { verified?: unknown }).verified;
-    if (verified !== undefined && typeof verified !== "boolean") return undefined;
+    if (verified !== undefined && typeof verified !== "boolean") return { problem: "transaction.verified" };
     txVerified = verified;
   }
   // A payment can't be both completed and cancelled, and a verified transaction needs a transaction.
-  if (status.transaction_verified && txid === null) return undefined;
-  if (status.transaction_verified && txVerified === false) return undefined;
-  const cancelled = status.cancelled || status.user_cancelled;
-  if (cancelled && status.developer_completed) return undefined;
-  return { cancelled, completed: status.developer_completed, verified: status.transaction_verified, txid, txVerified };
+  if (status.transaction_verified && txid === null) return { problem: "status.transaction_verified (true without a transaction)" };
+  if (status.transaction_verified && txVerified === false) {
+    return { problem: "status.transaction_verified (true while transaction.verified is false)" };
+  }
+  const cancelled = (status.cancelled as boolean) || (status.user_cancelled as boolean);
+  if (cancelled && status.developer_completed) return { problem: "status.developer_completed (true for a cancelled payment)" };
+  return {
+    cancelled,
+    completed: status.developer_completed as boolean,
+    verified: status.transaction_verified as boolean,
+    txid,
+    txVerified,
+  };
+};
+
+// The message for a platform answer that can't be acted on, naming what is wrong with it.
+const answerProblem = (problem: string, prefix?: string): string =>
+  `${prefix ? `${prefix} ` : ""}The Pi Platform's answer can't be trusted: ${problem} is missing, invalid or inconsistent.`;
+
+// What is wrong with a platform answer about a payment, if anything: the field name only.
+const paymentAnswerProblem = (data: unknown, paymentId: string): string | undefined => {
+  if (typeof data !== "object" || data === null) return "the answer body (not an object)";
+  if ((data as { identifier?: unknown }).identifier !== paymentId) return "identifier (not the payment asked about)";
+  if ((data as { transaction?: unknown }).transaction === undefined) return "transaction";
+  const read = readPaymentState(data as PaymentDTO);
+  return "problem" in read ? read.problem : undefined;
 };
 
 // How long past a transaction's validity window it may still be included: the ledger close time can trail the clock.
 const INCLUSION_GRACE_MS = 10_000;
+// Extra time before a transaction's window that Horizon's history must still cover (signing, clock differences).
+const HISTORY_MARGIN_MS = 90_000;
 
 // How long this instance keeps remembering a sent transaction (and a cancel that got no decision) after the
 // transaction's validity window has ended. Never less than the window: the guard stays while the transaction may
@@ -381,7 +401,9 @@ export default class PiNetwork {
     // (cancelled, completed, linked to a transaction).
     const payment = await withDeadline(this.getPayment(paymentId), config.PI_BACKEND_HORIZON_TIMEOUT_MS);
     // The platform must have answered for the payment that was asked for: its identifier goes on chain as the memo.
-    if (payment.identifier !== paymentId) throw new PiPaymentError("unknown_error");
+    if (payment.identifier !== paymentId) {
+      throw new PiPaymentError("unknown_error", { messageOverride: answerProblem("identifier (not the payment asked about)") });
+    }
     // The platform reports "no transaction yet" as null and the state as a status object. An answer without them
     // can't be trusted to say that the payment is open. A linked transaction is reported first: its txid is what
     // the caller needs, whatever else is wrong with the answer.
@@ -389,9 +411,8 @@ export default class PiNetwork {
     if (typeof linkedTxid === "string" && linkedTxid !== "") {
       throw new PiPaymentError("payment_already_has_linked_txid", { data: { paymentId, txid: linkedTxid } });
     }
-    if (payment.transaction === undefined || paymentState(payment) === undefined) {
-      throw new PiPaymentError("unknown_error");
-    }
+    const problem = paymentAnswerProblem(payment, paymentId);
+    if (problem !== undefined) throw new PiPaymentError("unknown_error", { messageOverride: answerProblem(problem) });
     // Money must not go out for a payment the platform has closed.
     const { status } = payment;
     if (status.cancelled || status.user_cancelled) {
@@ -540,6 +561,8 @@ export default class PiNetwork {
         response.hash === submittedTxid &&
         Number.isInteger(response.ledger) &&
         response.ledger > 0 &&
+        // The result must be there and say success for this transaction: an absent one proves nothing.
+        typeof (response as { result_xdr?: unknown }).result_xdr === "string" &&
         xdrAgrees(response as { envelope_xdr?: unknown; result_xdr?: unknown }, transaction, true)
       ) {
         // Horizon confirmed the inclusion: the payment is paid, and a later lookup that can't find it (a lagging
@@ -602,13 +625,20 @@ export default class PiNetwork {
     const known = { messageOverride: COMPLETE_UNDECIDED_MESSAGE, data: typeof txid === "string" ? { paymentId, txid } : undefined };
     try {
       const response = await this.#api.post<PaymentDTO>(`${paymentPath(paymentId)}/complete`, { txid });
-      if (!isPaymentAnswer(response.data, paymentId)) throw new PiPaymentError("unknown_error", known);
-      const state = paymentState(response.data);
+      // An answer that can't be trusted names the field that is wrong (never its value).
+      const untrusted = (problem: string) =>
+        new PiPaymentError("unknown_error", { ...known, messageOverride: answerProblem(problem, COMPLETE_UNDECIDED_MESSAGE) });
+      if (!isPaymentAnswer(response.data, paymentId)) {
+        throw untrusted(paymentAnswerProblem(response.data, paymentId) ?? "identifier");
+      }
+      const read = readPaymentState(response.data);
+      if ("problem" in read) throw untrusted(read.problem);
+      const state = read;
       // A payment can't be completed without a transaction.
-      if (state === undefined || (state.completed && state.txid === null)) throw new PiPaymentError("unknown_error", known);
+      if (state.completed && state.txid === null) throw untrusted("transaction (null for a completed payment)");
       // The answer must be about the transaction that was asked to be completed.
       if (state.txid !== null && state.txid.toLowerCase() !== String(txid).toLowerCase()) {
-        throw new PiPaymentError("unknown_error", known);
+        throw untrusted("transaction.txid (not the txid asked to complete)");
       }
       // The guard is lifted only when the platform confirms the payment is completed with the transaction that was
       // sent for it.
@@ -637,7 +667,11 @@ export default class PiNetwork {
   public getPayment = async (paymentId: string): Promise<PaymentDTO> => {
     try {
       const response = await this.#api.get<PaymentDTO>(paymentPath(paymentId));
-      if (!isPaymentAnswer(response.data, paymentId)) throw new PiPaymentError("unknown_error");
+      if (!isPaymentAnswer(response.data, paymentId)) {
+        throw new PiPaymentError("unknown_error", {
+          messageOverride: answerProblem(paymentAnswerProblem(response.data, paymentId) ?? "identifier"),
+        });
+      }
       return response.data;
     } catch (err) {
       if (err instanceof PiPaymentError) throw err;
@@ -685,8 +719,11 @@ export default class PiNetwork {
     const linkedTxid = payment.transaction?.txid;
     if (typeof linkedTxid === "string" && linkedTxid !== "") return undefined;
     // The network says where to look the transaction up: an answer that doesn't say which can't be acted on.
-    if (paymentState(payment) === undefined || (payment.network !== "Pi Network" && payment.network !== "Pi Testnet")) {
-      throw new PiPaymentError("unknown_error", { data: { paymentId } });
+    const problem =
+      paymentAnswerProblem(payment, paymentId) ??
+      (payment.network !== "Pi Network" && payment.network !== "Pi Testnet" ? "network" : undefined);
+    if (problem !== undefined) {
+      throw new PiPaymentError("unknown_error", { messageOverride: answerProblem(problem), data: { paymentId } });
     }
     const network = payment.network;
     if (envelopeXdr === undefined) {
@@ -826,16 +863,44 @@ export default class PiNetwork {
       // Not found is only conclusive once Horizon has ingested ledgers closed after the transaction's window
       // (a replica that lags behind may not have the ledger yet), and the transaction is still not there after.
       let closedAtMs: number;
+      let latestSequence: unknown;
       try {
         const latest = await withDeadline(
           horizon.ledgers().order("desc").limit(1).call(),
           config.PI_BACKEND_HORIZON_TIMEOUT_MS
         );
-        closedAtMs = Date.parse(String((latest.records[0] as { closed_at?: unknown } | undefined)?.closed_at));
+        const record = latest.records[0] as { closed_at?: unknown; sequence?: unknown } | undefined;
+        closedAtMs = Date.parse(String(record?.closed_at));
+        latestSequence = record?.sequence;
       } catch {
         throw unknown();
       }
       if (!Number.isFinite(closedAtMs) || closedAtMs < check.maxTimeMs) throw present();
+      // ...and only if Horizon still keeps history back to the first ledger the transaction could have landed in:
+      // a Horizon that has pruned it answers "not found" for a transaction that landed.
+      const prunedHistory = (detail: string) =>
+        new PiPaymentError("unknown_error", {
+          messageOverride: `Horizon no longer keeps history for this transaction's validity window (${detail}), so not finding it proves nothing. Look the txid up on a Horizon with full history (or another source) before cancelling.`,
+          data: check.data,
+        });
+      let elder: unknown;
+      try {
+        const root = await withDeadline(horizon.root(), config.PI_BACKEND_HORIZON_TIMEOUT_MS);
+        elder = (root as { history_elder_ledger?: unknown } | undefined)?.history_elder_ledger;
+      } catch {
+        throw prunedHistory("its oldest ledger couldn't be read");
+      }
+      if (!Number.isSafeInteger(elder) || (elder as number) < 1 || !Number.isSafeInteger(latestSequence)) {
+        throw prunedHistory("its oldest ledger couldn't be read");
+      }
+      // The transaction was signed no earlier than its window's length before maxTime (the SDK signs with a 180 s
+      // window, from Horizon's time). Counting one ledger per second back from the latest one (faster than ledgers
+      // close) gives a ledger no later than the first it could have landed in; Horizon must keep that one.
+      const earliestMs = check.maxTimeMs - config.PI_BACKEND_HORIZON_DEFAULT_TIMEBOUNDS * 1000 - HISTORY_MARGIN_MS;
+      const earliestLedger = (latestSequence as number) - Math.ceil(Math.max(0, closedAtMs - earliestMs) / 1000);
+      if ((elder as number) > Math.max(1, earliestLedger)) {
+        throw prunedHistory(`its oldest ledger is ${elder as number}`);
+      }
       outcome = await lookUp();
     }
     if (outcome === "successful") {
@@ -929,9 +994,14 @@ export default class PiNetwork {
         const response = await this.#api.post<PaymentDTO>(`${path}/cancel`);
         // An answer that can't be trusted: the hash this instance holds goes along, to settle the payment.
         const sentHeld = { messageOverride: CANCEL_UNDECIDED_MESSAGE, data: this.sentData(paymentId, sent) };
-        if (!isPaymentAnswer(response.data, paymentId)) throw new PiPaymentError("unknown_error", sentHeld);
-        const state = paymentState(response.data);
-        if (state === undefined) throw new PiPaymentError("unknown_error", sentHeld);
+        const untrusted = (problem: string) =>
+          new PiPaymentError("unknown_error", { ...sentHeld, messageOverride: answerProblem(problem, CANCEL_UNDECIDED_MESSAGE) });
+        if (!isPaymentAnswer(response.data, paymentId)) {
+          throw untrusted(paymentAnswerProblem(response.data, paymentId) ?? "identifier");
+        }
+        const read = readPaymentState(response.data);
+        if ("problem" in read) throw untrusted(read.problem);
+        const state = read;
         this.cancelDecided(paymentId, state.cancelled || state.completed, askedAt);
         // The guard is lifted only when the platform confirms the payment is cancelled.
         if (state.cancelled) this.sentTransactions.delete(paymentId);

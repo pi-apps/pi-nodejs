@@ -121,6 +121,7 @@ let EVIL_PORT = 0;
 let seq: bigint;
 let balance: number;
 let ledgerNo: number;
+let historyElder: number;
 let clockOffsetMs: number;
 const landed = new Map<string, Landed>();
 const accounts = new Set<string>();
@@ -172,6 +173,7 @@ const resetWorld = () => {
   seq = START_SEQ;
   balance = START_BALANCE;
   ledgerNo = 100;
+  historyElder = 1;
   clockOffsetMs = 0;
   landed.clear();
   accounts.clear();
@@ -397,7 +399,8 @@ const horizonReply = (req: Req): Reply => {
     };
   }
   if (req.method === "GET" && req.path === "/fee_stats") return { status: 200, body: { last_ledger_base_fee: String(BASE_FEE) } };
-  if (req.method === "GET" && req.path === "/") return { status: 200, body: {} };
+  // Horizon's root: the oldest ledger it keeps history for (full history unless a test prunes it).
+  if (req.method === "GET" && req.path === "/") return { status: 200, body: { history_elder_ledger: historyElder } };
   if (req.method === "GET" && req.path === "/ledgers") {
     return { status: 200, body: { _embedded: { records: [{ sequence: ledgerNo, closed_at: new Date(now()).toISOString() }] }, _links: {} } };
   }
@@ -1340,6 +1343,21 @@ const suite = (flavor: Flavor) => {
       ["no answer until the deadline", { step: "submit", kind: "never", landFirst: true }],
       ["headers then a hanging body", { step: "submit", kind: "headers-then-hang", landFirst: true }],
       ["truncated JSON", { step: "submit", kind: "raw", body: '{"hash":"ab', landFirst: true }],
+      // Every other mark of success, but no result XDR to show it: no proof of success.
+      [
+        "200 success without result_xdr",
+        {
+          step: "submit",
+          kind: "status",
+          status: 200,
+          body: (req: Req) => ({
+            hash: new StellarSdk.Transaction(new URLSearchParams(req.body).get("tx") ?? "", TESTNET).hash().toString("hex"),
+            successful: true,
+            ledger: 7,
+          }),
+          landFirst: true,
+        },
+      ],
     ];
     for (const [label, f] of lostReplies) {
       test(`${tag} LOST REPLY (${label}): unknown_error with the txid that IS on chain; immediate retry refused (no second payment); retry after the validity window refused; recovery by txid lookup then completePayment`, async () => {
@@ -1634,6 +1652,24 @@ const suite = (flavor: Flavor) => {
       // No guard: the same instance pays the payment, once.
       expectOk(await settle(() => pi.submitPayment(PAYMENT_ID)));
       assert.equal(successfulPaymentsFor(PAYMENT_ID).length, 1);
+    });
+    test(`${tag} PRUNED HISTORY: Horizon no longer keeps the transaction's window -> cancelPayment refuses with unknown_error (txid kept), nothing cancelled; with full history it cancels`, async () => {
+      const pi = mkPi(L());
+      fault({ step: "submit", kind: "status", status: 503, times: 1 });
+      const err = expectError(L(), await settle(() => pi.submitPayment(PAYMENT_ID)), { code: "unknown_error", txid: "signed" });
+      assertSent(err);
+      clearFaults();
+      advanceClock(200);
+      historyElder = ledgerNo; // only the latest ledger is kept
+      for (const call of [() => pi.cancelPayment(PAYMENT_ID), () => mkPi(L()).cancelPayment(PAYMENT_ID, { txid: err.txid, maxTime: err.maxTime as number })]) {
+        const refused = expectError(L(), await settle(call), { code: "unknown_error", txid: err.txid });
+        assert.match(refused.message, /no longer keeps history/);
+      }
+      assert.equal(requestsOf("cancel"), 0);
+      assert.equal(stored(PAYMENT_ID).status.cancelled, false);
+      historyElder = 1;
+      expectOk(await settle(() => pi.cancelPayment(PAYMENT_ID)));
+      assert.equal(stored(PAYMENT_ID).status.cancelled, true);
     });
     test(`${tag} RESTART CANCEL with a stored envelope signed by another wallet -> envelope_mismatch, nothing cancelled`, async () => {
       fault({ step: "submit", kind: "status", status: 503, times: 1 });
