@@ -1875,6 +1875,16 @@ describe("A2U cancelPayment: confirmed transactions and transactions the caller 
   };
   const refusedWith = (code: string, txid?: string) => (err: unknown) =>
     err instanceof PiPaymentError && err.code === code && (txid === undefined || err.txid === txid);
+  // Horizon's record of a stored transaction that landed: its source, memo, envelope and result, as Horizon gives them.
+  const onChainRecord = (stored: { txid: string; envelopeXdr: string }) => ({
+    successful: true,
+    hash: stored.txid,
+    source_account: appWallet.publicKey(),
+    memo_type: "text",
+    memo: PAYMENT_ID,
+    envelope_xdr: stored.envelopeXdr,
+    result_xdr: paymentSuccessResultXdr(),
+  });
 
   it("keeps a transaction Horizon confirmed past the day after its window: cancel and submit stay refused until completePayment", async (t) => {
     const pi = new PiNetwork(API_KEY, appWallet.secret());
@@ -1924,7 +1934,7 @@ describe("A2U cancelPayment: confirmed transactions and transactions the caller 
     warpClocks(t, pastWindow());
     override = (req) =>
       req.path === `/transactions/${stored.txid}`
-        ? { status: 200, body: { successful: true, hash: stored.txid } }
+        ? { status: 200, body: onChainRecord(stored) }
         : req.path.endsWith("/cancel")
           ? { status: 200, body: cancelled() }
           : undefined;
@@ -1951,7 +1961,7 @@ describe("A2U cancelPayment: confirmed transactions and transactions the caller 
     t.mock.method(performance, "now", () => now.mono() + shift);
     override = (req) =>
       req.path === `/transactions/${stored.txid}`
-        ? { status: 200, body: { successful: true, hash: stored.txid } }
+        ? { status: 200, body: onChainRecord(stored) }
         : req.path.endsWith("/cancel")
           ? { status: 200, body: cancelled() }
           : undefined;
@@ -1978,6 +1988,65 @@ describe("A2U cancelPayment: confirmed transactions and transactions the caller 
     override = (req) => (req.path.endsWith("/complete") ? { status: 200, body: completed } : undefined);
     await pi.completePayment(PAYMENT_ID, stored.txid);
     assert.equal((pi as unknown as { sentTransactions: Map<string, unknown> }).sentTransactions.has(PAYMENT_ID), false);
+  });
+
+  it("with only a stored txid, refuses one Horizon has as successful but that isn't this wallet's transaction for this payment, without a guard or a cancel", async (t) => {
+    warpClocks(t, pastWindow());
+    const maxTime = Math.floor(SERVER_DATE / 1000) + 180;
+    // Successful transactions that aren't this payment's: another payment's (memo), another wallet's (source and
+    // signer), and one to another recipient.
+    const build = (signer: StellarSdk.Keypair, memo: string, destination: string) => {
+      const tx = new StellarSdk.TransactionBuilder(new StellarSdk.Account(signer.publicKey(), SEQUENCE), {
+        fee: BASE_FEE,
+        networkPassphrase: "Pi Testnet",
+        timebounds: { minTime: 0, maxTime },
+      })
+        .addOperation(StellarSdk.Operation.payment({ destination, asset: StellarSdk.Asset.native(), amount: "1.5" }))
+        .addMemo(StellarSdk.Memo.text(memo))
+        .build();
+      tx.sign(signer);
+      return tx;
+    };
+    const stranger = StellarSdk.Keypair.random();
+    const cases: Array<[string, StellarSdk.Transaction, boolean]> = [
+      ["another payment's", build(appWallet, "payment-456", user.publicKey()), true],
+      ["another wallet's", build(stranger, PAYMENT_ID, user.publicKey()), true],
+      ["to another recipient", build(appWallet, PAYMENT_ID, stranger.publicKey()), true],
+      ["another payment's, record without an envelope", build(appWallet, "payment-456", user.publicKey()), false],
+      ["another wallet's, record without an envelope", build(stranger, PAYMENT_ID, user.publicKey()), false],
+    ];
+    for (const [label, tx, withEnvelope] of cases) {
+      const txid = tx.hash().toString("hex");
+      const memo = (tx.memo.value ?? "").toString();
+      override = (req) =>
+        req.path === `/transactions/${txid}`
+          ? {
+              status: 200,
+              body: {
+                successful: true,
+                hash: txid,
+                source_account: tx.source,
+                memo_type: "text",
+                memo,
+                ...(withEnvelope ? { envelope_xdr: tx.toXDR(), result_xdr: paymentSuccessResultXdr() } : {}),
+              },
+            }
+          : req.path.endsWith("/cancel")
+            ? { status: 200, body: cancelled() }
+            : undefined;
+      const pi = new PiNetwork(API_KEY, appWallet.secret());
+      requests = [];
+      await assert.rejects(pi.cancelPayment(PAYMENT_ID, { txid, maxTime }), (err: unknown) => {
+        assert.ok(refusedWith("invalid_sent_transaction", txid)(err), label);
+        assert.match((err as PiPaymentError).message, /isn't this payment's/);
+        return true;
+      });
+      assert.equal(cancelRequests(), 0, label);
+      // No guard was recorded: the instance still pays the payment.
+      assert.equal((pi as unknown as { sentTransactions: Map<string, unknown> }).sentTransactions.has(PAYMENT_ID), false, label);
+      override = null;
+      assert.equal(typeof (await pi.submitPayment(PAYMENT_ID)), "string", label);
+    }
   });
 
   it("after a restart and the window, cancels when Horizon doesn't have the stored transaction once its ledgers are past maxTime, not before", async (t) => {
