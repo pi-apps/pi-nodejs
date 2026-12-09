@@ -15,6 +15,7 @@ import {
   Widening,
   WideningPlan,
 } from "./footprintGuard.js";
+import { warnIfProxyIgnored } from "./proxyWarning.js";
 
 // Inclusion fee in stroops (0.01 Pi), the same as the client SDK's smart-contract calls.
 const INCLUSION_FEE = "100000";
@@ -779,6 +780,7 @@ async function processSubscriptions(
   limit: IntegerInput,
   options: ProcessOptions = {}
 ): Promise<ProcessResult | ProcessSubmitResult> {
+  warnIfProxyIgnored();
   if (typeof merchantSecret !== "string" || !StellarSdk.StrKey.isValidEd25519SecretSeed(merchantSecret)) {
     throw new PiSubscriptionError("invalid_merchant_secret");
   }

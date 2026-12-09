@@ -30,7 +30,7 @@ npm install pi-backend@next
 yarn add pi-backend@next
 ```
 
-This saves `"pi-backend": "^1.0.0"`, so later updates stay on 1.x. A plain `npm install pi-backend` still gives 0.1.x (see [Versions](#versions)).
+This saves `"pi-backend": "^1.0.0"` (`"^1.0.0-rc.1"` while the release candidate is on `next`), so later updates stay on 1.x. A plain `npm install pi-backend` still gives 0.1.x (see [Versions](#versions)).
 
 Keep your secrets out of your code and your frontend. The examples below read them from environment variables: set them on your server, or put them in a `.env` file that isn't committed (add `.env` to your `.gitignore`) and start Node with `node --env-file=.env your-script.mjs` (Node reads the file; nothing else does):
 
@@ -173,8 +173,8 @@ Use the full path that `which node` prints, and keep the secrets in the app's `.
 ## Upgrading from 0.1.x to 1.x
 
 1. **Use Node.js 22.12 or later.** 1.x depends on `@stellar/stellar-sdk` 16, which needs Node.js 22 or later. Its CommonJS build loads ES-module-only dependencies with `require()`, which Node.js 22 enables by default from 22.12. Apps that must stay on an older Node.js can use 0.1.x.
-2. **Install 1.x:** `npm install pi-backend@next` (or `yarn add pi-backend@next`). This replaces `"^0.1.3"` with `"^1.0.0"` in your `package.json`.
-3. **Loading the package:** TypeScript and CommonJS code loads it as before. TypeScript apps need TypeScript 5.0 or later, with any `moduleResolution` (`node10`, `node16`, `nodenext` or `bundler`). Before each publish, every setup is type-checked with the repository's own TypeScript, and the CommonJS `node16` and `nodenext` setups also with TypeScript 5.6; 5.0 was checked by hand. On TypeScript 5.0 with `skipLibCheck` off, `@types/node` 22 doesn't compile on its own, whatever else the app uses. In plain Node.js ES modules, the default import is now the `PiNetwork` class itself (0.1.x was CommonJS only and gave the whole exports object there), so drop any `.default` you added as a workaround:
+2. **Install 1.x:** `npm install pi-backend@next` (or `yarn add pi-backend@next`). This replaces `"^0.1.3"` with `"^1.0.0"` (or `"^1.0.0-rc.1"` during the release candidate) in your `package.json`.
+3. **Loading the package:** TypeScript and CommonJS code loads it as before. TypeScript apps need TypeScript 5.0 or later, with any `moduleResolution` (`node10`, `node16`, `nodenext` or `bundler`). Before each publish, every setup is type-checked with the repository's own TypeScript, the CommonJS `node16` and `nodenext` setups also with TypeScript 5.6, and every setup with TypeScript 5.0 and `skipLibCheck` on (except CommonJS with `module: "preserve"`, which TypeScript has only from 5.4). On TypeScript 5.0 to 5.2 with `skipLibCheck` off, `@types/node` 22 doesn't compile on its own, whatever else the app uses. In plain Node.js ES modules, the default import is now the `PiNetwork` class itself (0.1.x was CommonJS only and gave the whole exports object there), so drop any `.default` you added as a workaround:
    ```javascript
    import PiNetwork from "pi-backend";                // ES modules / TypeScript
    const PiNetwork = require("pi-backend").default;  // CommonJS
@@ -209,6 +209,8 @@ Use the full path that `which node` prints, and keep the secrets in the app's `.
      import { setGlobalDispatcher, EnvHttpProxyAgent } from "undici";
      setGlobalDispatcher(new EnvHttpProxyAgent());
      ```
+
+   When a proxy variable is set and neither is in place, `new PiNetwork(...)` and `SmartContract.Subscription.process` emit one Node.js warning per process (code `PI_BACKEND_PROXY_IGNORED`, without the proxy's address), so the cause of the failing requests shows in your logs. If those hosts are reached directly on purpose, ignore it (or filter that code).
 
 7. **New payment errors to handle.** The payment methods (`createPayment`, `submitPayment`, `completePayment`, `getPayment`, `cancelPayment`, `getIncompleteServerPayments`) take the same arguments and return the same values, but they refuse some calls that 0.1.x let through, so payout code should handle these codes (see [A2U payment methods](#a2u-payment-methods)):
    - `unknown_error` **with a `txid`** (and `maxTime` and `envelopeXdr`) from `submitPayment`: the transaction was signed and may have landed, or may still land until `maxTime`. Don't submit again: wait out the window, look the `txid` up on Horizon, then `completePayment` or `cancelPayment`. Or, before `maxTime`, send the same signed envelope again with the new `resubmitPayment(paymentId, envelopeXdr)`, which can't pay twice (also from a new process after a restart). Store `txid`, `maxTime` and `envelopeXdr` with the payment for that.

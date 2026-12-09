@@ -6,6 +6,8 @@ A new major version. Projects on 0.1.x are not affected: their `^0.1.3` range ne
 
 Published under the npm `next` tag (`npm install pi-backend@next`). The default `latest` tag stays on 0.1.3 until 1.x is announced as the new default.
 
+**Before upgrading an app that sends A2U payouts:** the double-pay guard lives in each `PiNetwork` instance. If your app restarts, runs several processes or replicas, or creates a `PiNetwork` per request, store the `txid`, `maxTime` and `envelopeXdr` that payment errors carry and pass them back to `resubmitPayment` or `cancelPayment` (README, "Several processes or instances"). To go back to 0.1.x, first settle every payment 1.x submitted but didn't complete (README, "Going back to 0.1.x").
+
 ### Added
 
 - `SmartContract.Subscription.process(merchantSecret, serviceId, offset, limit, options?)`: runs the Pi Subscription contract's `process` from your server. It signs with the merchant wallet's secret seed and sends the call straight to the Pi Soroban RPC server, so renewals can be collected by a scheduled job instead of through the Pi Browser. Same path and argument order as the client SDK's `Pi.SmartContract.Subscription.process`.
@@ -29,7 +31,7 @@ Published under the npm `next` tag (`npm install pi-backend@next`). The default 
 ### Breaking changes
 
 - **Node.js 22.12 or later** is required. `@stellar/stellar-sdk` 16 needs Node.js 22 or later and its CommonJS build uses `require()` to load ES-module-only dependencies. Node.js 22 enables that support by default from 22.12. Apps on older Node.js can use 0.1.x.
-- Pi Blockchain requests (Horizon and Soroban RPC) go through `@stellar/stellar-sdk` 16's `fetch`-based client instead of axios, so they no longer follow `HTTP_PROXY`/`HTTPS_PROXY` by default. To route them through a proxy, start Node.js 22.21+ or 24.5+ with `NODE_USE_ENV_PROXY=1` or `--use-env-proxy` (24.0–24.4: only `NODE_USE_ENV_PROXY=1`). Node.js 22.12–22.20 and 23.x support neither; there, upgrade Node.js or set undici's `EnvHttpProxyAgent` as the global dispatcher in your app (see the README's upgrade notes). Pi Platform API requests still use axios.
+- Pi Blockchain requests (Horizon and Soroban RPC) go through `@stellar/stellar-sdk` 16's `fetch`-based client instead of axios, so they no longer follow `HTTP_PROXY`/`HTTPS_PROXY` by default. To route them through a proxy, start Node.js 22.21+ or 24.5+ with `NODE_USE_ENV_PROXY=1` or `--use-env-proxy` (24.0–24.4: only `NODE_USE_ENV_PROXY=1`). Node.js 22.12–22.20 and 23.x support neither; there, upgrade Node.js or set undici's `EnvHttpProxyAgent` as the global dispatcher in your app (see the README's upgrade notes). Pi Platform API requests still use axios. When a proxy variable is set but nothing routes `fetch` through it, `new PiNetwork(...)` and `SmartContract.Subscription.process` emit one Node.js warning (code `PI_BACKEND_PROXY_IGNORED`; the proxy's address isn't printed).
 - The `PiNetwork` constructor no longer takes a third `options` argument (`{ baseUrl }`); the Platform API URL is always `https://api.minepi.com`.
 - Payment methods throw `PiPaymentError` (with a `code`) instead of plain `Error`s or raw axios errors, and validate their arguments up front (e.g. `missing_api_key`, `invalid_wallet_private_seed`).
 
