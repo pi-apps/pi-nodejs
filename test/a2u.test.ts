@@ -1985,6 +1985,25 @@ describe("A2U envelopeXdr on errors and resubmitPayment", () => {
     assert.equal(posted().length, 1);
   });
 
+  it("refuses to resubmit with cancel_in_progress while a cancel for the payment runs on the instance", async () => {
+    const err = await lostSubmit(new PiNetwork(API_KEY, appWallet.secret()));
+    requests = [];
+    success();
+    const cancelledPayment = { ...payment(), status: { ...payment().status, cancelled: true } };
+    override = (req) => (req.path.endsWith("/cancel") ? { status: 200, body: cancelledPayment, delayMs: 200 } : undefined);
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+    const cancelling = pi.cancelPayment(PAYMENT_ID);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await assert.rejects(pi.resubmitPayment(PAYMENT_ID, err.envelopeXdr as string), (e: unknown) => {
+      assert.ok(e instanceof PiPaymentError);
+      assert.equal(e.code, "cancel_in_progress");
+      assert.match(e.message, /nothing was sent/);
+      return true;
+    });
+    assert.equal((await cancelling).status.cancelled, true);
+    assert.equal(posted().length, 0, "nothing was sent");
+  });
+
   it("says a resubmission that failed before sending sent nothing, and sends nothing", async (t) => {
     const err = await lostSubmit(new PiNetwork(API_KEY, appWallet.secret()));
     requests = [];
