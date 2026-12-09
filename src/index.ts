@@ -718,6 +718,29 @@ export default class PiNetwork {
     };
   };
 
+  // Whether a Horizon transaction record is this wallet's transaction for the payment: its source (the inner
+  // transaction's, for a fee-bump) is the app wallet and its memo the payment id, and, when the record carries the
+  // envelope, it is the payment signed by this wallet (one native payment of the amount to the recipient).
+  private isPaymentsRecord = (
+    payment: PaymentDTO,
+    network: NetworkPassphrase,
+    record: { source_account?: unknown; memo_type?: unknown; memo?: unknown; envelope_xdr?: unknown }
+  ): boolean => {
+    try {
+      if (record.source_account !== this.#myKeypair.publicKey()) return false;
+      if (record.memo_type !== "text" || record.memo !== payment.identifier) return false;
+      if (record.envelope_xdr !== undefined) {
+        if (typeof record.envelope_xdr !== "string") return false;
+        const envelope = StellarSdk.TransactionBuilder.fromXDR(record.envelope_xdr, network);
+        const inner = "innerTransaction" in envelope ? envelope.innerTransaction : envelope;
+        this.signedEnvelopeFor(payment, inner.toXDR());
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
   // Asks Horizon about a sent transaction whose validity window has ended. Returns when it is not on chain (a failed
   // record, or not found once Horizon's latest ledger closed after its window and a second lookup still finds
   // nothing); throws payment_tx_present when it is, or may still be, and unknown_error for any answer that can't be
@@ -751,6 +774,9 @@ export default class PiNetwork {
           successful?: unknown;
           envelope_xdr?: unknown;
           result_xdr?: unknown;
+          source_account?: unknown;
+          memo_type?: unknown;
+          memo?: unknown;
         };
         // A fee-bump around the sent transaction is found under the sent (inner) hash, and records its own.
         const hash =
@@ -772,10 +798,18 @@ export default class PiNetwork {
           const inner = "innerTransaction" in envelope ? envelope.innerTransaction : envelope;
           this.signedEnvelopeFor(check.payment, inner.toXDR());
         }
-        return record.successful ? "successful" : "failed";
+        // Only a txid was stored and it is on chain: it guards this payment only if it is this wallet's transaction
+        // for this payment, checked as the envelope form is (else a wrong txid would block the payment).
+        const foreign = record.successful && check.payment !== undefined && !this.isPaymentsRecord(check.payment, check.network, record);
+        if (!foreign) return record.successful ? "successful" : "failed";
       } catch {
         throw unknown();
       }
+      // Not this payment's transaction: no guard is recorded, and nothing is cancelled.
+      throw new PiPaymentError("invalid_sent_transaction", {
+        messageOverride: `The stored transaction isn't this payment's: Horizon has ${check.txid} as another wallet's transaction or for another payment. Pass the txid and maxTime (or envelopeXdr) the payment's own error carried.`,
+        data: check.data,
+      });
     };
     let outcome = await lookUp();
     if (outcome === "not_found") {

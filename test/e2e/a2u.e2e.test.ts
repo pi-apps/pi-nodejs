@@ -406,7 +406,7 @@ const horizonReply = (req: Req): Reply => {
   if (req.method === "GET" && lookup) {
     const tx = landed.get(lookup[1]);
     return tx
-      ? { status: 200, body: { id: tx.hash, hash: tx.hash, successful: tx.successful, ledger: tx.ledger, memo: tx.memo } }
+      ? { status: 200, body: { id: tx.hash, hash: tx.hash, successful: tx.successful, ledger: tx.ledger, source_account: tx.source, memo_type: "text", memo: tx.memo } }
       : { status: 404, body: { title: "Resource Missing", status: 404 } };
   }
   return { status: 404, body: { title: "Resource Missing", status: 404 } };
@@ -1619,6 +1619,20 @@ const suite = (flavor: Flavor) => {
       assert.equal(posts(), before, "nothing new was signed or sent");
       assert.equal(requestsOf("cancel"), 0);
       expectOk(await settle(() => restarted.completePayment(PAYMENT_ID, err.txid)));
+      assert.equal(successfulPaymentsFor(PAYMENT_ID).length, 1);
+    });
+    test(`${tag} RESTART CANCEL with a stored txid that landed for ANOTHER payment -> invalid_sent_transaction, nothing cancelled, no guard: the payment is then paid once`, async () => {
+      payments.set("pay-b", paymentFor("pay-b"));
+      const otherTxid = landDirect("pay-b");
+      const maxTime = Math.floor(now() / 1000) + 180;
+      advanceClock(200); // past that transaction's window
+      const pi = mkPi(L());
+      const err = expectError(L(), await settle(() => pi.cancelPayment(PAYMENT_ID, { txid: otherTxid, maxTime })), { code: "invalid_sent_transaction", txid: otherTxid, paymentId: PAYMENT_ID });
+      assert.match(err.message, /isn't this payment's/);
+      assert.equal(requestsOf("cancel"), 0);
+      assert.equal(stored(PAYMENT_ID).status.cancelled, false);
+      // No guard: the same instance pays the payment, once.
+      expectOk(await settle(() => pi.submitPayment(PAYMENT_ID)));
       assert.equal(successfulPaymentsFor(PAYMENT_ID).length, 1);
     });
     test(`${tag} RESTART CANCEL with a stored envelope signed by another wallet -> envelope_mismatch, nothing cancelled`, async () => {

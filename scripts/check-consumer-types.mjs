@@ -2,8 +2,9 @@
 // so stale files in dist/ can't hide a broken build (`yarn check:consumers` does all three).
 // The type checks use the repo's own TypeScript (see devDependencies) for every setup, plus TypeScript 5.6 for the
 // CommonJS node16/nodenext setups, where TS1479 showed up before dist/cjs existed (5.6 is installed into the temp dir).
-// Child processes get a minimal environment (no npm auth tokens or npm_config_* settings, a fresh npm cache and an
-// empty npmrc), so running this from `npm publish` doesn't hand the publish credentials to `npm install`.
+// Child processes get a minimal environment (no npm auth tokens, a fresh npm cache and empty npmrc files; only the
+// registry, proxy and CA settings are passed on), so running this from `npm publish` doesn't hand the publish
+// credentials to `npm install`.
 import { execFileSync } from "child_process";
 import fs from "fs";
 import os from "os";
