@@ -1605,6 +1605,22 @@ const suite = (flavor: Flavor) => {
       assert.equal(successfulPaymentsFor(PAYMENT_ID).length, 1);
       assert.equal(stored(PAYMENT_ID).status.cancelled, false);
     });
+    test(`${tag} RESTART CANCEL landed but the reply was lost: a new instance given only the stored txid/maxTime finds it on chain, then refuses to pay it again; completePayment settles; one payment`, async () => {
+      fault({ step: "submit", kind: "status", status: 504, landFirst: true, times: 1 });
+      const err = expectError(L(), await settle(() => mkPi(L()).submitPayment(PAYMENT_ID)), { code: "unknown_error", txid: "signed" });
+      assertSent(err);
+      clearFaults();
+      advanceClock(200);
+      const restarted = mkPi(L());
+      expectError(L(), await settle(() => restarted.cancelPayment(PAYMENT_ID, { txid: err.txid, maxTime: err.maxTime as number })), { code: "payment_tx_present", txid: err.txid });
+      const before = posts();
+      expectError(L(), await settle(() => restarted.submitPayment(PAYMENT_ID)), { code: "payment_already_has_linked_txid", txid: err.txid });
+      expectError(L(), await settle(() => restarted.cancelPayment(PAYMENT_ID)), { code: "payment_tx_present", txid: err.txid });
+      assert.equal(posts(), before, "nothing new was signed or sent");
+      assert.equal(requestsOf("cancel"), 0);
+      expectOk(await settle(() => restarted.completePayment(PAYMENT_ID, err.txid)));
+      assert.equal(successfulPaymentsFor(PAYMENT_ID).length, 1);
+    });
     test(`${tag} RESTART CANCEL with a stored envelope signed by another wallet -> envelope_mismatch, nothing cancelled`, async () => {
       fault({ step: "submit", kind: "status", status: 503, times: 1 });
       const err = expectError(L(), await settle(() => mkPi(L()).submitPayment(PAYMENT_ID)), { code: "unknown_error", txid: "signed" });

@@ -284,7 +284,8 @@ export default class PiNetwork {
   // they don't protect across restarts or several server processes.
   // Entries are dropped GUARD_RETENTION_MS after the transaction's validity window, except those Horizon confirmed
   // (see pruneExpired).
-  private sentTransactions = new Map<string, { txid: string; transaction: StellarSdk.Transaction; validUntilMs: number; validUntilMono: number; maxTimeMs: number; network: NetworkPassphrase; confirmed: boolean }>();
+  // `transaction` is absent only for a transaction cancelPayment found on chain from a stored txid (always confirmed).
+  private sentTransactions = new Map<string, { txid: string; transaction?: StellarSdk.Transaction; validUntilMs: number; validUntilMono: number; maxTimeMs: number; network: NetworkPassphrase; confirmed: boolean }>();
   private cancelsInFlight = new Map<string, number>();
   // cancelPayment calls still checking a payment's transaction (on Horizon) before asking the platform, per payment.
   private cancelsChecking = new Map<string, number>();
@@ -841,7 +842,7 @@ export default class PiNetwork {
           txid: sent.txid,
           maxTimeMs: sent.maxTimeMs,
           network: sent.network,
-          expected: sent.transaction,
+          expected: sent.transaction ?? { hash: () => Buffer.from(sent.txid, "hex"), networkPassphrase: sent.network },
           data: this.sentData(paymentId, sent) ?? { paymentId, txid: sent.txid },
           // A later lookup that can't find it (a lagging replica) must not allow a cancel.
           onChain: () => (sent.confirmed = true),
@@ -851,9 +852,11 @@ export default class PiNetwork {
         const { transaction } = stored;
         await this.checkSentOnHorizon({
           ...stored,
-          // This instance now guards the payment as if it had sent the transaction and Horizon had confirmed it.
+          // This instance now guards the payment as if it had sent the transaction and Horizon had confirmed it, by
+          // envelope or by txid alone: submitPayment is refused until completePayment confirms it. It replaces an
+          // entry for another transaction, which was just found not to have paid (else this call stopped there).
           onChain: () => {
-            if (transaction === undefined || this.sentTransactions.has(paymentId)) return;
+            if (this.sentTransactions.get(paymentId)?.confirmed) return;
             const endMs = stored.maxTimeMs + INCLUSION_GRACE_MS;
             this.sentTransactions.set(paymentId, {
               txid: stored.txid,
