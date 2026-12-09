@@ -346,6 +346,18 @@ describe("A2U submitPayment against a Horizon stub", () => {
     }
   });
 
+  it("says a signed submission with an unknown outcome may have landed", async () => {
+    submitReply = () => ({ status: 503, body: { title: "Service Unavailable", status: 503 } });
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+    await assert.rejects(pi.submitPayment(PAYMENT_ID), (err: unknown) => {
+      assert.ok(err instanceof PiPaymentError);
+      assert.equal(err.code, "unknown_error");
+      assert.equal(err.txid, postedTransaction().hash().toString("hex"));
+      assert.match(err.message, /may have landed, or may still land until its maxTime\. Don't submit again/);
+      return true;
+    });
+  });
+
   it("answers when Horizon never answers the account lookup, before anything is signed", async () => {
     const saved = config.PI_BACKEND_HORIZON_TIMEOUT_MS;
     config.PI_BACKEND_HORIZON_TIMEOUT_MS = 300;
@@ -356,7 +368,7 @@ describe("A2U submitPayment against a Horizon stub", () => {
         assert.ok(err instanceof PiPaymentError);
         assert.equal(err.code, "unknown_error");
         assert.equal(err.txid, undefined);
-        assert.equal(err.paymentId, PAYMENT_ID);
+        assert.equal(err.paymentId, undefined);
         assert.match(err.message, /This call signed and sent nothing: submitPayment can be called again/);
         return true;
       });
