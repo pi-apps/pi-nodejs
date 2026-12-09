@@ -379,4 +379,4 @@ See documentation for the `getIncompleteServerPayments` above.
 
 ### Install complains about `engines`, or the package fails to load
 
-1.x needs Node.js 22.12 or later: run `node -v` and upgrade Node. npm only warns (`EBADENGINE`), but Yarn 1 refuses to install (`The engine "node" is incompatible with this module`). If it installs anyway, loading it throws "pi-backend 1.x requires Node.js 22.12 or later". To stay on an older Node.js, use 0.1.x.
+Check `node -v` and use Node.js 22.12 or later. npm warns with `EBADENGINE` by default, and Yarn 1 refuses the install. The package checks the Node.js version at load time. In ES modules, a dependency can fail to load before the version check runs. Apps on older Node.js can use 0.1.x.
