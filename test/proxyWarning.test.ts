@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { proxyIgnoredByFetch, warnIfProxyIgnored } from "../src/proxyWarning.js";
+import { envProxySupport, proxyIgnoredByFetch, warnIfProxyIgnored } from "../src/proxyWarning.js";
 
 class Agent {}
 class EnvHttpProxyAgent {}
@@ -8,13 +8,32 @@ class EnvHttpProxyAgent {}
 describe("proxy warning", () => {
   it("says fetch ignores a proxy variable only when nothing routes it through the proxy", () => {
     const proxy = { HTTPS_PROXY: "http://user:pass@proxy.example:3128" };
-    assert.equal(proxyIgnoredByFetch({}, [], undefined), false, "no proxy variable");
-    assert.equal(proxyIgnoredByFetch(proxy, [], undefined), true, "proxy set, fetch not used yet");
-    assert.equal(proxyIgnoredByFetch({ http_proxy: "http://p:1" }, [], new Agent()), true, "Node.js's default dispatcher");
-    assert.equal(proxyIgnoredByFetch({ ...proxy, NODE_USE_ENV_PROXY: "1" }, [], undefined), false, "NODE_USE_ENV_PROXY");
-    assert.equal(proxyIgnoredByFetch(proxy, ["--use-env-proxy"], undefined), false, "--use-env-proxy");
-    assert.equal(proxyIgnoredByFetch({ ...proxy, NODE_OPTIONS: "--max-old-space-size=512 --use-env-proxy" }, [], undefined), false);
-    assert.equal(proxyIgnoredByFetch(proxy, [], new EnvHttpProxyAgent()), false, "a dispatcher the app set");
+    const v = "24.14.0";
+    assert.equal(proxyIgnoredByFetch({}, [], undefined, v), false, "no proxy variable");
+    assert.equal(proxyIgnoredByFetch(proxy, [], undefined, v), true, "proxy set, fetch not used yet");
+    assert.equal(proxyIgnoredByFetch({ http_proxy: "http://p:1" }, [], new Agent(), v), true, "Node.js's default dispatcher");
+    assert.equal(proxyIgnoredByFetch({ ...proxy, NODE_USE_ENV_PROXY: "1" }, [], undefined, v), false, "NODE_USE_ENV_PROXY");
+    assert.equal(proxyIgnoredByFetch(proxy, ["--use-env-proxy"], undefined, v), false, "--use-env-proxy");
+    assert.equal(proxyIgnoredByFetch({ ...proxy, NODE_OPTIONS: "--max-old-space-size=512 --use-env-proxy" }, [], undefined, v), false);
+    assert.equal(proxyIgnoredByFetch(proxy, [], new EnvHttpProxyAgent(), v), false, "a dispatcher the app set");
+  });
+
+  it("doesn't count NODE_USE_ENV_PROXY or --use-env-proxy on Node.js versions that ignore them", () => {
+    const proxy = { HTTPS_PROXY: "http://p:1" };
+    for (const [version, variable, flag] of [
+      ["22.12.0", false, false],
+      ["22.20.0", false, false],
+      ["22.21.0", true, true],
+      ["23.11.1", false, false],
+      ["24.0.0", true, false],
+      ["24.4.1", true, false],
+      ["24.5.0", true, true],
+      ["25.0.0", true, true],
+    ] as const) {
+      assert.deepEqual(envProxySupport(version), { variable, flag }, version);
+      assert.equal(proxyIgnoredByFetch({ ...proxy, NODE_USE_ENV_PROXY: "1" }, [], undefined, version), !variable, `${version} variable`);
+      assert.equal(proxyIgnoredByFetch(proxy, ["--use-env-proxy"], undefined, version), !flag, `${version} flag`);
+    }
   });
 
   it("warns once per process, without the proxy's value", (t) => {
