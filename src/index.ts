@@ -196,6 +196,10 @@ const PRUNE_INTERVAL_MS = 60_000;
 // cancel may still have been applied by the platform, so its error says to read the payment before retrying.
 const COMPLETE_UNDECIDED_MESSAGE =
   "The platform's answer to the completion was lost, late (a platform request is aborted after 20 s) or unreadable: the payment may have been completed. Check it with getPayment before calling completePayment again.";
+// cancelPayment's own refusal (the platform's carries its own message): the sent transaction is on chain, or may
+// still be included until its maxTime.
+const TX_PRESENT_MESSAGE =
+  "A transaction for this payment is on chain or may still be included: complete the payment with its txid, or cancel only after its maxTime if it never lands.";
 const CANCEL_UNDECIDED_MESSAGE =
   "The platform's answer to the cancel was lost, late (a platform request is aborted after 20 s) or unreadable: the payment may have been cancelled. Check it with getPayment before calling cancelPayment again.";
 
@@ -803,7 +807,7 @@ export default class PiNetwork {
   private checkSentOnHorizon = async (check: SentCheck): Promise<void> => {
     const horizon = this.getHorizonClient(check.network);
     const unknown = () => new PiPaymentError("unknown_error", { data: check.data });
-    const present = () => new PiPaymentError("payment_tx_present", { data: check.data });
+    const present = () => new PiPaymentError("payment_tx_present", { messageOverride: TX_PRESENT_MESSAGE, data: check.data });
     // What Horizon says about the sent transaction: its record (successful or failed), or not found. Any other
     // answer, or a record that isn't this transaction's or contradicts itself, is unknown.
     const lookUp = async (): Promise<"successful" | "failed" | "not_found"> => {
@@ -965,13 +969,13 @@ export default class PiNetwork {
         (sent !== undefined &&
           (sent.confirmed || Date.now() < sent.validUntilMs || performance.now() < sent.validUntilMono))
       ) {
-        throw new PiPaymentError("payment_tx_present", { data: this.sentData(paymentId, sent) ?? { paymentId } });
+        throw new PiPaymentError("payment_tx_present", { messageOverride: TX_PRESENT_MESSAGE, data: this.sentData(paymentId, sent) ?? { paymentId } });
       }
       // A transaction the caller stored, which this instance may not know (a restart, another process, pruning).
       const stored = sentTransaction === undefined ? undefined : await this.storedTransactionCheck(paymentId, sentTransaction);
       // It may still be included until its maxTime (by this clock, plus the grace for a ledger closing late).
       if (stored !== undefined && !(Date.now() >= stored.maxTimeMs + INCLUSION_GRACE_MS)) {
-        throw new PiPaymentError("payment_tx_present", { data: stored.data });
+        throw new PiPaymentError("payment_tx_present", { messageOverride: TX_PRESENT_MESSAGE, data: stored.data });
       }
       // The windows have ended, but a transaction may have been included: ask Horizon before cancelling. A
       // transaction that is on chain and successful means the payment was made, so it is completed, not cancelled.
@@ -1012,7 +1016,7 @@ export default class PiNetwork {
       // have started, or sent a transaction, while this call was checking.
       const latest = this.sentTransactions.get(paymentId);
       if (sent?.confirmed || this.submissionsInFlight.has(paymentId) || (latest !== undefined && (latest !== sent || latest.confirmed))) {
-        throw new PiPaymentError("payment_tx_present", { data: this.sentData(paymentId, latest ?? sent) ?? { paymentId } });
+        throw new PiPaymentError("payment_tx_present", { messageOverride: TX_PRESENT_MESSAGE, data: this.sentData(paymentId, latest ?? sent) ?? { paymentId } });
       }
       // While the platform is asked, a submitPayment for this payment is refused.
       this.cancelsInFlight.set(paymentId, (this.cancelsInFlight.get(paymentId) ?? 0) + 1);
