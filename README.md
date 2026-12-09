@@ -64,7 +64,7 @@ npm and yarn save this as `"pi-backend": "^1.0.0"` (`"^1.0.0-rc.1"` while the re
      setGlobalDispatcher(new EnvHttpProxyAgent());
      ```
 
-   When a proxy variable is set and neither is in place, `new PiNetwork(...)` and `SmartContract.Subscription.process` emit one Node.js warning per process (code `PI_BACKEND_PROXY_IGNORED`, without the proxy's address), so the cause of the failing requests shows in your logs. If those hosts are reached directly on purpose, ignore it (or filter that code).
+   When a proxy variable is set and neither is in place, `submitPayment` (right before its first Horizon request) and `SmartContract.Subscription.process` emit one Node.js warning per process (code `PI_BACKEND_PROXY_IGNORED`, without the proxy's address), so the cause of the failing requests shows in your logs. If those hosts are reached directly on purpose, ignore it (or filter that code).
 
 The payment methods themselves (`createPayment`, `submitPayment`, `completePayment`, `getPayment`, `cancelPayment`, `getIncompleteServerPayments`), their arguments and their return values are unchanged.
 

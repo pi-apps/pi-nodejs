@@ -23,7 +23,6 @@ export default class PiNetwork {
 
     this.myKeypair = StellarSdk.Keypair.fromSecret(walletPrivateSeed);
     this.api = createPlatformApiClient(apiKey);
-    warnIfProxyIgnored();
   }
 
   public createPayment = async (payment: PaymentArgs): Promise<string> => {
@@ -203,6 +202,8 @@ export default class PiNetwork {
   };
 
   private getHorizonClient = (network: NetworkPassphrase) => {
+    // Right before the first Horizon request, so a proxy dispatcher the app sets after `new PiNetwork` counts.
+    warnIfProxyIgnored();
     const serverUrl = isMainnet(network)
       ? config.PI_BACKEND_HORIZON_MAINNET_URL
       : config.PI_BACKEND_HORIZON_TESTNET_URL;
