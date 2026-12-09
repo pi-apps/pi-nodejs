@@ -90,6 +90,7 @@ let ledgerClosedAt = "2099-01-01T00:00:00Z";
 // history by default. undefined leaves the field out.
 const LATEST_LEDGER = 1_000_000;
 let historyElder: unknown = 1;
+let latestSequence: unknown = LATEST_LEDGER;
 let server: http.Server;
 let requests: Request[];
 let platformPayment: PaymentDTO;
@@ -122,7 +123,7 @@ const route = (req: Request): Reply => {
     return { status: 200, body: { last_ledger_base_fee: BASE_FEE } };
   if (req.method === "GET" && req.path === "/") return { status: 200, body: { history_elder_ledger: historyElder } };
   if (req.method === "GET" && req.path === "/ledgers") {
-    return { status: 200, body: { _embedded: { records: [{ sequence: LATEST_LEDGER, closed_at: ledgerClosedAt }] }, _links: {} } };
+    return { status: 200, body: { _embedded: { records: [{ sequence: latestSequence, closed_at: ledgerClosedAt }] }, _links: {} } };
   }
   if (req.method === "POST" && req.path === "/transactions") return submitReply(req.body);
   return { status: 404, body: { title: "Resource Missing", status: 404 } };
@@ -186,6 +187,7 @@ beforeEach(() => {
   requests = [];
   ledgerClosedAt = "2099-01-01T00:00:00Z";
   historyElder = 1;
+  latestSequence = LATEST_LEDGER;
   platformPayment = payment();
   submitReply = () => ({
     status: 200,
@@ -2300,24 +2302,77 @@ describe("A2U cancelPayment when Horizon's history may not reach the transaction
     return true;
   };
 
-  it("doesn't cancel on a 404 when Horizon's oldest ledger is later than the first one the transaction could have landed in, or can't be read", async (t) => {
+  it("doesn't cancel on a 404 when Horizon's oldest ledger is later than the first one the transaction could have landed in", async (t) => {
     const pi = new PiNetwork(API_KEY, appWallet.secret());
     const { txid } = await lostSubmit(pi);
     warpClocks(t, pastWindow());
-    const roots: Array<[string, Reply | undefined, unknown]> = [
-      ["history pruned to the latest ledger", undefined, LATEST_LEDGER],
-      ["no history_elder_ledger", undefined, undefined],
-      ["a history_elder_ledger that isn't an integer", undefined, "1"],
-      ["history_elder_ledger 0", undefined, 0],
-      ["the root unreadable (503)", { status: 503, body: {} }, 1],
-    ];
-    for (const [label, root, elder] of roots) {
-      historyElder = elder;
-      override = notFoundThenCancel(txid, root);
-      requests = [];
-      await assert.rejects(pi.cancelPayment(PAYMENT_ID), prunedRefusal(txid), label);
-      assert.equal(cancelRequests(), 0, label);
-    }
+    historyElder = LATEST_LEDGER; // only the latest ledger is kept
+    override = notFoundThenCancel(txid);
+    await assert.rejects(pi.cancelPayment(PAYMENT_ID), prunedRefusal(txid));
+    assert.equal(cancelRequests(), 0);
+  });
+
+  // The history range can't be checked: no cancel, and a message that says to try again later (not "pruned").
+  const uncheckedRefusal = (txid: string, detail: RegExp) => (err: unknown) => {
+    assert.ok(err instanceof PiPaymentError, String(err));
+    assert.equal(err.code, "unknown_error");
+    assert.equal(err.txid, txid);
+    assert.match(err.message, /history range couldn't be checked/);
+    assert.match(err.message, /Nothing was cancelled: call cancelPayment again later/);
+    assert.match(err.message, detail);
+    assert.doesNotMatch(err.message, /no longer keeps history/);
+    return true;
+  };
+  const unchecked: Array<[string, () => void, (txid: string) => (req: Request) => Reply | undefined, RegExp]> = [
+    ["Horizon's root answers 503", () => undefined, (txid) => notFoundThenCancel(txid, { status: 503, body: {} }), /root didn't answer/],
+    ["Horizon's root answers with HTML", () => undefined, (txid) => notFoundThenCancel(txid, { status: 200, body: "<html>" }), /no valid history_elder_ledger/],
+    ["the root has no history_elder_ledger", () => (historyElder = undefined), notFoundThenCancel, /no valid history_elder_ledger/],
+    ["history_elder_ledger isn't an integer", () => (historyElder = "2"), notFoundThenCancel, /no valid history_elder_ledger/],
+    ["history_elder_ledger is 0", () => (historyElder = 0), notFoundThenCancel, /no valid history_elder_ledger/],
+    ["the latest ledger has no sequence", () => (latestSequence = undefined), notFoundThenCancel, /latest ledger has no valid sequence/],
+    ["the latest ledger's sequence isn't an integer", () => (latestSequence = "1000000"), notFoundThenCancel, /latest ledger has no valid sequence/],
+  ];
+  for (const [label, arrange, routes, detail] of unchecked) {
+    it(`doesn't cancel when Horizon's history range can't be checked: ${label}`, async (t) => {
+      const pi = new PiNetwork(API_KEY, appWallet.secret());
+      const { txid } = await lostSubmit(pi);
+      warpClocks(t, pastWindow());
+      arrange();
+      override = routes(txid);
+      await assert.rejects(pi.cancelPayment(PAYMENT_ID), uncheckedRefusal(txid, detail));
+      assert.equal(cancelRequests(), 0);
+    });
+  }
+
+  it("doesn't cancel when Horizon's root doesn't answer within the deadline", async (t) => {
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+    const { txid } = await lostSubmit(pi);
+    warpClocks(t, pastWindow());
+    const saved = config.PI_BACKEND_HORIZON_TIMEOUT_MS;
+    config.PI_BACKEND_HORIZON_TIMEOUT_MS = 300;
+    t.after(() => (config.PI_BACKEND_HORIZON_TIMEOUT_MS = saved));
+    override = notFoundThenCancel(txid, { status: 0, body: null });
+    await assert.rejects(pi.cancelPayment(PAYMENT_ID), uncheckedRefusal(txid, /root didn't answer/));
+    assert.equal(cancelRequests(), 0);
+  });
+
+  it("takes history_elder_ledger 2 as full history: it cancels after the not-found answers even when the estimate is below 2", async (t) => {
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+    const { txid, maxTime } = await lostSubmit(pi);
+    warpClocks(t, pastWindow());
+    // A year after the window, the latest ledger is 1,000 and the estimate far below 2.
+    latestSequence = 1_000;
+    ledgerClosedAt = new Date((maxTime + 365 * 86400) * 1000).toISOString();
+    override = notFoundThenCancel(txid);
+    historyElder = 3; // not full history, and later than the estimate: refused
+    await assert.rejects(pi.cancelPayment(PAYMENT_ID), prunedRefusal(txid));
+    assert.equal(cancelRequests(), 0);
+    // Elder 2: what both Pi Horizons report (history back to genesis). Elder 1 is what the other tests' stub reports.
+    historyElder = 2;
+    requests = [];
+    const answer = await pi.cancelPayment(PAYMENT_ID);
+    assert.equal(answer.status.cancelled, true);
+    assert.equal(requests.filter((r) => r.path === `/transactions/${txid}`).length, 2, "looked up twice");
   });
 
   it("counts back from the latest ledger at one ledger a second: history that reaches that far allows the cancel, one ledger less doesn't", async (t) => {

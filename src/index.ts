@@ -181,6 +181,8 @@ const paymentAnswerProblem = (data: unknown, paymentId: string): string | undefi
 const INCLUSION_GRACE_MS = 10_000;
 // Extra time before a transaction's window that Horizon's history must still cover (signing, clock differences).
 const HISTORY_MARGIN_MS = 90_000;
+// A Horizon whose root reports history_elder_ledger at or below this keeps history back to genesis.
+const FULL_HISTORY_ELDER_LEDGER = 2;
 
 // How long this instance keeps remembering a sent transaction (and a cancel that got no decision) after the
 // transaction's validity window has ended. Never less than the window: the guard stays while the transaction may
@@ -883,22 +885,33 @@ export default class PiNetwork {
           messageOverride: `Horizon no longer keeps history for this transaction's validity window (${detail}), so not finding it proves nothing. Look the txid up on a Horizon with full history (or another source) before cancelling.`,
           data: check.data,
         });
+      // When the range can't be read, nothing shows it reaches the window: no cancel either, but this is worth retrying.
+      const historyUnchecked = (detail: string) =>
+        new PiPaymentError("unknown_error", {
+          messageOverride: `Horizon's history range couldn't be checked (${detail}), so not finding the transaction proves nothing yet. Nothing was cancelled: call cancelPayment again later.`,
+          data: check.data,
+        });
       let elder: unknown;
       try {
         const root = await withDeadline(horizon.root(), config.PI_BACKEND_HORIZON_TIMEOUT_MS);
         elder = (root as { history_elder_ledger?: unknown } | undefined)?.history_elder_ledger;
       } catch {
-        throw prunedHistory("its oldest ledger couldn't be read");
+        throw historyUnchecked("Horizon's root didn't answer");
       }
-      if (!Number.isSafeInteger(elder) || (elder as number) < 1 || !Number.isSafeInteger(latestSequence)) {
-        throw prunedHistory("its oldest ledger couldn't be read");
+      if (!Number.isSafeInteger(elder) || (elder as number) < 1) {
+        throw historyUnchecked("Horizon's root has no valid history_elder_ledger");
+      }
+      if (!Number.isSafeInteger(latestSequence) || (latestSequence as number) < 1) {
+        throw historyUnchecked("the latest ledger has no valid sequence");
       }
       // The transaction was signed no earlier than its window's length before maxTime (the SDK signs with a 180 s
       // window, from Horizon's time). Counting one ledger per second back from the latest one (faster than ledgers
-      // close) gives a ledger no later than the first it could have landed in; Horizon must keep that one.
+      // close) gives a ledger no later than the first it could have landed in; Horizon must keep that one. A Horizon
+      // whose oldest ledger is 2 or less keeps history back to genesis (ledger 1 holds no transactions), so it has
+      // every ledger the transaction could be in, however long ago its window was.
       const earliestMs = check.maxTimeMs - config.PI_BACKEND_HORIZON_DEFAULT_TIMEBOUNDS * 1000 - HISTORY_MARGIN_MS;
       const earliestLedger = (latestSequence as number) - Math.ceil(Math.max(0, closedAtMs - earliestMs) / 1000);
-      if ((elder as number) > Math.max(1, earliestLedger)) {
+      if ((elder as number) > FULL_HISTORY_ELDER_LEDGER && (elder as number) > earliestLedger) {
         throw prunedHistory(`its oldest ledger is ${elder as number}`);
       }
       outcome = await lookUp();
