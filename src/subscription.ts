@@ -693,7 +693,7 @@ type Reservation = { instructions: number; diskReadBytes: number; writeBytes: nu
 
 // Thrown inside a retry, before anything is sent, when it isn't sent: too little of the validity window is left,
 // it would reserve no more than the first attempt that ran out of resources, or it follows an access outside the
-// footprint and the retry's footprint guard falls back (or is off). A retry whose guard has nothing to widen (its new
+// footprint and the retry's footprint guard falls back (with the guard off, such a retry is refused earlier). A retry whose guard has nothing to widen (its new
 // simulation already writes every key a charge writes) is sent as simulated: the fresh simulation is the point.
 class RetryNotSent extends Error {}
 
