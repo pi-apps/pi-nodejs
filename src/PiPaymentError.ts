@@ -12,6 +12,7 @@ export type PiPaymentSdkErrorCode =
   | OperationResultCode
   | "amount_not_number"
   | "api_key_not_string"
+  | "cancel_in_progress"
   | "envelope_expired"
   | "envelope_mismatch"
   | "invalid_sent_transaction"
@@ -43,6 +44,8 @@ export type PiPaymentErrorCode = PiPaymentSdkErrorCode | PiPaymentApiErrorCode;
 const errorMessages: Record<PiPaymentSdkErrorCode, string> = {
   amount_not_number: "Amount must be a number.",
   api_key_not_string: "API key must be a string.",
+  cancel_in_progress:
+    "A cancelPayment for this payment is running on this instance: nothing was sent. Wait for its outcome (it can still find the payment paid) before submitting.",
   envelope_expired:
     "The transaction's validity window (maxTime) has passed: it can no longer be included, so it was not resubmitted. Look its txid up on Horizon to see whether an earlier submission landed.",
   envelope_mismatch: "The envelope is not a transaction this app wallet signed for this payment.",
