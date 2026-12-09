@@ -367,6 +367,10 @@ class Chain {
   // The entries a charge that the chain lets through writes. When set, a transaction that charges anyone without
   // all of them in its read-write footprint traps on an access outside the footprint, as the network does.
   chargeWrites?: StellarSdk.xdr.LedgerKey[];
+  // The resources a transaction must declare in total for the charges the chain lets through (those the simulation
+  // counted as failed). When set, a transaction that lets them through with less fails with ResourceLimitExceeded,
+  // as the network does, so a reservation smaller than what the charges use fails a test.
+  chargeNeeds?: { instructions: number; writeBytes: number };
   // CPU instructions the n-th simulation reserves (e.g. more once a renewal fell due); default 2,000,000 with a
   // footprint (simRo/simRw), none without.
   simInstructions?: (n: number) => number;
@@ -422,6 +426,12 @@ class Chain {
         r.tx.toEnvelope().v1().tx().ext().sorobanData().resources().footprint().readWrite().map((k) => k.toXDR("base64"))
       );
       if (this.chargeWrites.some((k) => !readWrite.has(k.toXDR("base64")))) r.outcome = { kind: "fail", footprint: true };
+    }
+    if (r.outcome.kind === "success" && this.chargeNeeds && this.simFailed > 0 && this.dueIds.size > 0) {
+      const declared = r.tx.toEnvelope().v1().tx().ext().sorobanData().resources();
+      if (declared.instructions() < this.chargeNeeds.instructions || declared.writeBytes() < this.chargeNeeds.writeBytes) {
+        r.outcome = { kind: "fail", invoke: "ResourceLimitExceeded" };
+      }
     }
     r.visibleAt = now + (r.outcome.kind === "success" ? r.outcome.visibleDelay ?? 0 : 0);
     if (r.outcome.kind === "success") {
@@ -1731,6 +1741,7 @@ for (const version of VERSIONS) {
           set(env.chain);
           const v = env.value(await env.call());
           assert.equal(footprintOf(env.chain.txs.get(v.txid)!).rw.length, 3, "not widened");
+          assert.match(String(v.footprintGuardError), /^fallback: /, "the result says the guard fell back");
         });
       }
 
@@ -1854,6 +1865,42 @@ for (const version of VERSIONS) {
       scenario("[footprintGuard off, one subscriber, its only charge failed in simulation, the chain lets it through] traps on the footprint and isn't retried", async (env) => {
         oneFailedCharge(env, "balance");
         env.expect(await env.call({ footprintGuard: false }), { code: "transaction_failed", txid: "first", detail: "txFailed: invokeHostFunctionTrapped", sends: 1 });
+        assert.equal(env.chain.count("simulateTransaction"), 1, "no retry was prepared");
+        assert.equal(env.chain.chargedIds.size, 0, "nobody was charged");
+      });
+
+      // What the charge that the chain lets through uses on top of the simulation: on Pi Testnet a failed charge
+      // simulated 288,000 instructions below a successful one, and a widened batch used 59,000 more than its
+      // simulation; it writes every entry in chargeWrites at its current size.
+      const realisticNeeds = (env: Env) => ({
+        instructions: 2_000_000 + 288_000 + 59_000,
+        writeBytes: 1000 + (env.chain.chargeWrites ?? []).reduce((sum, key) => sum + env.chain.entryFor(key)!.toXDR().length + 8, 0),
+      });
+
+      for (const step of ["balance", "allowance"] as const) {
+        scenario(`[emulator enforces the resources the let-through charge uses (${step} step)] the guard's reservation is enough and the first attempt lands`, async (env) => {
+          oneFailedCharge(env, step);
+          env.chain.chargeNeeds = realisticNeeds(env);
+          const v = env.value(await env.call());
+          assert.equal(env.chain.sentHashes().length, 1);
+          assert.deepEqual(v.result, { charged: 1, failed: 0, skipped: 0, total: 1 });
+        });
+      }
+
+      scenario("[emulator: the let-through charge needs more instructions than the guard reserves] ResourceLimitExceeded, one fee, not retried", async (env) => {
+        oneFailedCharge(env, "balance");
+        // More than the simulation plus 600,000 per failed charge and 50,000 per added account.
+        env.chain.chargeNeeds = { ...realisticNeeds(env), instructions: 2_000_000 + 600_000 + 50_000 + 1 };
+        env.expect(await env.call(), { code: "transaction_failed", txid: "first", detail: "txFailed: invokeHostFunctionResourceLimitExceeded", sends: 1 });
+        assert.equal(env.chain.count("simulateTransaction"), 1, "no retry was prepared");
+        assert.equal(env.chain.chargedIds.size, 0, "nobody was charged");
+      });
+
+      scenario("[guard falls back (write-byte limit), the unwidened first attempt traps on the footprint] not retried, footprintGuardError names the fallback", async (env) => {
+        oneFailedCharge(env, "balance");
+        env.chain.config = { ...COSTS, txMaxWriteBytes: 100 };
+        const err = env.expect(await env.call(), { code: "transaction_failed", txid: "first", detail: "txFailed: invokeHostFunctionTrapped", sends: 1 });
+        assert.equal(err.footprintGuardError, "fallback: widened transaction exceeds txMaxWriteBytes");
         assert.equal(env.chain.count("simulateTransaction"), 1, "no retry was prepared");
         assert.equal(env.chain.chargedIds.size, 0, "nobody was charged");
       });

@@ -14,6 +14,7 @@ import {
   NETWORK_COST_KEYS,
   NetworkCosts,
   planWidening,
+  planWideningWithReason,
   readNetworkCosts,
 } from "../src/footprintGuard.js";
 
@@ -557,6 +558,37 @@ describe("footprint guard", () => {
         assert.equal(plan(1, { ...COSTS, ...fits, [limit]: value - 1 }).widening, null, limit);
       }
     });
+
+    it("names the limit the widened transaction would exceed, and gives no reason when there is nothing to widen", () => {
+      const promoted = promotedKeys();
+      const planned = (costs: Partial<Costs>, present = promoted) => {
+        const data = new StellarSdk.SorobanDataBuilder(transactionData());
+        return planWideningWithReason(
+          data,
+          keysToPromote(data),
+          fetched([...present, ...rwKeys()], entryFor),
+          networkCosts({ ...COSTS, ...costs }),
+          1
+        );
+      };
+      for (const [limit, value, name] of [
+        ["txMaxInstructions", SIM_INSTRUCTIONS + INSTRUCTIONS_PER_FAILED_CHARGE - 1, "txMaxInstructions"],
+        ["txMaxWriteBytes", SIM_WRITE_BYTES + reserved(promoted) - 1, "txMaxWriteBytes"],
+        ["txMaxWriteEntries", rwKeys().length + promoted.length - 1, "txMaxWriteLedgerEntries"],
+      ] as const) {
+        const result = planned({ [limit]: value });
+        assert.equal(result.widening, null, limit);
+        assert.equal(result.fallback, `fallback: widened transaction exceeds ${name}`, limit);
+      }
+      assert.deepEqual(planned({ feeWrite1Kb: -1 }), {
+        widening: null,
+        fallback: "fallback: the network settings report a negative fee rate",
+      });
+      assert.deepEqual(planned({}, []), { widening: null }, "no entry to promote: nothing to widen, no fallback");
+      const fits = planned({});
+      assert.ok(fits.widening);
+      assert.equal(fits.fallback, undefined);
+    });
   });
 
   describe("footprint errors in a failed transaction", () => {
@@ -683,9 +715,10 @@ describe("footprint guard", () => {
     ] as const) {
       it(`sends as simulated, never throwing, when the network settings hold ${name}`, async () => {
         const calls = stubServer({ simulate: () => rawSimulation(1), entries: ledger({ costs: costEntries(costs as Costs) }) });
-        await Subscription.process(merchant.secret(), 7, 0, 20, options);
+        const result = await Subscription.process(merchant.secret(), 7, 0, 20, options);
         assert.equal(calls.sent.length, 1);
         assert.equal(sorobanData(calls.sent[0]).toXDR("base64"), asSimulated(60000));
+        assert.equal(result.footprintGuardError, "fallback: the network settings report a negative fee rate");
       });
     }
 
@@ -694,8 +727,9 @@ describe("footprint guard", () => {
         simulate: () => rawSimulation(1),
         entries: ledger({ costs: costEntries({ ...COSTS, txMaxWriteEntries: rwKeys().length + 2 }) }),
       });
-      await Subscription.process(merchant.secret(), 7, 0, 20, options);
+      const result = await Subscription.process(merchant.secret(), 7, 0, 20, options);
       assert.equal(sorobanData(calls.sent[0]).toXDR("base64"), asSimulated(60000));
+      assert.equal(result.footprintGuardError, "fallback: widened transaction exceeds txMaxWriteLedgerEntries");
     });
 
     describe("with a footprint larger than one getLedgerEntries request", () => {
@@ -713,7 +747,8 @@ describe("footprint guard", () => {
 
       it("splits the entries request and sends as simulated when the widened transaction would write too many entries", async () => {
         const calls = stubServer({ simulate: simulateMany });
-        await Subscription.process(merchant.secret(), 7, 0, 20, options);
+        const result = await Subscription.process(merchant.secret(), 7, 0, 20, options);
+        assert.equal(result.footprintGuardError, "fallback: widened transaction exceeds txMaxWriteLedgerEntries");
         assert.ok(calls.ledgerRequests.every((keys) => keys.length <= MAX_KEYS_PER_REQUEST));
         assert.equal(calls.ledgerRequests.length, 3, "the account, then the 213 keys in two requests");
         const data = sorobanData(calls.sent[0]);
@@ -757,6 +792,28 @@ describe("footprint guard", () => {
         assert.equal(calls.sent.length, 0);
       });
 
+      it("doesn't send the retry when its validity window ends while the retry's guard reads entries", async () => {
+        const base = ledger({ costs: costEntries({ ...COSTS, txMaxWriteEntries: 400 }) });
+        const realNow = Date.now;
+        let guardRequests = 0;
+        const calls = stubServer({
+          simulate: simulateMany,
+          transaction: () => trapped([diagnosticError(FOOTPRINT_MESSAGE)]),
+          entries: (keys) => {
+            // The first attempt reads in two requests; the window ends during the retry's first one.
+            if (keys.length > 1 && ++guardRequests === 3) mock.method(Date, "now", () => realNow() + 200_000);
+            return base(keys);
+          },
+        });
+        const err = await rejectsWith(Subscription.process(merchant.secret(), 7, 0, 20, options), "transaction_failed");
+        assert.equal(guardRequests, 3, "the retry's second chunk was never requested");
+        assert.equal(calls.simulated, 2, "the retry was prepared");
+        assert.equal(calls.sent.length, 1, "but not sent");
+        assert.equal(err.txid, calls.sent[0].hash().toString("hex"));
+        assert.equal(err.detail, "txFailed: invokeHostFunctionTrapped");
+        assert.equal(err.firstAttempt, undefined, "reported as the original failure, like other retries not sent");
+      });
+
       it("sends as simulated when an entry is returned twice across the split requests", async () => {
         const base = ledger();
         const repeated = manyRo()[0];
@@ -783,16 +840,21 @@ describe("footprint guard", () => {
         simulate: () => rawSimulation(1),
         entries: ledger({ costs: costEntries().slice(0, 2) }),
       });
-      await Subscription.process(merchant.secret(), 7, 0, 20, options);
+      const result = await Subscription.process(merchant.secret(), 7, 0, 20, options);
       assert.equal(sorobanData(calls.sent[0]).resources().writeBytes(), SIM_WRITE_BYTES);
+      assert.match(String(result.footprintGuardError), /^fallback: the network lacks the ConfigSetting entries/);
     });
 
     it("sends as simulated rather than failing with fee_too_high when only the widened fee is too large", async () => {
       // 1.5x the simulated fee fits in a u32 with the inclusion fee; adding the widening's fee doesn't.
       const minResourceFee = Math.floor(((2 ** 32 - 1 - 100000) * 100) / 150) - 10;
       const calls = stubServer({ simulate: () => rawSimulation(1, roKeys(), rwKeys(), String(minResourceFee)) });
-      await Subscription.process(merchant.secret(), 7, 0, 20, options);
+      const result = await Subscription.process(merchant.secret(), 7, 0, 20, options);
       assert.equal(sorobanData(calls.sent[0]).resources().writeBytes(), SIM_WRITE_BYTES);
+      assert.equal(
+        result.footprintGuardError,
+        "fallback: the widened transaction's fee would exceed what a transaction can carry (u32)"
+      );
     });
 
     it("sends as simulated when the entries request fails or its reply is unusable", async () => {
@@ -902,6 +964,7 @@ describe("footprint guard", () => {
       const sign = mock.method(StellarSdk.Transaction.prototype, "sign");
       const err = await rejectsWith(Subscription.process(merchant.secret(), 7, 0, 20, options), "fee_too_high");
       assert.match(String(err.detail), /footprint guard would add 60\d{6} stroops.*Nothing was sent/);
+      assert.match(err.message, /^The fee exceeds a limit: .*maxFee, or the footprint guard's bound/);
       assert.equal(sign.mock.callCount(), 0);
       assert.equal(calls.sent.length, 0);
     });
@@ -927,7 +990,107 @@ describe("footprint guard", () => {
       assert.equal(sorobanData(calls.sent[0]).toXDR("base64"), asSimulated(60000));
     });
 
+    it("never puts the rpcUrl, or the credentials in it, in footprintGuardError", async () => {
+      const rpcUrl = "https://rpcuser:hunter2pw@rpc.example/soroban";
+      const base = ledger();
+      const replies: [string, LedgerReply][] = [
+        [
+          "request failed",
+          (keys) =>
+            keys.length === 1
+              ? base(keys)
+              : Promise.reject(Object.assign(new Error("Request failed with status code 502"), { config: { url: rpcUrl } })),
+        ],
+        ["unusable reply", (keys) => (keys.length === 1 ? base(keys) : { latestLedger: 0, entries: [] })],
+        ["fallback", ledger({ costs: costEntries().slice(0, 2) })],
+      ];
+      for (const [name, entries] of replies) {
+        for (const failOnChain of [false, true]) {
+          stubServer({
+            simulate: () => rawSimulation(1),
+            entries,
+            transaction: () => (failOnChain ? trapped() : rawSuccess()),
+          });
+          const call = Subscription.process(merchant.secret(), 7, 0, 20, { ...options, rpcUrl, retry: false });
+          const guardError = failOnChain
+            ? (await rejectsWith(call, "transaction_failed")).footprintGuardError
+            : (await call).footprintGuardError;
+          assert.ok(guardError, `${name}: the guard's failure is reported`);
+          for (const secret of [rpcUrl, "rpcuser", "hunter2pw", "rpc.example"]) {
+            assert.equal(guardError.includes(secret), false, `${name}: ${guardError}`);
+          }
+          mock.restoreAll();
+        }
+      }
+    });
+
     describe("the retry", () => {
+      // The first attempt's guard falls back (the transaction is sent as simulated) in these networks; the retry's
+      // would fall back the same way.
+      const fallbacks: [string, LedgerReply, (n: number) => unknown, RegExp][] = [
+        [
+          "a per-transaction limit",
+          ledger({ costs: costEntries({ ...COSTS, txMaxWriteEntries: rwKeys().length + 2 }) }),
+          () => rawSimulation(1),
+          /^fallback: widened transaction exceeds txMaxWriteLedgerEntries$/,
+        ],
+        [
+          "missing network settings",
+          ledger({ costs: costEntries().slice(0, 2) }),
+          () => rawSimulation(1),
+          /^fallback: the network lacks the ConfigSetting entries/,
+        ],
+        [
+          "a widened fee over u32",
+          ledger(),
+          () => rawSimulation(1, roKeys(), rwKeys(), String(Math.floor(((2 ** 32 - 1 - 100000) * 100) / 150) - 10)),
+          /^fallback: the widened transaction's fee would exceed what a transaction can carry/,
+        ],
+      ];
+      for (const [name, entries, simulate, reason] of fallbacks) {
+        it(`isn't retried after a footprint error when the first attempt's guard fell back (${name})`, async () => {
+          const calls = stubServer({
+            simulate,
+            entries,
+            transaction: (n) => (n === 1 ? trapped([diagnosticError(FOOTPRINT_MESSAGE)]) : rawSuccess()),
+          });
+          const err = await rejectsWith(Subscription.process(merchant.secret(), 7, 0, 20, options), "transaction_failed");
+          assert.equal(calls.sent.length, 1, "no second fee");
+          assert.equal(calls.simulated, 1, "no retry was prepared");
+          assert.equal(err.txid, calls.sent[0].hash().toString("hex"));
+          assert.equal(err.detail, "txFailed: invokeHostFunctionTrapped");
+          assert.equal(err.firstAttempt, undefined);
+          assert.match(String(err.footprintGuardError), reason);
+        });
+      }
+
+      it("is still retried after a fallback when the trap wasn't a footprint error", async () => {
+        const [, entries, simulate] = fallbacks[0];
+        const calls = stubServer({
+          simulate,
+          entries,
+          transaction: (n) => (n === 1 ? trapped([diagnosticError("some other failure")]) : rawSuccess()),
+        });
+        const result = await Subscription.process(merchant.secret(), 7, 0, 20, options);
+        assert.equal(calls.sent.length, 2);
+        assert.equal(result.firstAttempt?.detail, "txFailed: invokeHostFunctionTrapped");
+        assert.match(String(result.footprintGuardError), /^fallback: /);
+      });
+
+      it("doesn't send a retry after a footprint error that its own guard can't widen, even when the first attempt needed no guard", async () => {
+        const calls = stubServer({
+          simulate: () => rawSimulation(0),
+          entries: ledger({ costs: costEntries({ ...COSTS, txMaxWriteEntries: rwKeys().length + 2 }) }),
+          transaction: (n) => (n === 1 ? trapped([diagnosticError(FOOTPRINT_MESSAGE)]) : rawSuccess()),
+        });
+        const err = await rejectsWith(Subscription.process(merchant.secret(), 7, 0, 20, options), "transaction_failed");
+        assert.equal(calls.simulated, 2, "the retry was prepared");
+        assert.equal(calls.sent.length, 1, "but not sent: it would be sent as the first one was");
+        assert.equal(err.detail, "txFailed: invokeHostFunctionTrapped");
+        assert.equal(err.firstAttempt, undefined);
+        assert.equal(err.footprintGuardError, undefined, "the first attempt didn't need the guard");
+      });
+
       it("widens the retry when the first attempt touched an entry outside its footprint, even if the new simulation has no failed charge", async () => {
         const calls = stubServer({
           simulate: () => rawSimulation(0),
@@ -1352,6 +1515,46 @@ describe("footprint guard", () => {
         assert.ok(widening);
         const resourceFee = ((BigInt(40000) + widening.addedFee) * BigInt(150)) / BigInt(100);
         assert.equal(sorobanData(calls.sent[0]).resourceFee().toString(), String(resourceFee));
+      });
+
+      it("adds only account keys for whatever a hostile simulation names, and changes nothing but the footprint, resources and fee", async () => {
+        // Events and allowance keys that name accounts outside the batch, contract addresses and the contract
+        // itself: a lying RPC server can make the guard add accounts (and pay for them), nothing else.
+        const strangers = [StellarSdk.Keypair.random(), StellarSdk.Keypair.random()];
+        const otherContract = StellarSdk.StrKey.encodeContract(Buffer.alloc(32, 9));
+        const ro = [...allowanceStepRo(), allowanceKey(strangers[1].publicKey()), allowanceKey(otherContract)];
+        const rw = allowanceStepRw();
+        const events = [chargeFailed(strangers[0].publicKey()), chargeFailed(otherContract), chargeFailed(CONTRACT)];
+        const simulate = () => allFailed(ro, rw, events);
+
+        const guarded = stubServer({ simulate });
+        await Subscription.process(merchant.secret(), 7, 0, 20, options);
+        mock.restoreAll();
+        const plain = stubServer({ simulate });
+        await Subscription.process(merchant.secret(), 7, 0, 20, { ...options, footprintGuard: false });
+        const [widened] = guarded.sent;
+        const [simulated] = plain.sent;
+
+        const footprint = sorobanData(widened).resources().footprint();
+        const before = new Set(ids([...ro, ...rw]));
+        const added = footprint.readWrite().filter((key) => !before.has(key.toXDR("base64")));
+        assert.ok(added.every((key) => key.switch().name === "account"), "only account keys are added");
+        assert.deepEqual(
+          ids(added).sort(),
+          sorted([accountKey(merchant), accountKey(subscriber), ...strangers.map(accountKey)])
+        );
+        // Contract instances and code stay read-only; nothing leaves the footprint.
+        const readOnly = ids(footprint.readOnly());
+        for (const key of [instanceKey(), instanceKey(NATIVE_SAC), codeKey()]) assert.ok(readOnly.includes(key.toXDR("base64")));
+        assert.equal(footprint.readOnly().length + footprint.readWrite().length, ro.length + rw.length + added.length);
+
+        // The call itself is the same; only what it may touch and what it costs changed.
+        const operation = (tx: StellarSdk.Transaction) => tx.toEnvelope().v1().tx().operations()[0].toXDR("base64");
+        assert.equal(operation(widened), operation(simulated));
+        assert.equal(widened.source, simulated.source);
+        assert.equal(widened.sequence, simulated.sequence);
+        assert.ok(BigInt(widened.fee) > BigInt(simulated.fee));
+        assert.ok(BigInt(widened.fee) - BigInt(simulated.fee) <= (MAX_GUARD_ADDED_FEE * BigInt(150)) / BigInt(100) + BigInt(1));
       });
 
       it("adds nothing with footprintGuard: false", async () => {

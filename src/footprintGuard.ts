@@ -27,8 +27,10 @@ import * as StellarSdk from "@stellar/stellar-sdk";
 // reads its allowance first). It reserves their size in disk read and write bytes, the entries, and the bigger
 // transaction.
 //
-// When the widened transaction would exceed a per-transaction network limit, it isn't widened: it is sent as
-// simulated (and a trap then fails the call as before).
+// When the widened transaction would exceed a per-transaction network limit, it isn't widened: the first
+// transaction is sent as simulated (and a trap then fails the call as before), and process() reports why in
+// footprintGuardError ("fallback: ..."). A retry after a footprint trap isn't sent in that case: it would fall back
+// the same way and fail for a second fee.
 
 // CPU instructions reserved for each charge the simulation counted as failed, on top of the simulated amount.
 // Measured on Pi Testnet with the deployed Subscription contract: a batch of one successful charge simulated at
@@ -249,6 +251,10 @@ export type Widening = {
   apply: () => void;
 };
 
+// A widening plan: the widening, or null. A null widening has a reason (a "fallback: ..." text that process()
+// reports as footprintGuardError) when there was something to widen but the guard can't widen it.
+export type WideningPlan = { widening: Widening; fallback?: undefined } | { widening: null; fallback?: string };
+
 // Plans the widening of a simulated transaction's data for `failedCharges` charges, or returns null when there is
 // nothing to widen or the widened transaction wouldn't fit the network's per-transaction limits. `entries` holds the
 // candidates', the additions' and the read-write keys' entries that exist. Candidates whose entry the RPC server
@@ -262,7 +268,19 @@ export const planWidening = (
   costs: NetworkCosts,
   failedCharges: number,
   additions: StellarSdk.xdr.LedgerKey[] = []
-): Widening | null => {
+): Widening | null => planWideningWithReason(data, candidates, entries, costs, failedCharges, additions).widening;
+
+// planWidening, which also says why it didn't widen when there was something to widen: the settings are unusable
+// or the widened transaction would exceed a per-transaction limit (named in the reason). With nothing to widen
+// there is no reason.
+export const planWideningWithReason = (
+  data: StellarSdk.SorobanDataBuilder,
+  candidates: StellarSdk.xdr.LedgerKey[],
+  entries: Map<string, FetchedEntry>,
+  costs: NetworkCosts,
+  failedCharges: number,
+  additions: StellarSdk.xdr.LedgerKey[] = []
+): WideningPlan => {
   // Settings an RPC server reports must make sense before they are used to size and price a transaction.
   const U32_MAX_VALUE = BigInt(4294967295);
   if (
@@ -274,7 +292,7 @@ export const planWidening = (
     costs.feeTxSize1Kb < BigInt(0) ||
     costs.feeHistorical1Kb < BigInt(0)
   ) {
-    return null;
+    return { widening: null, fallback: "fallback: the network settings report a negative fee rate" };
   }
   const readOnly = data.getReadOnly();
   const readWrite = data.getReadWrite();
@@ -288,7 +306,7 @@ export const planWidening = (
     addedIds.add(id);
     return true;
   });
-  if (promote.length === 0 && add.length === 0) return null;
+  if (promote.length === 0 && add.length === 0) return { widening: null };
   const sizeOf = (key: StellarSdk.xdr.LedgerKey) => entries.get(keyId(key))?.size ?? 0;
   const addedWriteBytes = [...readWrite, ...promote, ...add].reduce((sum, key) => sum + sizeOf(key), 0);
   // Every added key is an account entry, read from disk (a key of another kind would only be over-reserved).
@@ -305,20 +323,21 @@ export const planWidening = (
   const writeEntries = BigInt(readWrite.length + promote.length + add.length);
   const footprintEntries = BigInt(readOnly.length + readWrite.length + add.length);
   const diskReadEntries = BigInt([...readOnly, ...readWrite].filter(isDiskRead).length + add.length);
-  if (
-    instructions > U32_MAX_VALUE ||
-    writeBytes > U32_MAX_VALUE ||
-    diskReadBytes > U32_MAX_VALUE ||
-    instructions > costs.txMaxInstructions ||
-    writeBytes > costs.txMaxWriteBytes ||
-    writeEntries > costs.txMaxWriteEntries ||
-    (add.length > 0 &&
-      (diskReadBytes > costs.txMaxDiskReadBytes ||
-        diskReadEntries > costs.txMaxDiskReadEntries ||
-        footprintEntries > costs.txMaxFootprintEntries))
-  ) {
-    return null;
-  }
+  // The first limit the widened transaction would exceed, if any.
+  const limits: [string, boolean][] = [
+    [
+      "u32 resource values",
+      instructions > U32_MAX_VALUE || writeBytes > U32_MAX_VALUE || diskReadBytes > U32_MAX_VALUE,
+    ],
+    ["txMaxInstructions", instructions > costs.txMaxInstructions],
+    ["txMaxWriteBytes", writeBytes > costs.txMaxWriteBytes],
+    ["txMaxWriteLedgerEntries", writeEntries > costs.txMaxWriteEntries],
+    ["txMaxDiskReadBytes", add.length > 0 && diskReadBytes > costs.txMaxDiskReadBytes],
+    ["txMaxDiskReadEntries", add.length > 0 && diskReadEntries > costs.txMaxDiskReadEntries],
+    ["txMaxFootprintEntries", add.length > 0 && footprintEntries > costs.txMaxFootprintEntries],
+  ];
+  const exceeded = limits.find(([, over]) => over);
+  if (exceeded) return { widening: null, fallback: `fallback: widened transaction exceeds ${exceeded[0]}` };
 
   // The network's non-refundable fee is linear in these resources (each part rounded up), so the difference is
   // at most the sum of the rounded-up parts.
@@ -331,7 +350,7 @@ export const planWidening = (
     ceilDiv(BigInt(addedTxBytes) * costs.feeTxSize1Kb, BigInt(1024)) +
     ceilDiv(BigInt(addedTxBytes) * costs.feeHistorical1Kb, BigInt(1024));
 
-  return {
+  const widening: Widening = {
     promoted: promote.length,
     added: add.length,
     addedInstructions,
@@ -348,6 +367,7 @@ export const planWidening = (
       data.setResources(Number(instructions), Number(diskReadBytes), Number(writeBytes));
     },
   };
+  return { widening };
 };
 
 const FOOTPRINT_ERROR_TEXT = "outside of the footprint";

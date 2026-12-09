@@ -9,8 +9,10 @@ import {
   MAX_GUARD_ADDED_FEE,
   NETWORK_COST_KEYS,
   NetworkCosts,
-  planWidening,
+  planWideningWithReason,
   readNetworkCosts,
+  Widening,
+  WideningPlan,
 } from "./footprintGuard.js";
 
 // Inclusion fee in stroops (0.01 Pi), the same as the client SDK's smart-contract calls.
@@ -668,12 +670,16 @@ type RetryBasis = {
 // least one of them than the first attempt did.
 type Reservation = { instructions: number; diskReadBytes: number; writeBytes: number };
 
-// Thrown inside a retry, before anything is sent, when it isn't sent: too little of the validity window is left, or
-// it would reserve no more than the first attempt that ran out of resources.
+// Thrown inside a retry, before anything is sent, when it isn't sent: too little of the validity window is left,
+// it would reserve no more than the first attempt that ran out of resources, or it follows an access outside the
+// footprint and the footprint guard can't widen it.
 class RetryNotSent extends Error {}
 
 const windowLeftSecs = (maxTime: number) => maxTime - Date.now() / 1000;
 const WINDOW_ENDED_DETAIL = "The transaction's validity window ended before it could be sent. Nothing was sent.";
+// footprintGuardError when the network doesn't have the ConfigSetting entries the footprint guard prices with.
+const MISSING_NETWORK_COSTS_FALLBACK =
+  "fallback: the network lacks the ConfigSetting entries the footprint guard needs to price the widening";
 
 // An error after a retry, with the first attempt added: it was included and its fee was paid, so the caller must
 // learn about it whatever happened next. It goes in firstAttempt and the message; detail keeps its exact value
@@ -891,17 +897,19 @@ async function processSubscriptions(
   let networkCosts: NetworkCosts | null | undefined;
 
   // The footprint guard (see footprintGuard.ts): plans the widening of a simulated transaction for failedCharges
-  // charges that the network may allow, or returns null when there is nothing to widen or it wouldn't fit.
-  // events are the simulation's, which name the subscribers whose charge failed.
+  // charges that the network may allow. Without a widening it gives the reason ("fallback: ...") when there was
+  // something to widen but the guard can't (the network lacks the fee settings, or the widened transaction would
+  // exceed a per-transaction limit). events are the simulation's, which name the subscribers whose charge failed.
   const planGuard = async (
     data: StellarSdk.SorobanDataBuilder,
     events: StellarSdk.xdr.DiagnosticEvent[],
     failedCharges: number,
     maxTime: number
-  ) => {
+  ): Promise<WideningPlan> => {
     const candidates = keysToPromote(data);
     const additions = keysToAdd(data, { merchant: keypair.publicKey(), contractAddress, networkPassphrase, events });
-    if ((candidates.length === 0 && additions.length === 0) || networkCosts === null) return null;
+    if (candidates.length === 0 && additions.length === 0) return { widening: null };
+    if (networkCosts === null) return { widening: null, fallback: MISSING_NETWORK_COSTS_FALLBACK };
     const keys = [...candidates, ...additions, ...data.getReadWrite()];
     const entries = await fetchLedgerEntries(
       server,
@@ -917,11 +925,13 @@ async function processSubscriptions(
         });
       }
     }
-    return networkCosts && planWidening(data, candidates, entries, networkCosts, failedCharges, additions);
+    if (networkCosts === null) return { widening: null, fallback: MISSING_NETWORK_COSTS_FALLBACK };
+    return planWideningWithReason(data, candidates, entries, networkCosts, failedCharges, additions);
   };
 
-  // Set when the footprint guard couldn't prepare the first transaction, which was then sent as simulated. It is
-  // reported on the result and on any error as footprintGuardError.
+  // Set when the footprint guard couldn't prepare the first transaction, which was then sent as simulated: its
+  // error ("<code>: <detail>") or the reason it fell back ("fallback: ..."). It is reported on the result and on
+  // any error as footprintGuardError.
   let firstGuardError: string | undefined;
 
   // Simulates, signs, sends and waits for one transaction.
@@ -931,18 +941,23 @@ async function processSubscriptions(
     // checkRawSimulation has made sure the fee is a non-negative integer.
     let minResourceFee = simulation.minResourceFee;
     let widened = false;
+    // Why the guard, tried for this attempt, didn't widen it although there was something to widen. The reasons
+    // (the network lacks the fee settings, a per-transaction limit, a fee over u32) recur for the same batch.
+    let guardFallback: string | undefined;
     // A charge the simulation counted as failed may go through on chain, and a retry after an access outside the
     // footprint may meet changed state: prepare the transaction so such a charge can be written. The added
     // resources' fee goes in before the margin. If the widened fee can't be carried, it is sent as simulated.
     if (footprintGuardEnabled && (result.failed > 0 || retry?.footprintError)) {
-      let widening: Awaited<ReturnType<typeof planGuard>> = null;
+      let widening: Widening | null = null;
       try {
-        widening = await planGuard(
+        const plan = await planGuard(
           simulation.response.transactionData,
           simulation.response.events,
           result.failed,
           Number(transaction.timeBounds?.maxTime)
         );
+        widening = plan.widening;
+        guardFallback = plan.fallback;
       } catch (err) {
         // On the first attempt a failed preparation must not stop the batch: send it as simulated, as without the
         // guard. A retry has a first transaction behind it, so there the failure is reported.
@@ -964,13 +979,23 @@ async function processSubscriptions(
           },
         });
       }
-      if (
-        widening &&
-        BigInt(INCLUSION_FEE) + resourceFeeFor(minResourceFee + widening.addedFee, feeMarginPercent) <= U32_MAX_BIGINT
-      ) {
-        widening.apply();
-        minResourceFee += widening.addedFee;
-        widened = true;
+      if (widening) {
+        if (
+          BigInt(INCLUSION_FEE) + resourceFeeFor(minResourceFee + widening.addedFee, feeMarginPercent) <=
+          U32_MAX_BIGINT
+        ) {
+          widening.apply();
+          minResourceFee += widening.addedFee;
+          widened = true;
+        } else {
+          guardFallback = "fallback: the widened transaction's fee would exceed what a transaction can carry (u32)";
+        }
+      }
+      if (guardFallback !== undefined) {
+        // A retry after an access outside the footprint that can't be widened would be sent as the first one was
+        // (or as with the guard off, which doesn't retry then) and fail the same way for a second fee.
+        if (retry?.footprintError) throw new RetryNotSent();
+        if (!retry) firstGuardError = guardFallback;
       }
     }
     const resourceFee = resourceFeeFor(minResourceFee, feeMarginPercent);
@@ -1035,7 +1060,7 @@ async function processSubscriptions(
     // A lookup that still can't find the transaction leaves its outcome unknown.
     const maxTime = Number(prepared.timeBounds?.maxTime);
     const outcome = await waitForTransaction(server, txid, (maxTime + 10) * 1000, networkPassphrase);
-    return { txid, sequence: prepared.sequence, maxTime, outcome, widened, reservation };
+    return { txid, sequence: prepared.sequence, maxTime, outcome, widened, guardFallback, reservation };
   };
 
   const submitWithRetry = async (): Promise<ProcessSubmitResult> => {
@@ -1054,6 +1079,10 @@ async function processSubscriptions(
       windowLeftSecs(first.maxTime) >= MIN_RETRY_WINDOW_SECS &&
       // Without the guard the retry can't widen its footprint, so an access outside the footprint would repeat.
       !(footprintError && !footprintGuardEnabled) &&
+      // Likewise when the guard was tried for the first attempt and fell back (it wasn't widened although there was
+      // something to widen): the retry's guard would fall back for the same reason. (A first attempt the guard
+      // wasn't needed for, e.g. with no failed charge, can still be widened on the retry.)
+      !(footprintError && first.guardFallback !== undefined) &&
       // The guard's reservation wasn't enough, and a retry would reserve by the same formula.
       !(resourceLimit && first.widened);
     if (!canRetry) throw new PiSubscriptionError("transaction_failed", { data: firstAttempt });
