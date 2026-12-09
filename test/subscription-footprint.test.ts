@@ -559,6 +559,17 @@ describe("footprint guard", () => {
       }
     });
 
+    it("reserves instructions per failed charge, so a large batch falls back instead of failing on chain", () => {
+      // 14 charges failed in simulation in a live Pi Testnet batch (16.9M instructions declared after widening, of
+      // 400M allowed); 50 here, with the instruction limit just at, then just under, what that reserves.
+      const failed = 50;
+      const needed = SIM_INSTRUCTIONS + INSTRUCTIONS_PER_FAILED_CHARGE * failed;
+      const at = plan(failed, { ...COSTS, txMaxInstructions: needed });
+      assert.ok(at.widening, "fits exactly");
+      assert.equal(plan(failed, { ...COSTS, txMaxInstructions: needed - 1 }).widening, null, "one instruction short");
+      assert.ok(plan(failed - 1, { ...COSTS, txMaxInstructions: needed - 1 }).widening, "one failed charge fewer fits");
+    });
+
     it("names the limit the widened transaction would exceed, and gives no reason when there is nothing to widen", () => {
       const promoted = promotedKeys();
       const planned = (costs: Partial<Costs>, present = promoted) => {
