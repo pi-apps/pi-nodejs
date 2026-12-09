@@ -1024,6 +1024,30 @@ describe("footprint guard", () => {
       }
     });
 
+    it("removes the rpcUrl's credentials from footprintGuardError when the RPC error text quotes the URL", async () => {
+      const rpcUrl = "https://rpcuser:hunter2pw@rpc.example/soroban";
+      const base = ledger();
+      for (const failOnChain of [false, true]) {
+        stubServer({
+          simulate: () => rawSimulation(1),
+          entries: (keys) =>
+            keys.length === 1
+              ? base(keys)
+              : Promise.reject(new Error(`request to ${rpcUrl} failed`)),
+          transaction: () => (failOnChain ? trapped() : rawSuccess()),
+        });
+        const call = Subscription.process(merchant.secret(), 7, 0, 20, { ...options, rpcUrl, retry: false });
+        const guardError = failOnChain
+          ? (await rejectsWith(call, "transaction_failed")).footprintGuardError
+          : (await call).footprintGuardError;
+        assert.match(String(guardError), /^rpc_error: .*request to https:\/\/rpc\.example\/soroban failed/);
+        for (const secret of ["rpcuser", "hunter2pw"]) {
+          assert.equal(String(guardError).includes(secret), false, String(guardError));
+        }
+        mock.restoreAll();
+      }
+    });
+
     describe("the retry", () => {
       // The first attempt's guard falls back (the transaction is sent as simulated) in these networks; the retry's
       // would fall back the same way.
@@ -1074,7 +1098,97 @@ describe("footprint guard", () => {
         const result = await Subscription.process(merchant.secret(), 7, 0, 20, options);
         assert.equal(calls.sent.length, 2);
         assert.equal(result.firstAttempt?.detail, "txFailed: invokeHostFunctionTrapped");
+        // Both attempts fell back: the result names the retry's, firstAttempt the first one's.
         assert.match(String(result.footprintGuardError), /^fallback: /);
+        assert.match(String(result.firstAttempt?.footprintGuardError), /^fallback: /);
+      });
+
+      // A trap whose reply has no diagnostic events at all can't be told from a footprint error.
+      it("isn't retried after a trap with no diagnostic events when the guard is off", async () => {
+        const calls = stubServer({
+          simulate: () => rawSimulation(0),
+          transaction: (n) => (n === 1 ? trapped() : rawSuccess()),
+        });
+        const err = await rejectsWith(
+          Subscription.process(merchant.secret(), 7, 0, 20, { ...options, footprintGuard: false }),
+          "transaction_failed"
+        );
+        assert.equal(calls.sent.length, 1, "no second fee");
+        assert.equal(calls.simulated, 1, "no retry was prepared");
+        assert.equal(err.detail, "txFailed: invokeHostFunctionTrapped");
+        assert.equal(err.firstAttempt, undefined);
+      });
+
+      it("isn't retried after a trap with no diagnostic events when the first attempt's guard fell back", async () => {
+        const [, entries, simulate, reason] = fallbacks[0];
+        const calls = stubServer({ simulate, entries, transaction: (n) => (n === 1 ? trapped() : rawSuccess()) });
+        const err = await rejectsWith(Subscription.process(merchant.secret(), 7, 0, 20, options), "transaction_failed");
+        assert.equal(calls.sent.length, 1, "no second fee");
+        assert.equal(calls.simulated, 1, "no retry was prepared");
+        assert.equal(err.firstAttempt, undefined);
+        assert.match(String(err.footprintGuardError), reason);
+      });
+
+      it("is still retried after a trap with no diagnostic events when the first attempt needed no guard", async () => {
+        const calls = stubServer({
+          simulate: () => rawSimulation(0),
+          transaction: (n) => (n === 1 ? trapped() : rawSuccess()),
+        });
+        const result = await Subscription.process(merchant.secret(), 7, 0, 20, options);
+        assert.equal(calls.sent.length, 2);
+        assert.equal(result.firstAttempt?.detail, "txFailed: invokeHostFunctionTrapped");
+      });
+
+      it("is still retried after a resource limit failure with no diagnostic events with the guard off, when the retry reserves more", async () => {
+        // The retry's simulation reserves more instructions (a renewal fell due in between).
+        const simulate = (n: number) => ({
+          ...rawSimulation(0),
+          transactionData: new StellarSdk.SorobanDataBuilder()
+            .setFootprint(roKeys(), rwKeys())
+            .setResources(SIM_INSTRUCTIONS * (n === 1 ? 1 : 2), SIM_DISK_READ, SIM_WRITE_BYTES)
+            .build()
+            .toXDR("base64"),
+        });
+        const calls = stubServer({ simulate, transaction: (n) => (n === 1 ? resourceLimitExceeded() : rawSuccess()) });
+        const result = await Subscription.process(merchant.secret(), 7, 0, 20, { ...options, footprintGuard: false });
+        assert.equal(calls.sent.length, 2);
+        assert.equal(result.firstAttempt?.detail, "txFailed: invokeHostFunctionResourceLimitExceeded");
+      });
+
+      it("names the retry's own guard fallback in footprintGuardError when the retry is sent as simulated", async () => {
+        const [, entries, , reason] = fallbacks[0];
+        for (const retryLands of [true, false]) {
+          const calls = stubServer({
+            // The first simulation has no failed charge (no guard); the retry's has one, and its widening won't fit.
+            simulate: (n) => rawSimulation(n === 1 ? 0 : 1),
+            entries,
+            transaction: (n) =>
+              n === 1 ? trapped([diagnosticError("some other failure")]) : retryLands ? rawSuccess() : trapped([diagnosticError("again")]),
+          });
+          const call = Subscription.process(merchant.secret(), 7, 0, 20, options);
+          const outcome = retryLands ? await call : await rejectsWith(call, "transaction_failed");
+          assert.equal(calls.sent.length, 2);
+          assert.equal(sorobanData(calls.sent[1]).resources().writeBytes(), SIM_WRITE_BYTES, "the retry wasn't widened");
+          assert.match(String(outcome.footprintGuardError), reason, `retry lands: ${retryLands}`);
+          assert.equal(outcome.firstAttempt?.footprintGuardError, undefined, "the first attempt needed no guard");
+          mock.restoreAll();
+        }
+      });
+
+      it("names the first attempt's guard error on firstAttempt, not on the result, when the retry was prepared", async () => {
+        const base = ledger();
+        let guardRequests = 0;
+        const calls = stubServer({
+          simulate: () => rawSimulation(1),
+          transaction: (n) => (n === 1 ? trapped([diagnosticError(FOOTPRINT_MESSAGE)]) : rawSuccess()),
+          entries: (keys) =>
+            keys.length > 1 && ++guardRequests === 1 ? Promise.reject(new Error("socket hang up")) : base(keys),
+        });
+        const result = await Subscription.process(merchant.secret(), 7, 0, 20, options);
+        assert.equal(calls.sent.length, 2);
+        assert.equal(sorobanData(calls.sent[1]).resources().footprint().readWrite().length, rwKeys().length + 3, "retry widened");
+        assert.equal("footprintGuardError" in result, false, "the retry was prepared");
+        assert.equal(result.firstAttempt?.footprintGuardError, "rpc_error: getLedgerEntries: socket hang up");
       });
 
       it("doesn't send a retry after a footprint error that its own guard can't widen, even when the first attempt needed no guard", async () => {

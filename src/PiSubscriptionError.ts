@@ -85,6 +85,8 @@ export interface PiSubscriptionErrorAdditionalData {
 export interface PiSubscriptionFirstAttempt {
   txid: string;
   detail: string;
+  // Set when the footprint guard didn't prepare the first transaction (see footprintGuardError below).
+  footprintGuardError?: string;
 }
 
 export interface IPiSubscriptionError {
@@ -114,8 +116,9 @@ export class PiSubscriptionError extends Error implements IPiSubscriptionError {
   public contractErrorName?: string;
   public detail?: string;
   public firstAttempt?: PiSubscriptionFirstAttempt;
-  // Set by process() when the footprint guard didn't prepare the first transaction, which was then sent as
-  // simulated: the guard's error code and detail, or "fallback: <reason>" when it fell back without an error.
+  // Set by process() when the footprint guard didn't prepare the transaction sent last (the retry once it was sent,
+  // otherwise the first), which was then sent as simulated: the guard's error code and detail, or
+  // "fallback: <reason>" when it fell back without an error. firstAttempt carries the first transaction's.
   public footprintGuardError?: string;
 
   constructor(code: PiSubscriptionErrorCode, data?: PiSubscriptionErrorAdditionalData) {

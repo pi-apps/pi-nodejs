@@ -40,10 +40,11 @@ export interface ProcessSubmitResult {
   result: ProcessResult;
   // Set when the call was retried: the first transaction, which was included and failed (its fee was paid).
   firstAttempt?: PiSubscriptionFirstAttempt;
-  // Set when the footprint guard didn't prepare the first transaction, which was then sent as simulated: the error
-  // code and detail when its getLedgerEntries requests failed or their reply couldn't be used, e.g.
-  // "rpc_error: getLedgerEntries: ...", or "fallback: <reason>" when it fell back without an error (a per-transaction
-  // limit, a fee that doesn't fit, missing network settings), e.g. "fallback: widened transaction exceeds
-  // txMaxWriteBytes". Errors carry the same property.
+  // Set when the footprint guard didn't prepare the transaction sent last (the retry once it was sent, otherwise the
+  // first), which was then sent as simulated: the error code and detail when its getLedgerEntries requests failed or
+  // their reply couldn't be used, e.g. "rpc_error: getLedgerEntries: ..." (first attempt only: on the retry such an
+  // error ends the call), or "fallback: <reason>" when it fell back without an error (a per-transaction limit, a fee
+  // that doesn't fit, missing network settings), e.g. "fallback: widened transaction exceeds txMaxWriteBytes".
+  // firstAttempt.footprintGuardError is the first transaction's. Errors carry the same properties.
   footprintGuardError?: string;
 }

@@ -299,6 +299,7 @@ type Outcome =
       invoke?: string; // contract call result code, default "Trapped"
       code?: string; // transaction result code, default "txFailed"
       footprint?: boolean; // diagnostics say: accessed an entry outside the footprint
+      diagnostic?: string; // a diagnostic error event with this other message (by default a plain failure has none)
       delay?: number;
       resultXdr?: "garbage" | "missing";
       metaMap?: boolean; // failure metadata that holds a ProcessResult map (contradiction)
@@ -604,7 +605,10 @@ class Chain {
       status: "FAILED",
       ledger: rec.ledger,
       resultMetaXdr: metaXdr(o.metaMap ? resultScVal(this.simResult()) : null),
-      diagnosticEventsXdr: o.footprint ? [diagnosticError(FOOTPRINT_MESSAGE).toXDR("base64")] : [],
+      diagnosticEventsXdr: [
+        ...(o.footprint ? [diagnosticError(FOOTPRINT_MESSAGE).toXDR("base64")] : []),
+        ...(o.diagnostic !== undefined ? [diagnosticError(o.diagnostic).toXDR("base64")] : []),
+      ],
     };
     if (o.noLedger) delete reply.ledger;
     if (o.resultXdr === "garbage") reply.resultXdr = "not xdr";
@@ -1905,13 +1909,54 @@ for (const version of VERSIONS) {
         assert.equal(env.chain.chargedIds.size, 0, "nobody was charged");
       });
 
-      scenario("[footprintGuard off, first attempt trapped without a footprint diagnostic] the retry is sent as simulated", async (env) => {
+      scenario("[footprintGuard off, first attempt trapped with a diagnostic that isn't a footprint error] the retry is sent as simulated", async (env) => {
         guardSetup(env);
         env.chain.simFailed = 0;
-        env.chain.plan = [{ kind: "fail" }, { kind: "success" }];
+        env.chain.plan = [{ kind: "fail", diagnostic: "escalating error to panic" }, { kind: "success" }];
         const v = env.value(await env.call({ footprintGuard: false }));
         assert.equal(footprintOf(env.chain.txs.get(v.txid)!).rw.length, 3);
         assert.equal(env.chain.count("getLedgerEntries"), 2);
+      });
+
+      scenario("[footprintGuard off, first attempt trapped and the RPC returns no diagnostic events] not retried: it may have been a footprint error", async (env) => {
+        guardSetup(env);
+        env.chain.simFailed = 0;
+        env.chain.plan = [{ kind: "fail" }, { kind: "success" }];
+        env.expect(await env.call({ footprintGuard: false }), { code: "transaction_failed", txid: "first", detail: "txFailed: invokeHostFunctionTrapped", sends: 1 });
+        assert.equal(env.chain.count("simulateTransaction"), 1, "no retry was prepared");
+      });
+
+      scenario("[guard fell back on the first attempt, which trapped with no diagnostic events] not retried, footprintGuardError names the fallback", async (env) => {
+        guardSetup(env);
+        env.chain.config = { ...COSTS, txMaxWriteBytes: 100 };
+        env.chain.plan = [{ kind: "fail" }, { kind: "success" }];
+        const err = env.expect(await env.call(), { code: "transaction_failed", txid: "first", detail: "txFailed: invokeHostFunctionTrapped", sends: 1 });
+        assert.equal(err.footprintGuardError, "fallback: widened transaction exceeds txMaxWriteBytes");
+        assert.equal(env.chain.count("simulateTransaction"), 1, "no retry was prepared");
+      });
+
+      scenario("[guard on but not needed on the first attempt, trapped with no diagnostic events] still retried (the retry re-simulates)", async (env) => {
+        guardSetup(env);
+        env.chain.simFailed = 0;
+        env.chain.plan = [{ kind: "fail" }, { kind: "success" }];
+        const v = env.value(await env.call());
+        assert.equal(v.firstAttempt?.detail, "txFailed: invokeHostFunctionTrapped");
+      });
+
+      scenario("[the retry's own guard falls back (written-entry limit)] the retry is sent as simulated and footprintGuardError names its fallback", async (env) => {
+        guardSetup(env);
+        env.chain.config = { ...COSTS, txMaxWriteEntries: 3 };
+        // The first simulation counts no failed charge (no guard); the retry's counts one.
+        env.chain.simFailed = 0;
+        env.chain.plan = [{ kind: "fail", diagnostic: "escalating error to panic" }, { kind: "success" }];
+        env.chain.hook = ({ method, chain }) => {
+          if (method === "sendTransaction") chain.simFailed = 1;
+        };
+        const v = env.value(await env.call());
+        assert.equal(env.chain.sentHashes().length, 2);
+        assert.equal(footprintOf(env.chain.txs.get(v.txid)!).rw.length, 3, "the retry wasn't widened");
+        assert.equal(v.footprintGuardError, "fallback: widened transaction exceeds txMaxWriteLedgerEntries");
+        assert.equal(v.firstAttempt?.footprintGuardError, undefined, "the first attempt needed no guard");
       });
     });
 

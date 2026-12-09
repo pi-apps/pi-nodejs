@@ -411,6 +411,10 @@ const diagnosticEventsOf = (raw: Record<string, unknown>): StellarSdk.xdr.Diagno
   return events;
 };
 
+// Whether a failed transaction's reply carries any readable diagnostic event (getTransaction's diagnosticEventsXdr or
+// its result metadata). Without them a footprint error can't be told from another trap. Never throws.
+export const hasDiagnosticEvents = (raw: Record<string, unknown>): boolean => diagnosticEventsOf(raw).length > 0;
+
 // Whether a failed transaction's diagnostics (getTransaction's diagnosticEventsXdr or its result metadata) show
 // that its contract call touched an entry outside the footprint. Never throws.
 export const hasFootprintError = (raw: Record<string, unknown>): boolean =>

@@ -3,6 +3,7 @@ import { IntegerInput, ProcessOptions, ProcessResult, ProcessSubmitResult } from
 import { parseContractError, PiSubscriptionError, PiSubscriptionErrorCode } from "./PiSubscriptionError.js";
 import {
   FetchedEntry,
+  hasDiagnosticEvents,
   hasFootprintError,
   keysToAdd,
   keysToPromote,
@@ -567,6 +568,8 @@ type Outcome =
       invokeCode: string | undefined;
       ledger: number | undefined;
       footprintError: boolean;
+      // Whether the reply carried any diagnostic event: without them footprintError can't be known.
+      diagnostics: boolean;
     };
 
 // A getTransaction reply for txid as the outcome it confirms, or as unknown (with the reason) when it confirms none:
@@ -633,6 +636,7 @@ const readLookup = (
     invokeCode,
     ledger: toLedger(raw.ledger),
     footprintError: hasFootprintError(raw),
+    diagnostics: hasDiagnosticEvents(raw),
   };
 };
 
@@ -964,10 +968,14 @@ async function processSubscriptions(
     return planWideningWithReason(data, candidates, entries, networkCosts, failedCharges, additions);
   };
 
-  // Set when the footprint guard couldn't prepare the first transaction, which was then sent as simulated: its
-  // error ("<code>: <detail>") or the reason it fell back ("fallback: ..."). It is reported on the result and on
-  // any error as footprintGuardError.
+  // Set when the footprint guard didn't prepare an attempt, which was then sent as simulated: its error
+  // ("<code>: <detail>", first attempt only: a retry reports the error instead) or the reason it fell back
+  // ("fallback: ..."). The result and any error carry the one of the attempt sent last as footprintGuardError, and
+  // firstAttempt carries the first attempt's.
   let firstGuardError: string | undefined;
+  let retryGuardError: string | undefined;
+  // Whether the retry was sent (its send request was made).
+  let retrySent = false;
 
   // Simulates, signs, sends and waits for one transaction.
   const submitOnce = async (feeMarginPercent: bigint, retry?: RetryBasis) => {
@@ -1030,7 +1038,8 @@ async function processSubscriptions(
         // A retry after an access outside the footprint that can't be widened would be sent as the first one was
         // (or as with the guard off, which doesn't retry then) and fail the same way for a second fee.
         if (retry?.footprintError) throw new RetryNotSent();
-        if (!retry) firstGuardError = guardFallback;
+        if (retry) retryGuardError = guardFallback;
+        else firstGuardError = guardFallback;
       }
     }
     const resourceFee = resourceFeeFor(minResourceFee, feeMarginPercent);
@@ -1090,6 +1099,7 @@ async function processSubscriptions(
         data: { detail: WINDOW_ENDED_DETAIL },
       });
     }
+    if (retry) retrySent = true;
     await send(server, prepared, txid);
     // Poll past the transaction's validity window to give the RPC server time to ingest the result.
     // A lookup that still can't find the transaction leaves its outcome unknown.
@@ -1102,8 +1112,14 @@ async function processSubscriptions(
     const first = await submitOnce(RESOURCE_FEE_MARGIN_PERCENT);
     if (first.outcome.kind === "success") return first.outcome.result;
 
-    const { invokeCode, ledger: failedLedger, footprintError } = first.outcome;
-    const firstAttempt = { txid: first.txid, detail: first.outcome.detail };
+    const { invokeCode, ledger: failedLedger, footprintError, diagnostics } = first.outcome;
+    const firstAttempt: FirstAttempt = {
+      txid: first.txid,
+      detail: first.outcome.detail,
+      ...(firstGuardError === undefined ? {} : { footprintGuardError: firstGuardError }),
+    };
+    // The first attempt wasn't widened although it may have needed it: the guard is off, or it fell back.
+    const unwidenedByGuard = !footprintGuardEnabled || first.guardFallback !== undefined;
     const resourceLimit = invokeCode === "invokeHostFunctionResourceLimitExceeded";
     const canRetry =
       retryEnabled &&
@@ -1118,6 +1134,9 @@ async function processSubscriptions(
       // something to widen): the retry's guard would fall back for the same reason. (A first attempt the guard
       // wasn't needed for, e.g. with no failed charge, can still be widened on the retry.)
       !(footprintError && first.guardFallback !== undefined) &&
+      // Both rules depend on the diagnostic events: a trap whose reply has none may have been a footprint error, so
+      // an unwidened first attempt isn't retried then (fail closed rather than risk a second fee).
+      !(invokeCode === "invokeHostFunctionTrapped" && !diagnostics && unwidenedByGuard) &&
       // The guard's reservation wasn't enough, and a retry would reserve by the same formula.
       !(resourceLimit && first.widened);
     if (!canRetry) throw new PiSubscriptionError("transaction_failed", { data: firstAttempt });
@@ -1148,11 +1167,14 @@ async function processSubscriptions(
     );
   };
 
+  // footprintGuardError belongs to the attempt sent last: the retry once it was sent, else the first attempt.
   try {
     const submitted = await submitWithRetry();
-    return firstGuardError === undefined ? submitted : { ...submitted, footprintGuardError: firstGuardError };
+    const guardError = retrySent ? retryGuardError : firstGuardError;
+    return guardError === undefined ? submitted : { ...submitted, footprintGuardError: guardError };
   } catch (err) {
-    if (firstGuardError !== undefined && err instanceof PiSubscriptionError) err.footprintGuardError = firstGuardError;
+    const guardError = retrySent ? retryGuardError : firstGuardError;
+    if (guardError !== undefined && err instanceof PiSubscriptionError) err.footprintGuardError = guardError;
     throw err;
   }
 }
