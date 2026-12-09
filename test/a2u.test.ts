@@ -358,6 +358,25 @@ describe("A2U submitPayment against a Horizon stub", () => {
     });
   });
 
+  it("refuses to cancel while a submission for the payment is running, before it has a txid", async (t) => {
+    const saved = config.PI_BACKEND_HORIZON_TIMEOUT_MS;
+    config.PI_BACKEND_HORIZON_TIMEOUT_MS = 300;
+    t.after(() => (config.PI_BACKEND_HORIZON_TIMEOUT_MS = saved));
+    override = (req) => (req.path.startsWith("/accounts/") ? { status: 0, body: null } : undefined);
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+    const submitting = pi.submitPayment(PAYMENT_ID).catch((e: unknown) => e);
+    await assert.rejects(pi.cancelPayment(PAYMENT_ID), (e: unknown) => {
+      assert.ok(e instanceof PiPaymentError);
+      assert.equal(e.code, "payment_tx_present");
+      assert.equal(e.txid, undefined);
+      assert.match(e.message, /or is being submitted: complete the payment with its txid once known/);
+      return true;
+    });
+    const submitted = await submitting;
+    assert.ok(submitted instanceof PiPaymentError && submitted.code === "unknown_error");
+    assert.ok(!requests.some((r) => r.path.endsWith("/cancel")));
+  });
+
   it("answers when Horizon never answers the account lookup, before anything is signed", async () => {
     const saved = config.PI_BACKEND_HORIZON_TIMEOUT_MS;
     config.PI_BACKEND_HORIZON_TIMEOUT_MS = 300;
@@ -369,7 +388,7 @@ describe("A2U submitPayment against a Horizon stub", () => {
         assert.equal(err.code, "unknown_error");
         assert.equal(err.txid, undefined);
         assert.equal(err.paymentId, undefined);
-        assert.match(err.message, /This call signed and sent nothing: submitPayment can be called again/);
+        assert.match(err.message, /this submission signed and sent nothing\.$/);
         return true;
       });
       assert.ok(!requests.some((r) => r.method === "POST" && r.path === "/transactions"));
@@ -579,7 +598,11 @@ describe("A2U submitPayment against a Horizon stub", () => {
       const pi = new PiNetwork(API_KEY, appWallet.secret());
       await assert.rejects(
         pi.submitPayment(PAYMENT_ID),
-        (err: unknown) => err instanceof PiPaymentError && err.code === "unknown_error" && typeof err.txid === "string",
+        (err: unknown) =>
+          err instanceof PiPaymentError &&
+          err.code === "unknown_error" &&
+          typeof err.txid === "string" &&
+          /may have landed, or may still land until its maxTime\. Don't submit again/.test(err.message),
         name
       );
       await assert.rejects(
@@ -636,7 +659,7 @@ describe("A2U submitPayment against a Horizon stub", () => {
       assert.ok(err instanceof PiPaymentError);
       assert.equal(err.code, "payment_tx_present");
       // The SDK's own refusal says what to do (the platform's carries its own message).
-      assert.match(err.message, /may still be included: complete the payment with its txid/);
+      assert.match(err.message, /may still be included, or is being submitted: complete the payment with its txid once known/);
       return true;
     });
     assert.equal(requests.length, before, "no request while the transaction may still land");
@@ -1960,6 +1983,24 @@ describe("A2U envelopeXdr on errors and resubmitPayment", () => {
     // The instance that sent it may send the same envelope again.
     assert.equal(await pi.resubmitPayment(PAYMENT_ID, envelope), err.txid);
     assert.equal(posted().length, 1);
+  });
+
+  it("says a resubmission that failed before sending sent nothing, and sends nothing", async (t) => {
+    const err = await lostSubmit(new PiNetwork(API_KEY, appWallet.secret()));
+    requests = [];
+    const saved = config.PI_BACKEND_HORIZON_TIMEOUT_MS;
+    config.PI_BACKEND_HORIZON_TIMEOUT_MS = 300;
+    t.after(() => (config.PI_BACKEND_HORIZON_TIMEOUT_MS = saved));
+    override = (req) => (req.method === "GET" && req.path === `/v2/payments/${PAYMENT_ID}` ? { status: 0, body: null } : undefined);
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+    await assert.rejects(pi.resubmitPayment(PAYMENT_ID, err.envelopeXdr as string), (e: unknown) => {
+      assert.ok(e instanceof PiPaymentError);
+      assert.equal(e.code, "unknown_error");
+      assert.equal(e.txid, undefined);
+      assert.match(e.message, /this call sent nothing, and the earlier transaction's outcome is still unknown\.$/);
+      return true;
+    });
+    assert.equal(posted().length, 0);
   });
 
   it("shares one outcome between concurrent resubmissions and refuses an invalid id without a request", async () => {
