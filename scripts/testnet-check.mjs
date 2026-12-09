@@ -184,7 +184,8 @@ try {
   if (e instanceof PiSubscriptionError) {
     console.error("PiSubscriptionError", e.code, e.txid ?? "", e.detail ?? "", e.firstAttempt ? JSON.stringify(e.firstAttempt) : "");
   } else {
-    console.error(e);
+    // Name, code and message only: an error object from a request library can carry its headers (the API key).
+    console.error(e?.name ?? "Error", e?.code ?? "", e?.message ?? String(e));
   }
   if (a2uSent) {
     console.error("The A2U payment went through. Don't rerun `a2u` or `all` (that sends another A2U payment); rerun `process` only.");
