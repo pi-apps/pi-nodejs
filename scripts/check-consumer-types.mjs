@@ -117,6 +117,8 @@ async function checkPayments() {
 
 const setups = [
   { name: "cjs-node10", type: "commonjs", module: "commonjs", moduleResolution: "node10" },
+  // The pi-apps/demo backend's tsconfig: ES5 output. Declarations must not use syntax ES5 targets reject (`#private`).
+  { name: "cjs-node10-es5", type: "commonjs", module: "commonjs", moduleResolution: "node10", target: "es5" },
   { name: "cjs-node16", type: "commonjs", module: "node16", moduleResolution: "node16", oldTs: true },
   { name: "cjs-nodenext", type: "commonjs", module: "nodenext", moduleResolution: "nodenext", oldTs: true },
   { name: "cjs-bundler", type: "commonjs", module: "preserve", moduleResolution: "bundler", useRequire: true },
@@ -168,7 +170,7 @@ for (const { setup, skipLibCheck, tscPath, label } of runs) {
       compilerOptions: {
         module: setup.module,
         moduleResolution: setup.moduleResolution,
-        target: "es2022",
+        target: setup.target ?? "es2022",
         strict: true,
         esModuleInterop: true,
         skipLibCheck,

@@ -263,25 +263,30 @@ const withDeadline = <T>(promise: Promise<T>, ms: number): Promise<T> =>
     );
   });
 
-export default class PiNetwork {
-  // ES private fields: unlike TypeScript's `private`, they stay out of util.inspect, JSON.stringify and Object.keys,
-  // so logging a PiNetwork can't leak the wallet seed or the API key.
-  #api: AxiosInstance;
-  #myKeypair: StellarSdk.Keypair;
+// Each instance's Platform API client (it holds the API key) and wallet keypair (the seed). They are kept here, not on
+// the instance, so they stay out of util.inspect, JSON.stringify and Object.keys and logging a PiNetwork can't leak
+// them. (Not ES `#private` fields: those put a `#private;` line in the declaration file, which apps compiling for ES5
+// with skipLibCheck off can't compile.)
+const credentials = new WeakMap<PiNetwork, { api: AxiosInstance; keypair: StellarSdk.Keypair }>();
+const own = (pi: PiNetwork) => {
+  const found = credentials.get(pi);
+  if (!found) throw new TypeError("not a constructed PiNetwork");
+  return found;
+};
 
+export default class PiNetwork {
   constructor(apiKey: string, walletPrivateSeed: string) {
     this.validateSeedFormat(walletPrivateSeed);
     this.validateApiKey(apiKey);
 
-    this.#myKeypair = StellarSdk.Keypair.fromSecret(walletPrivateSeed);
-    this.#api = createPlatformApiClient(apiKey);
+    credentials.set(this, { keypair: StellarSdk.Keypair.fromSecret(walletPrivateSeed), api: createPlatformApiClient(apiKey) });
   }
 
   public createPayment = async (payment: PaymentArgs): Promise<string> => {
     try {
       this.validatePaymentData(payment);
 
-      const response = await this.#api.post<PaymentDTO>(`/payments`, { payment });
+      const response = await own(this).api.post<PaymentDTO>(`/payments`, { payment });
       if (typeof response.data?.identifier !== "string") throw new PiPaymentError("unknown_error");
       return response.data.identifier;
     } catch (err) {
@@ -458,7 +463,7 @@ export default class PiNetwork {
     let payment: PaymentDTO;
     try {
       payment = await this.openPayment(paymentId);
-      if (payment.from_address !== this.#myKeypair.publicKey()) throw new PiPaymentError("private_seed_mismatch");
+      if (payment.from_address !== own(this).keypair.publicKey()) throw new PiPaymentError("private_seed_mismatch");
       transaction = this.signedEnvelopeFor(payment, envelopeXdr);
       const txid = transaction.hash().toString("hex");
       // This instance sent another transaction for the payment: it may still land, so this one must not be sent.
@@ -489,7 +494,7 @@ export default class PiNetwork {
       // A fee-bump isn't what this SDK signs.
       if ("innerTransaction" in parsed) throw new Error("fee-bump");
       const transaction = parsed as StellarSdk.Transaction;
-      const me = this.#myKeypair;
+      const me = own(this).keypair;
       // The hash covers the network passphrase: a signature for another network doesn't verify.
       const hash = transaction.hash();
       const signed = transaction.signatures.some(
@@ -636,7 +641,7 @@ export default class PiNetwork {
     // Any unknown outcome after the request was sent says that the completion may have been applied.
     const known = { messageOverride: COMPLETE_UNDECIDED_MESSAGE, data: typeof txid === "string" ? { paymentId, txid } : undefined };
     try {
-      const response = await this.#api.post<PaymentDTO>(`${paymentPath(paymentId)}/complete`, { txid });
+      const response = await own(this).api.post<PaymentDTO>(`${paymentPath(paymentId)}/complete`, { txid });
       // An answer that can't be trusted names the field that is wrong (never its value).
       const untrusted = (problem: string) =>
         new PiPaymentError("unknown_error", { ...known, messageOverride: answerProblem(problem, COMPLETE_UNDECIDED_MESSAGE) });
@@ -678,7 +683,7 @@ export default class PiNetwork {
 
   public getPayment = async (paymentId: string): Promise<PaymentDTO> => {
     try {
-      const response = await this.#api.get<PaymentDTO>(paymentPath(paymentId));
+      const response = await own(this).api.get<PaymentDTO>(paymentPath(paymentId));
       if (!isPaymentAnswer(response.data, paymentId)) {
         throw new PiPaymentError("unknown_error", {
           messageOverride: answerProblem(paymentAnswerProblem(response.data, paymentId) ?? "identifier"),
@@ -776,7 +781,7 @@ export default class PiNetwork {
     record: { source_account?: unknown; memo_type?: unknown; memo?: unknown; envelope_xdr?: unknown }
   ): boolean => {
     try {
-      if (record.source_account !== this.#myKeypair.publicKey()) return false;
+      if (record.source_account !== own(this).keypair.publicKey()) return false;
       if (record.memo_type !== "text" || record.memo !== payment.identifier) return false;
       if (record.envelope_xdr !== undefined) {
         if (typeof record.envelope_xdr !== "string") return false;
@@ -1014,7 +1019,7 @@ export default class PiNetwork {
         asked = true;
         decisionsAtAsk = this.cancelDecisions.get(paymentId) ?? 0;
         askedAt = ++this.cancelClock;
-        const response = await this.#api.post<PaymentDTO>(`${path}/cancel`);
+        const response = await own(this).api.post<PaymentDTO>(`${path}/cancel`);
         // An answer that can't be trusted: the hash this instance holds goes along, to settle the payment.
         const sentHeld = { messageOverride: CANCEL_UNDECIDED_MESSAGE, data: this.sentData(paymentId, sent) };
         const untrusted = (problem: string) =>
@@ -1088,7 +1093,7 @@ export default class PiNetwork {
 
   public getIncompleteServerPayments = async (): Promise<Array<PaymentDTO>> => {
     try {
-      const response = await this.#api.get<{ incomplete_server_payments: Array<PaymentDTO> }>(
+      const response = await own(this).api.get<{ incomplete_server_payments: Array<PaymentDTO> }>(
         "/payments/incomplete_server_payments"
       );
       const payments = response.data?.incomplete_server_payments;
@@ -1149,12 +1154,12 @@ export default class PiNetwork {
     transactionData: TransactionData,
     network: NetworkPassphrase
   ): Promise<StellarSdk.Transaction> => {
-    if (transactionData.fromAddress !== this.#myKeypair.publicKey()) {
+    if (transactionData.fromAddress !== own(this).keypair.publicKey()) {
       throw new PiPaymentError("private_seed_mismatch");
     }
 
     const timeoutMs = config.PI_BACKEND_HORIZON_TIMEOUT_MS;
-    const myAccount = await withDeadline(piHorizon.loadAccount(this.#myKeypair.publicKey()), timeoutMs);
+    const myAccount = await withDeadline(piHorizon.loadAccount(own(this).keypair.publicKey()), timeoutMs);
     // A negative or non-numeric sequence number is no real account's; signing on it would send a transaction Horizon can't accept.
     if (!/^(0|[1-9]\d*)$/.test(myAccount.sequenceNumber())) throw new PiPaymentError("unknown_error");
     const baseFee = await withDeadline(piHorizon.fetchBaseFee(), timeoutMs);
@@ -1181,7 +1186,7 @@ export default class PiNetwork {
       .addMemo(StellarSdk.Memo.text(transactionData.paymentIdentifier))
       .build();
 
-    transaction.sign(this.#myKeypair);
+    transaction.sign(own(this).keypair);
     return transaction;
   };
 }
