@@ -6,6 +6,8 @@ A new major version. Projects on 0.1.x are not affected: their `^0.1.3` range ne
 
 Published under the npm `next` tag (`npm install pi-backend@next`). The default `latest` tag stays on 0.1.3 until 1.x is announced as the new default.
 
+**Before upgrading an app that sends A2U payouts:** the double-pay guard lives in each `PiNetwork` instance. If your app restarts, runs several processes or replicas, or creates a `PiNetwork` per request, store the `txid`, `maxTime` and `envelopeXdr` that payment errors carry and pass them back to `resubmitPayment` or `cancelPayment` (README, "Several processes or instances"). To go back to 0.1.x, first settle every payment 1.x submitted but didn't complete (README, "Going back to 0.1.x").
+
 ### Added
 
 - `SmartContract.Subscription.process(merchantSecret, serviceId, offset, limit, options?)`: runs the Pi Subscription contract's `process` from your server. It signs with the merchant wallet's secret seed and sends the call straight to the Pi Soroban RPC server, so renewals can be collected by a scheduled job instead of through the Pi Browser. Same path and argument order as the client SDK's `Pi.SmartContract.Subscription.process`.
