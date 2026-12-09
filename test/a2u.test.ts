@@ -427,6 +427,61 @@ describe("A2U submitPayment against a Horizon stub", () => {
     assert.equal(posts(), 2);
   });
 
+  it("reads a rejection that Pi Mainnet's Horizon sends with HTTP 200 like a 400", async () => {
+    // Pi Mainnet's Horizon answers a rejected submission with HTTP 200 and the error document as the body (seen live:
+    // `"status": 400` inside), which the SDK resolves with instead of rejecting.
+    const mainnetRejection = (extras: () => object) => () => ({
+      status: 200,
+      body: {
+        type: "https://stellar.org/horizon-errors/transaction_failed",
+        title: "Transaction Failed",
+        status: 400,
+        detail: "The transaction failed when submitted to the stellar network.",
+        extras: extras(),
+      },
+    });
+    // With this transaction's envelope and an agreeing result: definite, and the payment may be submitted again.
+    submitReply = mainnetRejection(() => ({
+      envelope_xdr: postedEnvelope(),
+      result_codes: { transaction: "tx_bad_seq" },
+      result_xdr: badSeqResultXdr(),
+    }));
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+    await assert.rejects(pi.submitPayment(PAYMENT_ID), (err: unknown) => {
+      assert.ok(err instanceof PiPaymentError);
+      assert.equal(err.code, "tx_bad_seq");
+      assert.equal(err.envelopeXdr, undefined);
+      return true;
+    });
+    await assert.rejects(
+      pi.submitPayment(PAYMENT_ID),
+      (err: unknown) => err instanceof PiPaymentError && err.code === "tx_bad_seq"
+    );
+    assert.equal(posts(), 2);
+
+    // Without the XDR, or with another transaction's envelope: unknown, and the guard stays.
+    for (const extras of [
+      () => ({ result_codes: { transaction: "tx_bad_seq" } }),
+      () => ({ envelope_xdr: otherEnvelope(), result_codes: { transaction: "tx_bad_seq" }, result_xdr: badSeqResultXdr() }),
+    ]) {
+      const fresh = new PiNetwork(API_KEY, appWallet.secret());
+      submitReply = mainnetRejection(extras);
+      await assert.rejects(fresh.submitPayment(PAYMENT_ID), (err: unknown) => {
+        assert.ok(err instanceof PiPaymentError);
+        assert.equal(err.code, "unknown_error");
+        assert.equal(err.txid, postedTransaction().hash().toString("hex"));
+        return true;
+      });
+      // A second submit is refused before anything is sent.
+      const sent = posts();
+      await assert.rejects(
+        fresh.submitPayment(PAYMENT_ID),
+        (err: unknown) => err instanceof PiPaymentError && err.code === "payment_already_has_linked_txid"
+      );
+      assert.equal(posts(), sent);
+    }
+  });
+
   it("allows submitting again once the payment was completed or cancelled", async () => {
     const pi = new PiNetwork(API_KEY, appWallet.secret());
     const txid = await pi.submitPayment(PAYMENT_ID);
