@@ -2049,6 +2049,41 @@ describe("A2U cancelPayment: confirmed transactions and transactions the caller 
     }
   });
 
+  it("reports a successful stored-txid record without its source or memo as unknown_error, not as another payment's", async () => {
+    const maxTime = Math.floor(Date.now() / 1000) - 600;
+    const tx = new StellarSdk.TransactionBuilder(new StellarSdk.Account(appWallet.publicKey(), "1"), {
+      fee: BASE_FEE,
+      networkPassphrase: "Pi Testnet",
+      timebounds: { minTime: 0, maxTime },
+    })
+      .addOperation(StellarSdk.Operation.payment({ destination: user.publicKey(), asset: StellarSdk.Asset.native(), amount: "1.5" }))
+      .addMemo(StellarSdk.Memo.text(PAYMENT_ID))
+      .build();
+    tx.sign(appWallet);
+    const txid = tx.hash().toString("hex");
+    const full = { successful: true, hash: txid, source_account: appWallet.publicKey(), memo_type: "text", memo: PAYMENT_ID };
+    for (const missing of ["source_account", "memo_type", "memo"] as const) {
+      const body: Record<string, unknown> = { ...full };
+      delete body[missing];
+      override = (req) =>
+        req.path === `/transactions/${txid}`
+          ? { status: 200, body }
+          : req.path.endsWith("/cancel")
+            ? { status: 200, body: cancelled() }
+            : undefined;
+      const pi = new PiNetwork(API_KEY, appWallet.secret());
+      requests = [];
+      await assert.rejects(pi.cancelPayment(PAYMENT_ID, { txid, maxTime }), (err: unknown) => {
+        assert.ok(err instanceof PiPaymentError, missing);
+        assert.equal(err.code, "unknown_error", missing);
+        assert.doesNotMatch(err.message, /isn't this payment's/, missing);
+        return true;
+      });
+      assert.equal(cancelRequests(), 0, missing);
+      override = null;
+    }
+  });
+
   it("after a restart and the window, cancels when Horizon doesn't have the stored transaction once its ledgers are past maxTime, not before", async (t) => {
     const stored = await lostSubmit(new PiNetwork(API_KEY, appWallet.secret()));
     warpClocks(t, pastWindow());
