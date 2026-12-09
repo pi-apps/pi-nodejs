@@ -24,6 +24,10 @@ Published under the npm `next` tag (`npm install pi-backend@next`). The default 
 - The `PiNetwork` constructor no longer takes a third `options` argument (`{ baseUrl }`); the Platform API URL is always `https://api.minepi.com`.
 - Payment methods throw `PiPaymentError` (with a `code`) instead of plain `Error`s or raw axios errors, and validate their arguments up front (e.g. `missing_api_key`, `invalid_wallet_private_seed`).
 
+### Changed
+
+- Dependencies: `@stellar/stellar-sdk` ^14.5.0 → ^16.4.1 (the Stellar SDK's LTS line) and `axios` ^1.8.4 → ^1.21.1. Loading 1.x on Node.js older than 22.12 throws an error that says so.
+
 ### Fixed
 
 - Payments: a Horizon rejection or success whose envelope or result XDR doesn't match the sent transaction is reported as `unknown_error` with the `txid` (the guard stays). `cancelPayment` refuses with `payment_tx_present` while the sent transaction may still be included, `submitPayment` is refused while a `cancelPayment` for the same payment is running, `cancelPayment` also looks the sent transaction up on Horizon once its window has ended (refusing when it is on chain as successful; a not-found answer counts only once Horizon's latest ledger closed at or after the window; a second lookup must still find nothing, and Horizon's history must still reach back to the transaction's window (a `history_elder_ledger` of 2 or less counts as full history), else `unknown_error` with the `txid`, with a different message when the history range couldn't be read at all (try again later); any other answer is `unknown_error`) and never cancels a payment whose submit Horizon confirmed, `completePayment` lifts the guard only for the sent transaction and a verified completion, and malformed platform states throw `unknown_error`.
