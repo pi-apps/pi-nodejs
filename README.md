@@ -334,7 +334,7 @@ type ProcessResult = {
 };
 ```
 
-If your RPC provider uses HTTP Basic authentication, put the credentials in `rpcUrl` (`https://user:password@rpc.example.com/`, with any reserved character in them percent-encoded). They are removed from the URL and sent as an `Authorization: Basic` header on every RPC request. They are also removed from any URL in an error's `detail`. Credentials that aren't valid percent-encoding are refused with `invalid_options`.
+If your RPC provider uses HTTP Basic authentication, put the credentials in `rpcUrl` (`https://user:password@rpc.example.com/`, with any reserved character in them percent-encoded). They are removed from the URL and sent as an `Authorization: Basic` header on every RPC request. They are also removed from any URL in an error's `detail`. Credentials that aren't valid percent-encoding are refused with `invalid_options`. Credentials need an `https:` URL: in an `http:` URL they would cross the network in clear text, so they are refused with `invalid_rpc_url` unless the host is this machine (`localhost`, `127.0.0.0/8` or `[::1]`). With credentials, an RPC answer that redirects (3xx) is not followed but reported as `rpc_error`, so the `Authorization` header only ever reaches the server in `rpcUrl`.
 
 The return type follows `mode`, so TypeScript code can read `preview.total` or `outcome.txid` without narrowing. All of these types are exported from `pi-backend`.
 
