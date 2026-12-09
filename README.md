@@ -29,7 +29,7 @@ npm and yarn save this as `"pi-backend": "^1.0.0"`, so later updates stay on 1.x
 
 1. **Use Node.js 20 or later.** 1.x depends on `@stellar/stellar-sdk` 14, which needs it.
 2. **Install 1.x:** `npm install pi-backend@next` (or `yarn add pi-backend@next`). This replaces `"^0.1.3"` with `"^1.0.0"` in your `package.json`.
-3. **Loading the package:** TypeScript and CommonJS code loads it as before. In plain Node.js ES modules, the default import is now the `PiNetwork` class itself (0.1.x was CommonJS only and gave the whole exports object there), so drop any `.default` you added as a workaround:
+3. **Loading the package:** TypeScript and CommonJS code loads it as before. TypeScript apps need TypeScript 5.0 or later (each release's type declarations are checked with TypeScript 5.6 and the repository's own version before publishing; 5.0 was checked by hand), with any `moduleResolution` (`node10`, `node16`, `nodenext` or `bundler`). In plain Node.js ES modules, the default import is now the `PiNetwork` class itself (0.1.x was CommonJS only and gave the whole exports object there), so drop any `.default` you added as a workaround:
    ```javascript
    import PiNetwork from "pi-backend";                // ES modules / TypeScript
    const PiNetwork = require("pi-backend").default;  // CommonJS
