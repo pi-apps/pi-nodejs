@@ -574,6 +574,16 @@ export default class PiNetwork {
         return submittedTxid;
       }
 
+      // Pi Mainnet's Horizon answers a rejected submission with HTTP 200 and the error document as the body (its
+      // `status` field says 400), so the SDK resolves with it instead of rejecting. Such an answer goes through the
+      // same checks as a 400 below: only result codes with this transaction's envelope and result XDR, agreeing with
+      // them, make it definite. The HTTP status proves nothing either way.
+      if (isSubmitTransactionErrorResponse(response) && response.status === 400) {
+        throw Object.assign(new Error("Horizon rejected the transaction in a 200 answer"), {
+          response: { status: 400, data: response },
+        });
+      }
+
       // Any other answer to a fulfilled request is an unknown outcome: only a rejected request (below) is definite.
     } catch (err) {
       if (err instanceof PiPaymentError) {
