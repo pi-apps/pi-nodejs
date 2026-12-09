@@ -90,6 +90,23 @@ const toHttpUrl = (value: unknown): URL | null => {
   }
 };
 
+// Splits the credentials off a URL (http://user:pass@host/...). The fetch transport of the Stellar SDK refuses a URL
+// that carries them, so they're sent as an HTTP Basic Authorization header instead. Null when they aren't valid
+// percent-encoding.
+const splitCredentials = (url: URL): { url: URL; headers?: Record<string, string> } | null => {
+  if (url.username === "" && url.password === "") return { url };
+  let credentials: string;
+  try {
+    credentials = `${decodeURIComponent(url.username)}:${decodeURIComponent(url.password)}`;
+  } catch {
+    return null;
+  }
+  const bare = new URL(url.href);
+  bare.username = "";
+  bare.password = "";
+  return { url: bare, headers: { Authorization: `Basic ${Buffer.from(credentials, "utf8").toString("base64")}` } };
+};
+
 const isObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
@@ -800,8 +817,21 @@ async function processSubscriptions(
   }
   const firstSendMarginSecs = timeoutSecs > 2 * FIRST_SEND_MARGIN_SECS ? FIRST_SEND_MARGIN_SECS : 0;
 
-  const rpcUrl = toHttpUrl(rpcUrlInput);
-  if (!rpcUrl) throw new PiSubscriptionError("invalid_rpc_url");
+  const rpcUrlWithCredentials = toHttpUrl(rpcUrlInput);
+  if (!rpcUrlWithCredentials) throw new PiSubscriptionError("invalid_rpc_url");
+  const rpcEndpoint = splitCredentials(rpcUrlWithCredentials);
+  if (!rpcEndpoint) {
+    throw new PiSubscriptionError("invalid_options", {
+      data: { detail: "The credentials in rpcUrl are not valid percent-encoding." },
+    });
+  }
+  const rpcUrl = rpcEndpoint.url;
+  // Credentials over plain http would cross the network in clear text: only to this machine.
+  if (rpcEndpoint.headers && rpcUrl.protocol === "http:" && !/^(localhost|127(\.\d{1,3}){3}|\[::1\])$/.test(rpcUrl.hostname)) {
+    throw new PiSubscriptionError("invalid_rpc_url", {
+      data: { detail: "Credentials in rpcUrl need https (http only to localhost, 127.0.0.0/8 or [::1])." },
+    });
+  }
   if (typeof networkPassphrase !== "string" || networkPassphrase === "") {
     throw new PiSubscriptionError("invalid_network_passphrase");
   }
@@ -810,10 +840,15 @@ async function processSubscriptions(
   }
 
   const keypair = StellarSdk.Keypair.fromSecret(merchantSecret);
-  const server = new StellarSdk.rpc.Server(rpcUrl.href, { allowHttp: rpcUrl.protocol === "http:" });
+  const server = new StellarSdk.rpc.Server(rpcUrl.href, {
+    allowHttp: rpcUrl.protocol === "http:",
+    headers: rpcEndpoint.headers,
+  });
   // A request that reaches the timeout is aborted, so its connection is closed and its body no longer read.
   // (withTimeout only stops waiting for it.)
   server.httpClient.defaults.timeout = REQUEST_TIMEOUT_MS;
+  // With credentials, a redirect is an error, not followed: the Authorization header must only reach rpcUrl's server.
+  if (rpcEndpoint.headers) server.httpClient.defaults.maxRedirects = 0;
   const operation = new StellarSdk.Contract(contractAddress).call(
     "process",
     new StellarSdk.Address(keypair.publicKey()).toScVal(),

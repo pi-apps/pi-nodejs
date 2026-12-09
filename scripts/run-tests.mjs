@@ -1,12 +1,13 @@
 // Runs the test files: `node scripts/run-tests.mjs` (unit tests) or `node scripts/run-tests.mjs e2e` (the suites
 // that run against the built package). It lists the files itself, so it behaves the same in any shell (no glob
 // expansion needed) and sets PI_ENV for the run.
-import { readdirSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 
 const [major, minor] = process.versions.node.split(".").map(Number);
-if (major < 20 || (major === 20 && minor < 11)) {
-  console.error(`The tests need Node.js 20.11 or newer (this is ${process.versions.node}).`);
+// The package itself refuses to load below 22.12 (src/nodeVersion.ts).
+if (major < 22 || (major === 22 && minor < 12)) {
+  console.error(`The tests need Node.js 22.12 or newer (this is ${process.versions.node}).`);
   process.exit(1);
 }
 
@@ -17,7 +18,7 @@ if (kind !== "unit" && kind !== "e2e") {
 }
 const dir = kind === "e2e" ? "test/e2e" : "test";
 const suffix = kind === "e2e" ? ".e2e.test.ts" : ".test.ts";
-const files = readdirSync(dir)
+const files = (existsSync(dir) ? readdirSync(dir) : [])
   .filter((f) => f.endsWith(suffix))
   .sort()
   .map((f) => `${dir}/${f}`);

@@ -5,12 +5,25 @@
   "main": "dist/index.cjs",
   "module": "dist/index.js",
   "types": "dist/index.d.ts",
+  "files": [
+    "dist",
+    ".env.production",
+    "CHANGELOG.md"
+  ],
   "exports": {
     ".": {
-      "types": "./dist/index.d.ts",
-      "import": "./dist/index.js",
-      "require": "./dist/index.cjs",
-      "default": "./dist/index.js"
+      "import": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "require": {
+        "types": "./dist/cjs/index.d.ts",
+        "default": "./dist/index.cjs"
+      },
+      "default": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      }
     }
   },
   "repository": "git@github.com:pi-apps/pi-nodejs.git",
@@ -18,41 +31,49 @@
   "author": "Pi Core Team",
   "license": "PiOS",
   "scripts": {
+    "clean": "node -e \"require('fs').rmSync('dist', { recursive: true, force: true })\"",
     "build": "yarn build:types && yarn build:js",
-    "build:js": "PI_ENV=production tsx esbuild.ts",
-    "build:types": "tsc --outDir dist",
-    "dev": "concurrently \"yarn dev:types\" \"yarn dev:js\"",
-    "dev:js": "PI_ENV=development tsx esbuild.ts --watch",
+    "build:js": "cross-env PI_ENV=production tsx esbuild.ts",
+    "build:types": "tsc --outDir dist && yarn build:cjs-types",
+    "build:cjs-types": "node scripts/mark-cjs-types.mjs && tsc --outDir dist/cjs --declarationDir dist/cjs",
+    "dev": "concurrently \"yarn dev:types\" \"yarn dev:cjs-types\" \"yarn dev:js\"",
+    "dev:js": "cross-env PI_ENV=development tsx esbuild.ts --watch",
     "dev:types": "tsc --outDir dist --watch",
-    "lint": "eslint . --ext .ts",
-    "lint:fix": "eslint . --ext .ts --fix",
+    "dev:cjs-types": "node scripts/mark-cjs-types.mjs && tsc --outDir dist/cjs --declarationDir dist/cjs --watch",
+    "lint": "eslint .",
+    "lint:fix": "eslint . --fix",
     "format": "prettier --write \"src/**/*.ts\"",
     "type-check": "tsc --noEmit && tsc -p tsconfig.test.json",
     "test": "node scripts/run-tests.mjs",
-    "test:e2e": "yarn build && node scripts/run-tests.mjs e2e"
+    "test:e2e": "yarn build && node scripts/run-tests.mjs e2e",
+    "check:consumers": "yarn clean && yarn build && node scripts/check-consumer-types.mjs",
+    "prepublishOnly": "yarn lint && yarn clean && yarn build && yarn type-check && yarn test && node scripts/run-tests.mjs e2e && node scripts/check-consumer-types.mjs"
   },
   "devDependencies": {
-    "@types/node": "20",
+    "@eslint/js": "^9.24.0",
+    "@types/node": "22",
     "@typescript-eslint/eslint-plugin": "^8.30.1",
     "@typescript-eslint/parser": "^8.30.1",
     "concurrently": "^9.1.2",
+    "cross-env": "^10.1.0",
     "esbuild": "^0.25.2",
     "eslint": "^9.24.0",
     "eslint-config-prettier": "^10.1.2",
     "eslint-plugin-prettier": "^5.2.6",
+    "globals": "^14.0.0",
     "prettier": "^3.5.3",
     "tsx": "^4.19.3",
     "typescript": "^5.8.3"
   },
   "dependencies": {
-    "@stellar/stellar-sdk": "^14.5.0",
-    "axios": "^1.8.4",
+    "@stellar/stellar-sdk": "^16.4.1",
+    "axios": "^1.21.1",
     "dotenv": "^16.5.0"
   },
   "publishConfig": {
     "tag": "next"
   },
   "engines": {
-    "node": ">=20.0.0"
+    "node": ">=22.12.0"
   }
 }

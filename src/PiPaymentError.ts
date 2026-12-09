@@ -1,17 +1,20 @@
-import { PaymentDTO } from "./types/index";
+import { PaymentDTO } from "./types/index.js";
 import {
   PiPaymentApiValidationErrorCode,
   PiPaymentApiCreateErrorCode,
   PiPaymentApiCompleteErrorCode,
   PiPaymentApiCancelErrorCode,
-} from "./types/errors";
-import { OperationResultCode, TransactionResultCode } from "utils";
+} from "./types/errors.js";
+import { OperationResultCode, TransactionResultCode } from "./utils.js";
 
 export type PiPaymentSdkErrorCode =
   | TransactionResultCode
   | OperationResultCode
   | "amount_not_number"
   | "api_key_not_string"
+  | "envelope_expired"
+  | "envelope_mismatch"
+  | "invalid_sent_transaction"
   | "invalid_wallet_private_seed"
   | "memo_not_string"
   | "metadata_not_object"
@@ -40,6 +43,11 @@ export type PiPaymentErrorCode = PiPaymentSdkErrorCode | PiPaymentApiErrorCode;
 const errorMessages: Record<PiPaymentSdkErrorCode, string> = {
   amount_not_number: "Amount must be a number.",
   api_key_not_string: "API key must be a string.",
+  envelope_expired:
+    "The transaction's validity window (maxTime) has passed: it can no longer be included, so it was not resubmitted. Look its txid up on Horizon to see whether an earlier submission landed.",
+  envelope_mismatch: "The envelope is not a transaction this app wallet signed for this payment.",
+  invalid_sent_transaction:
+    "The stored transaction must be { txid, maxTime } (a 64-character hex hash and Unix seconds) or { envelopeXdr }, as an earlier payment error gave them.",
   invalid_wallet_private_seed: "Invalid wallet private seed.",
   memo_not_string: "Memo must be a string.",
   metadata_not_object: "Metadata must be an object.",
@@ -64,6 +72,12 @@ const errorMessages: Record<PiPaymentSdkErrorCode, string> = {
   tx_bad_auth: "Transaction contains too few valid signatures.",
   tx_insufficient_balance: "Source account doesn't have enough balance for this transaction.",
   tx_no_source_accout: "Transaction has no source account.",
+  tx_no_source_account: "Transaction has no source account.",
+  tx_bad_minseq_age_or_gap: "Transaction's minimum sequence age or gap isn't met.",
+  tx_not_supported: "Transaction type is not supported.",
+  tx_bad_sponsorship: "Transaction has invalid sponsorship.",
+  tx_fee_bump_inner_failed: "The inner transaction of the fee bump failed.",
+  tx_frozen_key_accessed: "Transaction involves a frozen account.",
   tx_insufficient_fee: "Transaction was submitted with insufficient fee.",
   tx_bad_auth_extra: "Transaction contains unused signatures attached.",
   tx_internal_error: "Transaction internal error.",
@@ -72,6 +86,15 @@ const errorMessages: Record<PiPaymentSdkErrorCode, string> = {
   op_not_supported: "Operation is not supported.",
   op_too_many_subentries: "Account reached max number (1000) of subentries.",
   op_exceeded_work_limit: "Operation exceeded the work limit.",
+  op_malformed: "The payment is malformed.",
+  op_underfunded: "The app wallet doesn't have enough balance for this payment.",
+  op_src_no_trust: "The app wallet has no trustline for the payment's asset.",
+  op_src_not_authorized: "The app wallet isn't authorized to send the payment's asset.",
+  op_no_destination: "The destination account doesn't exist.",
+  op_no_trust: "The destination has no trustline for the payment's asset.",
+  op_not_authorized: "The destination isn't authorized to hold the payment's asset.",
+  op_line_full: "The destination's trustline is full.",
+  op_no_issuer: "The payment's asset issuer doesn't exist.",
 };
 
 export interface PiPaymentErrorAdditionalData {
@@ -79,6 +102,12 @@ export interface PiPaymentErrorAdditionalData {
     payment?: PaymentDTO;
     paymentId?: string;
     txid?: string;
+    // With a txid this SDK signed: the transaction's maxTime (Unix seconds, on the network's clock). It can't be
+    // included in a ledger that closes after it.
+    maxTime?: number;
+    // With a txid this SDK signed: the signed transaction envelope (base64 XDR). It holds no secret (signatures are
+    // public). Resubmitting it (resubmitPayment) can't pay twice: its sequence number lets it land at most once.
+    envelopeXdr?: string;
     verificationError?: string;
   };
   messageOverride?: string;
@@ -89,6 +118,8 @@ export interface IPiPaymentError {
   payment?: PaymentDTO;
   paymentId?: string;
   txid?: string;
+  maxTime?: number;
+  envelopeXdr?: string;
   verificationError?: string;
 }
 
@@ -97,16 +128,23 @@ export class PiPaymentError extends Error implements IPiPaymentError {
   public payment?: PaymentDTO;
   public paymentId?: string;
   public txid?: string;
+  public maxTime?: number;
+  public envelopeXdr?: string;
   public verificationError?: string;
 
   constructor(code: PiPaymentErrorCode, data?: PiPaymentErrorAdditionalData) {
     super(
-      data?.messageOverride || (code in errorMessages ? errorMessages[code as PiPaymentSdkErrorCode] : "Unknown error")
+      data?.messageOverride ||
+        (Object.prototype.hasOwnProperty.call(errorMessages, code)
+          ? errorMessages[code as PiPaymentSdkErrorCode]
+          : "Unknown error")
     );
     this.code = code;
     this.payment = data?.data?.payment;
     this.paymentId = data?.data?.paymentId;
     this.txid = data?.data?.txid;
+    if (data?.data?.maxTime !== undefined) this.maxTime = data.data.maxTime;
+    if (data?.data?.envelopeXdr !== undefined) this.envelopeXdr = data.data.envelopeXdr;
     this.verificationError = data?.data?.verificationError;
   }
 }

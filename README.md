@@ -1,39 +1,184 @@
-# Pi Network - Node.JS server-side package
+# Pi Network - Node.js server-side package
 
-This is an official Pi Network Node.js npm package you can use to integrate the Pi Network apps platform with a node.js backend application.
+`pi-backend` is the official Pi Network package for Node.js backends. It does two things:
 
-## Install
+- **A2U payments:** send Pi from your app's wallet to a user of your app.
+- **Subscription processing:** collect due subscription renewals from your server, for example from a scheduled job.
 
-This README is for **version 1.x**, which needs **Node.js 20 or later**. While 1.x is new, it is published under npm's `next` tag, so install it by that tag:
+**Contents:** [What's new in 1.0.0](#whats-new-in-100) · [1. Install](#1-install) · [2. Send Pi to a user (A2U)](#2-send-pi-to-a-user-a2u) · [3. Collect subscription renewals](#3-collect-subscription-renewals) · [Versions](#versions) · [Upgrading from 0.1.x](#upgrading-from-01x-to-1x) · [Reference](#reference) · [Troubleshooting](#troubleshooting) · [Working on this package](#working-on-this-package)
+
+## What's new in 1.0.0
+
+- **Subscription processing:** `SmartContract.Subscription.process` collects due renewals from your server. [How to use it](#3-collect-subscription-renewals).
+- **Clear errors:** payment methods throw `PiPaymentError` and subscription processing throws `PiSubscriptionError`, each with a `code`.
+- **ES modules and CommonJS:** both `import` and `require()` work.
+- **Updated dependencies:** `@stellar/stellar-sdk` 16 replaces `toml` with `smol-toml`, and Pi Platform API requests use `axios` 1.21.1 or later.
+- **Breaking:** needs **Node.js 22.12 or later**, and the constructor no longer takes a third `options` argument. See [Upgrading from 0.1.x](#upgrading-from-01x-to-1x).
+
+Full list: [CHANGELOG.md](./CHANGELOG.md).
+
+## 1. Install
+
+You need **Node.js 22.12 or later** (check with `node -v`).
+
+1.x is published under npm's `next` tag while it's new, so install it by that tag:
 
 ```shell
-# With npm:
-npm install --save pi-backend@next
-
-# With yarn:
+npm install pi-backend@next
+# or
 yarn add pi-backend@next
 ```
 
-npm and yarn save this as `"pi-backend": "^1.0.0"`, so later updates stay on 1.x. Installing without a tag (`npm install pi-backend`) still gives 0.1.x, the version most apps run today (see [Versions](#versions)).
+This saves `"pi-backend": "^1.0.0"`, so later updates stay on 1.x. A plain `npm install pi-backend` still gives 0.1.x (see [Versions](#versions)).
+
+Keep your secrets out of your code and your frontend. The examples below read them from environment variables: set them on your server, or put them in a `.env` file that isn't committed (add `.env` to your `.gitignore`) and start Node with `node --env-file=.env your-script.mjs` (Node reads the file; nothing else does):
+
+```shell
+# For A2U payments (from the Pi Developer Portal: your app's API key and app wallet)
+PI_API_KEY=your_app_api_key
+PI_WALLET_SEED=S...                 # your app wallet's secret seed, starts with S
+
+# For subscription processing
+PI_MERCHANT_SECRET=S...             # secret seed of the wallet that owns your subscription service
+PI_SUBSCRIPTION_SERVICE_ID=123      # your service's id
+```
+
+## 2. Send Pi to a user (A2U)
+
+### What you need
+
+| | Where to get it |
+| --- | --- |
+| Your app's **API key** | Pi Developer Portal (open `develop.pi` in the Pi Browser) → your app |
+| Your **app wallet's secret seed** | The wallet you connected to your app in the Developer Portal |
+| The user's **uid** | From the user signing in to your app (below) |
+
+**Getting the user's uid.** A uid identifies one user in your app. Your frontend gets it when the user signs in with the Pi SDK. Include the `wallet_address` scope: Pi can't pay a user who hasn't granted it.
+
+```javascript
+// Frontend, in the Pi Browser
+const auth = await Pi.authenticate(["username", "payments", "wallet_address"], onIncompletePaymentFound);
+// Send auth.accessToken to your server. Your server confirms it and gets the uid:
+//   GET https://api.minepi.com/v2/me   with header   Authorization: Bearer <accessToken>
+//   → { uid, username, ... }
+```
+
+Store the uid with the user in your database. You don't need the user to be online to pay them later.
+
+### Send the payment
+
+```javascript
+import PiNetwork from "pi-backend";
+// CommonJS: const PiNetwork = require("pi-backend").default;
+
+const pi = new PiNetwork(process.env.PI_API_KEY, process.env.PI_WALLET_SEED);
+
+// 1. Create the payment. Save paymentId against the payout in your database before submitting it.
+const paymentId = await pi.createPayment({
+  amount: 0.01,
+  memo: "Reward for completing the tutorial", // shown to the user
+  metadata: { rewardId: "tutorial-1" },        // for your own records
+  uid: userUid,
+});
+
+// 2. Send the transaction to the Pi blockchain. Save txid next to paymentId.
+const txid = await pi.submitPayment(paymentId);
+
+// 3. Complete the payment.
+const payment = await pi.completePayment(paymentId, txid);
+console.log(payment.status.developer_completed); // true
+```
+
+Use your payout record to prevent duplicate payments. If the flow stops after creation, recover the existing payment before trying again. If it stops during submission, the transaction may already be on chain. Follow the [incomplete payment steps](#getincompleteserverpayments) before submitting again.
+
+## 3. Collect subscription renewals
+
+Subscriptions run on Pi's on-chain Subscription contract, and **renewals don't happen on their own**. The merchant (the wallet that owns the subscription service) has to call `process` to collect each payment that is due, **at least once per billing period**.
+
+`SmartContract.Subscription.process` does this from your server: it signs with the merchant's secret seed and sends the call itself, so it can run from a scheduled job. (In the Pi Browser, the client SDK's `Pi.SmartContract.Subscription.process` does the same, but the merchant has to approve each call in the Pi Wallet.)
+
+> Subscriptions are available only on **Pi Testnet** for now.
+
+### Step 1: preview (spends nothing)
+
+```javascript
+import { SmartContract } from "pi-backend";
+// CommonJS: const { SmartContract } = require("pi-backend");
+
+const secret = process.env.PI_MERCHANT_SECRET;
+const serviceId = process.env.PI_SUBSCRIPTION_SERVICE_ID;
+
+const preview = await SmartContract.Subscription.process(secret, serviceId, 0, 20, { mode: "simulate" });
+console.log(preview); // { charged: 1, failed: 0, skipped: 4, total: 5 }  ← what would happen, nothing sent
+```
+
+### Step 2: collect for real
+
+Drop `mode: "simulate"`. Each call handles one batch of subscriptions in one transaction, so page through them all:
+
+```javascript
+import { SmartContract, PiSubscriptionError } from "pi-backend";
+// CommonJS: const { SmartContract, PiSubscriptionError } = require("pi-backend");
+
+const secret = process.env.PI_MERCHANT_SECRET;
+const serviceId = process.env.PI_SUBSCRIPTION_SERVICE_ID;
+const BATCH = 20;
+
+const { total } = await SmartContract.Subscription.process(secret, serviceId, 0, BATCH, { mode: "simulate" });
+
+for (let offset = 0; offset < total; offset += BATCH) {
+  try {
+    const { txid, result } = await SmartContract.Subscription.process(secret, serviceId, offset, BATCH);
+    console.log(`[${offset}, ${offset + BATCH}) charged ${result.charged}, failed ${result.failed}, skipped ${result.skipped} (txid ${txid})`);
+  } catch (err) {
+    if (!(err instanceof PiSubscriptionError)) throw err;
+    process.exitCode = 1; // so cron or your monitoring sees the failure
+    console.error(`[${offset}, ${offset + BATCH}) ${err.code}: ${err.message}`, err.detail ?? "", err.txid ?? "");
+    // Stop if the transaction may have succeeded. Otherwise, continue to the next batch.
+    if (err.code === "transaction_not_confirmed" || (err.code === "unexpected_response" && err.txid)) break;
+  }
+}
+```
+
+- **charged:** renewals collected.
+- **failed:** the contract couldn't charge (low balance, used-up allowance, or more than one period late) and turned that subscription's auto-renew off.
+- **skipped:** not due yet, or not auto-renewing.
+
+The next scheduled run collects renewals that are still due. Transactions built with the same merchant account sequence cannot both execute successfully, and the contract only charges subscriptions whose renewal is due. Additional transactions can incur fees. Use the logged `txid` to check the outcome of an earlier attempt.
+
+### Step 3: run it on a schedule
+
+Save the code above as a script (for example `process-subscriptions.mjs`) and run it from cron, more often than your billing period. This line runs it every hour:
+
+```crontab
+0 * * * * cd /path/to/your/app && /full/path/to/node --env-file=.env process-subscriptions.mjs >> "$HOME/process-subscriptions.log" 2>&1
+```
+
+Use the full path that `which node` prints, and keep the secrets in the app's `.env` file. The script exits with status 1 when a call throws. Check the logged `failed` count for individual charges that failed inside a successful transaction. Configure your scheduler so runs for the same merchant wallet do not overlap.
+
+**Costs:** the merchant wallet pays each transaction's fee, about 0.01 to 0.02 Pi per batch on Pi Testnet, so keep it funded.
+
+**Don't send A2U payments from the same wallet at the same moment.** See [Subscriptions and A2U from the same wallet](#subscriptions-and-a2u-from-the-same-wallet).
 
 ## Versions
 
 | Version | npm tag | Node.js | What it includes | Install | Docs |
 | --- | --- | --- | --- | --- | --- |
-| **1.x** | `next` | 20 or later | A2U payments, server-side subscription processing | `npm install pi-backend@next` | this README |
+| **1.x** | `next` | 22.12 or later | A2U payments, server-side subscription processing | `npm install pi-backend@next` | this README |
 | **0.1.x** | `latest` (the default) | older versions supported | A2U payments | `npm install pi-backend` | [0.1.3 README](https://github.com/pi-apps/pi-nodejs/tree/0.1.3) |
 
 **Already using 0.1.x? Nothing changes for you.** npm saved your dependency as `"pi-backend": "^0.1.3"`, and that range never resolves to 1.x, so `npm install`, `npm ci` and `npm update` keep you on 0.1.3. Version 0.1.3 stays published, and stays the default for `npm install pi-backend` until 1.x is announced as the new default. Even then, a `^0.1.3` range keeps you on 0.1.x. Upgrade only when you want the new features.
 
 ## Upgrading from 0.1.x to 1.x
 
-1. **Use Node.js 20 or later.** 1.x depends on `@stellar/stellar-sdk` 14, which needs it.
+1. **Use Node.js 22.12 or later.** 1.x depends on `@stellar/stellar-sdk` 16, which needs Node.js 22 or later. Its CommonJS build loads ES-module-only dependencies with `require()`, which Node.js 22 enables by default from 22.12. Apps that must stay on an older Node.js can use 0.1.x.
 2. **Install 1.x:** `npm install pi-backend@next` (or `yarn add pi-backend@next`). This replaces `"^0.1.3"` with `"^1.0.0"` in your `package.json`.
 3. **Loading the package:** TypeScript and CommonJS code loads it as before. In plain Node.js ES modules, the default import is now the `PiNetwork` class itself (0.1.x was CommonJS only and gave the whole exports object there), so drop any `.default` you added as a workaround:
    ```javascript
    import PiNetwork from "pi-backend";                // ES modules / TypeScript
    const PiNetwork = require("pi-backend").default;  // CommonJS
    ```
+   Load it with one module system across your app. `import` and `require()` get separate copies of the package: `dist/index.js` and `dist/index.cjs` at runtime, and two sets of type declarations (`dist/` and `dist/cjs/`). If one file `import`s it and another `require()`s it, an error thrown by one copy isn't an instance of the other copy's class, so `err instanceof PiPaymentError` (or `PiSubscriptionError`) returns `false` at runtime. TypeScript doesn't warn about it: both declaration trees describe the same shapes, so the types match while the runtime check fails. If you can't avoid mixing them, check `err.code` instead of `instanceof`.
 4. **The constructor no longer takes a third `options` argument.** In 0.1.x, `new PiNetwork(apiKey, walletPrivateSeed, { baseUrl })` could point the SDK at another Platform API host. 1.x always uses `https://api.minepi.com`, so drop the third argument:
    ```javascript
    const pi = new PiNetwork(apiKey, walletPrivateSeed);
@@ -55,9 +200,26 @@ npm and yarn save this as `"pi-backend": "^1.0.0"`, so later updates stay on 1.x
    ```
    Invalid arguments are reported the same way, e.g. `missing_api_key`, `invalid_wallet_private_seed`, `amount_not_number`.
 
-The payment methods themselves (`createPayment`, `submitPayment`, `completePayment`, `getPayment`, `cancelPayment`, `getIncompleteServerPayments`), their arguments and their return values are unchanged.
+6. **Proxies:** if your server reaches the internet through `HTTP_PROXY`/`HTTPS_PROXY`, note that `@stellar/stellar-sdk` 16 sends Pi Blockchain requests (Horizon for A2U, Soroban RPC for subscriptions) with Node.js's built-in `fetch`, which ignores those variables by default. 0.1.x sent them with axios, which reads the variables. Requests to the Pi Platform API still use axios. To send Pi Blockchain requests through your proxy:
+   - **Node.js 22.21+ or 24.5+:** start Node.js with `NODE_USE_ENV_PROXY=1` or `--use-env-proxy`. On Node.js 24.0–24.4 only `NODE_USE_ENV_PROXY=1` works.
+   - **Node.js 22.12–22.20 and 23.x:** install `undici@7` in your app and set the global dispatcher before your first Pi Blockchain request. Node.js's built-in `fetch` then uses it, and it reads `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`. You can also upgrade Node.js to a version with built-in proxy support.
 
-## SDK structure
+     ```js
+     import { setGlobalDispatcher, EnvHttpProxyAgent } from "undici";
+     setGlobalDispatcher(new EnvHttpProxyAgent());
+     ```
+
+7. **New payment errors to handle.** The payment methods (`createPayment`, `submitPayment`, `completePayment`, `getPayment`, `cancelPayment`, `getIncompleteServerPayments`) take the same arguments and return the same values, but they refuse some calls that 0.1.x let through, so payout code should handle these codes (see [A2U payment methods](#a2u-payment-methods)):
+   - `unknown_error` **with a `txid`** (and `maxTime` and `envelopeXdr`) from `submitPayment`: the transaction was signed and may have landed, or may still land until `maxTime`. Don't submit again: wait out the window, look the `txid` up on Horizon, then `completePayment` or `cancelPayment`. Or, before `maxTime`, send the same signed envelope again with the new `resubmitPayment(paymentId, envelopeXdr)`, which can't pay twice (also from a new process after a restart). Store `txid`, `maxTime` and `envelopeXdr` with the payment for that.
+   - `payment_already_has_linked_txid` (with a `txid`) from `submitPayment`: the platform links a transaction to the payment, or this `PiNetwork` instance already sent one for it. Settle that transaction instead of paying again.
+   - `payment_tx_present` (with a `txid`) from `cancelPayment`: a transaction for the payment may still be included, or is on chain. Don't cancel; complete it if it landed. After a restart, pass the stored `txid` and `maxTime` (or `envelopeXdr`) as `cancelPayment`'s new second argument, so the same check runs.
+   - `unknown_error` from `completePayment` or `cancelPayment` whose message says the payment may have been completed or cancelled: the request was sent but no answer could be read (a platform request is aborted after 20 s). Check the payment with `getPayment` before calling again.
+   - `cancelled_payment` and `already_completed` from `submitPayment`, for a payment the platform has closed.
+   - Horizon's result code (for example `op_underfunded` or `tx_bad_seq`, with the `txid`) when Horizon definitely rejected the transaction: nothing was paid, and the payment can be submitted again.
+
+## Reference
+
+### What the package exports
 
 ```
 pi-backend
@@ -65,9 +227,10 @@ pi-backend
 │     new PiNetwork(apiKey, walletPrivateSeed)
 │     .createPayment(paymentArgs)
 │     .submitPayment(paymentId)
+│     .resubmitPayment(paymentId, envelopeXdr)
 │     .completePayment(paymentId, txid)
 │     .getPayment(paymentId)
-│     .cancelPayment(paymentId)
+│     .cancelPayment(paymentId, sentTransaction?)
 │     .getIncompleteServerPayments()
 ├── SmartContract                               same path as the client SDK's Pi.SmartContract
 │     └── Subscription
@@ -78,99 +241,12 @@ pi-backend
 
 Smart-contract methods take their arguments in the same order as the client SDK: who signs first, then IDs, then values or paging, then `options` last. The only difference is the first argument: the client SDK takes the merchant's address and asks the Pi Wallet to sign, while this package takes the merchant's secret seed and signs on the server.
 
-## Example
+### A2U payment methods
 
-1. Initialize the SDK
-```javascript
-import PiNetwork from 'pi-backend';
+#### `createPayment(paymentArgs)`
 
-// DO NOT expose these values to public
-const apiKey = "YOUR_PI_API_KEY"
-const walletPrivateSeed = "S_YOUR_WALLET_PRIVATE_SEED" // starts with S
-const pi = new PiNetwork(apiKey, walletPrivateSeed);
-```
+Creates an A2U payment and returns its identifier (`paymentId: string`).
 
-2. Create an A2U payment
-
-Make sure to store your payment data in your database. Here's an example of how you could keep track of the data.
-Consider this a database table example.
-
-| uid | product_id | amount | memo | payment_id | txid |
-| :---: | :---: | :---: | :---: | :---: | :---: |
-| `userUid` | apple-pie-1 | 3.14 | Refund for apple pie | NULL | NULL |
-
-```javascript
-const userUid = "user_uid_of_your_app"
-const paymentData = {
-  amount: 1,
-  memo: "Refund for apple pie", // this is just an example
-  metadata: {productId: "apple-pie-1"},
-  uid: userUid
-}
-// It is critical that you store paymentId in your database
-// so that you don't double-pay the same user, by keeping track of the payment.
-const paymentId = await pi.createPayment(paymentData);
-```
-
-3. Store the `paymentId` in your database
-
-After creating the payment, you'll get `paymentId`, which you should be storing in your database.
-
-| uid | product_id | amount | memo | payment_id | txid |
-| :---: | :---: | :---: | :---: | :---: | :---: |
-| `userUid` | apple-pie-1 | 3.14 | Refund for apple pie | `paymentId` | NULL |
-
-4. Submit the payment to the Pi Blockchain
-```javascript
-// It is strongly recommended that you store the txid along with the paymentId you stored earlier for your reference.
-const txid = await pi.submitPayment(paymentId);
-```
-
-5. Store the txid in your database
-
-Similarly as you did in step 3, keep the txid along with other data.
-
-| uid | product_id | amount | memo | payment_id | txid |
-| :---: | :---: | :---: | :---: | :---: | :---: |
-| `userUid` | apple-pie-1 | 3.14 | Refund for apple pie | `paymentId` | `txid` |
-
-6. Complete the payment
-```javascript
-const completedPayment = await pi.completePayment(paymentId, txid);
-```
-
-## Overall flow for A2U (App-to-User) payment
-
-To create an A2U payment using the Pi Node.js SDK, here's an overall flow you need to follow:
-
-1. Initialize the SDK
-> You'll be initializing the SDK with the Pi API Key of your app and the Private Seed of your app wallet.
-
-2. Create an A2U payment
-> You can create an A2U payment using `createPayment` method. This method returns a payment identifier (payment id).
-
-3. Store the payment id in your database
-> It is critical that you store the payment id, returned by `createPayment` method, in your database so that you don't double-pay the same user, by keeping track of the payment.
-
-4. Submit the payment to the Pi Blockchain
-> You can submit the payment to the Pi Blockchain using `submitPayment` method. This method builds a payment transaction and submits it to the Pi Blockchain for you. Once submitted, the method returns a transaction identifier (txid).
-
-5. Store the txid in your database
-> It is strongly recommended that you store the txid along with the payment id you stored earlier for your reference.
-
-6. Complete the payment
-> After checking the transaction with the txid you obtained, you must complete the payment, which you can do with `completePayment` method. Upon completing, the method returns the payment object. Check the `status` field to make sure everything looks correct.
-
-## SDK Reference
-
-This section shows you a list of available methods.
-### `createPayment`
-
-This method creates an A2U payment.
-
-- Required parameter: `PaymentArgs`
-
-You need to provide 4 different data and pass them as a single object to this method.
 ```typescript
 type PaymentArgs = {
   amount: number // the amount of Pi you're paying to your user
@@ -180,23 +256,49 @@ type PaymentArgs = {
 }
 ```
 
-- Return value: `a payment identifier (paymentId: string)`
+Store the `paymentId` against the corresponding payout in your database. For example:
 
-### `submitPayment`
+| uid | product_id | amount | memo | payment_id | txid |
+| :---: | :---: | :---: | :---: | :---: | :---: |
+| `userUid` | apple-pie-1 | 3.14 | Refund for apple pie | `paymentId` | `txid` (after `submitPayment`) |
 
-This method creates a payment transaction and submits it to the Pi Blockchain.
+#### `submitPayment(paymentId)`
 
-- Required parameter: `paymentId`
-- Return value: `a transaction identifier (txid: string)`
+Builds the payment transaction, signs it with your app wallet and submits it to the Pi blockchain. Returns the confirmed transaction identifier (`txid: string`). Store it next to the `paymentId`. If Horizon definitely rejects the transaction, it throws a `PiPaymentError` whose `code` is Horizon's result code (for example `op_underfunded` or `tx_bad_seq`), with the `txid`: the payment was not made (Horizon refused the transaction or it failed when applied). A rejection counts as definite only when it is an HTTP 400 that carries the result codes together with the envelope and result XDR of the sent transaction, and they agree; any other answer is an unknown outcome. For `unknown_error` with a `txid`, the outcome is unknown: use that hash to check the original transaction before retrying, and wait until its validity window has passed first: the transaction can still land until then, so a lookup that finds nothing earlier proves nothing and a retry could pay twice. The error's `maxTime` is the end of that window (Unix time in seconds, by the Pi network's clock, about 180 s after signing): the transaction can't be included in a ledger that closes after it. Store it with the `txid`, so you can still wait out the window after a restart: look the `txid` up once Horizon's latest ledger closed after `maxTime` (or, by your own clock, once `maxTime` plus a margin for clock differences has passed). It throws, without sending anything, `payment_already_has_linked_txid` (with the `txid`) if the platform already links a transaction to the payment, and otherwise `cancelled_payment` or `already_completed` if the platform reports the payment as cancelled or completed. A `PiNetwork` instance also remembers each payment it has sent a transaction for: calling `submitPayment` again for that payment throws `payment_already_has_linked_txid` with the earlier `txid`, and concurrent calls for the same payment share one outcome. The memory is cleared by `completePayment` or `cancelPayment`, or by a definite Horizon rejection. It lives in one `PiNetwork` instance's memory only: after a restart, with several server processes, or with several instances for the same payment, check the payment's transaction on chain before submitting again, or resubmit the stored envelope (below), and pass the stored transaction to [`cancelPayment`](#cancelpaymentpaymentid-senttransaction) so it checks it before cancelling. The instance also forgets a payment 24 hours after its transaction's validity window has ended, as if it had restarted, so settle every `unknown_error` well within that time. A transaction Horizon confirmed (`submitPayment` or `resubmitPayment` resolved, or `cancelPayment` found it on chain as successful) is not forgotten: the payment is paid, and only `completePayment` lifts that guard. After `unknown_error` with a `txid`, the instance keeps refusing the payment until you have settled it: once the 180 s validity window has passed, look the `txid` up on Horizon. If it landed successfully, call `completePayment(paymentId, txid)` (a transaction that is on chain but failed made no payment: cancel). If it did not, call `cancelPayment(paymentId)` (after a restart: `cancelPayment(paymentId, { txid, maxTime })` with the stored values) and create a new payment. Only a platform answer that confirms the completion (verified, with the sent `txid`) or cancellation lifts the refusal. Horizon answers come from replicas that can lag: if a lookup finds nothing, the SDK also checks that Horizon has ledgers past the window, but a replica that is behind, or history Horizon no longer keeps, can still answer "not found" for a transaction that landed, so look the `txid` up yourself before cancelling. A failed connection can't be told apart from a lost reply (the request may have been delivered), so it doesn't lift it either.
 
-### `completePayment`
+Errors about a transaction the SDK signed also carry `envelopeXdr`: the signed transaction envelope (base64 XDR), the very bytes that were sent. It holds no secret (signatures are public; the seed and the API key are never in it), so it can be stored and logged with the `txid` and `maxTime`. Unlike this instance's memory, it survives a restart: see [`resubmitPayment`](#resubmitpaymentpaymentid-envelopexdr). A definite Horizon rejection carries no envelope (resubmitting a rejected transaction is pointless; submit the payment again instead).
 
-This method completes the payment in the Pi server.
+#### `resubmitPayment(paymentId, envelopeXdr)`
 
-- Required parameter: `paymentId, txid`
-- Return value: `a payment object (payment: PaymentDTO)`
+Sends again the signed envelope from an earlier error's `envelopeXdr`, for example after a restart when no `PiNetwork` instance remembers the transaction. Nothing new is signed: the same transaction is sent, with the same sequence number, so it lands at most once however often it is sent, and resending one that already landed returns that one. Returns its `txid` once Horizon confirms it is on chain (also when an earlier submission had already landed it); then call `completePayment(paymentId, txid)`.
 
-The method return a payment object with the following fields:
+```javascript
+// After a restart: err.envelopeXdr was stored with err.txid and err.maxTime when submitPayment threw unknown_error.
+try {
+  const txid = await pi.resubmitPayment(paymentId, stored.envelopeXdr);
+  await pi.completePayment(paymentId, txid);
+} catch (err) {
+  // envelope_expired: maxTime has passed and it can no longer land. Look stored.txid up on Horizon:
+  //   found and successful -> completePayment; not found (once Horizon's ledgers are past maxTime) ->
+  //   cancelPayment(paymentId, { envelopeXdr: stored.envelopeXdr }), which checks the same on Horizon before cancelling.
+  // Horizon's result code (e.g. tx_bad_seq): this copy wasn't included, but an earlier one may have been. Look it up.
+}
+```
+
+It checks before sending, and sends nothing if a check fails:
+
+- The payment is read again, and refused as `submitPayment` refuses it: `payment_already_has_linked_txid`, `cancelled_payment`, `already_completed`, or `unknown_error` (a cancel that got no decision, or an answer that can't be trusted). `private_seed_mismatch` if the instance's seed isn't the payment's `from_address`.
+- `envelope_mismatch` unless the envelope is a transaction (not a fee-bump) from your app wallet, signed by it for the payment's network, with one native payment of the payment's amount to its `to_address` and the payment id as its text memo.
+- `envelope_expired` (with `txid` and `maxTime`) once the transaction's `maxTime` has passed by this machine's clock: it can no longer be included, so it isn't sent.
+- `payment_already_has_linked_txid` (with the earlier `txid`) if this instance sent a different transaction for the payment.
+
+Horizon's answer is read as for `submitPayment` (a success must be for this transaction, with its ledger; a rejection counts only as a 400 whose envelope and result XDR agree), and the instance remembers the transaction as `submitPayment` does, so a later `submitPayment` for the payment is refused and `cancelPayment` waits for the window. One difference: a definite rejection of a resubmission (reported with Horizon's code, the `txid`, `maxTime` and `envelopeXdr`) doesn't lift the guard, because an earlier copy of the same envelope may have landed (that is what `tx_bad_seq` usually means). Settle it as an `unknown_error`.
+
+#### `completePayment(paymentId, txid)`
+
+Completes the payment on the Pi server and returns the payment object (`PaymentDTO`). Check its `status` field to make sure everything looks correct. The double-pay guard of `submitPayment` is lifted only when the answer says the payment is completed with the same `txid` that was sent; a malformed answer throws `unknown_error`.
+
+Every Pi Platform API request is aborted if it hasn't finished after 20 s, and so is this one. The platform may still complete a payment whose request was aborted (or whose answer was lost or unreadable): that `unknown_error` (with the `txid` you passed) says so in its message. Before calling `completePayment` again, read the payment with `getPayment`: if `status.developer_completed` is true it is done. The same holds for `cancelPayment`.
 
 ```typescript
 payment: PaymentDTO = {
@@ -215,12 +317,12 @@ payment: PaymentDTO = {
   status: {
     developer_approved: boolean, // Server-Side Approval (automatically approved for A2U payment)
     transaction_verified: boolean, // blockchain transaction verified
-    developer_completed: boolean, // Server-Side Completion (handled by the create_payment! method)
+    developer_completed: boolean, // Server-Side Completion (set by completePayment)
     cancelled: boolean, // cancelled by the developer or by Pi Network
     user_cancelled: boolean, // cancelled by the user
   },
   // Blockchain transaction data:
-  transaction: null | { // This is null if no transaction has been made yet
+  transaction: null | { // This can be null until the Pi Platform links the transaction to the payment.
     txid: string, // id of the blockchain transaction
     verified: boolean, // true if the transaction matches the payment, false otherwise
     _link: string, // a link to the operation on the Pi Blockchain API
@@ -228,72 +330,43 @@ payment: PaymentDTO = {
 }
 ```
 
-### `getPayment`
+#### `getPayment(paymentId)`
 
-This method returns a payment object if it exists.
+Returns the payment object (`PaymentDTO`), if it exists.
 
-- Required parameter: `paymentId`
-- Return value: `a payment object (payment: PaymentDTO)`
+#### `cancelPayment(paymentId, sentTransaction?)`
 
-### `cancelPayment`
+Cancels the payment on the Pi server and returns the payment object (`PaymentDTO`).
 
-This method cancels the payment in the Pi server.
+`sentTransaction` is a transaction sent for the payment that you stored from an earlier payment error: `{ txid, maxTime }` (the error's `txid` and `maxTime`) or `{ envelopeXdr }` (the error's `envelopeXdr`; the whole `{ txid, maxTime, envelopeXdr }` works too, if they agree). Pass it whenever this `PiNetwork` instance may not remember the transaction: after a restart, from another server process, or more than 24 hours after the window. Without it, such an instance has nothing to check and asks the platform to cancel straight away, which can mark a payment cancelled whose transaction landed or may still land. With it, the same checks as for a transaction the instance remembers run first:
 
-- Required parameter: `paymentId`
-- Return value: `a payment object (payment: PaymentDTO)`
-
-### `getIncompleteServerPayments`
-
-This method returns the latest incomplete payment which your app has created, if present. Use this method to troubleshoot the following error: "You need to complete the ongoing payment first to create a new one."
-
-- Required parameter: `none`
-- Return value: `an array which contains 0 or 1 payment object (payments: Array<PaymentDTO>)`
-
-If a payment is returned by this method, you must follow one of the following 3 options:
-
-1. cancel the payment, if it is not linked with a blockchain transaction and you don't want to submit the transaction anymore
-
-2. submit the transaction and complete the payment
-
-3. if a blockchain transaction has been made, complete the payment
-
-If you do not know what this payment maps to in your business logic, you may use its `metadata` property to retrieve which business logic item it relates to. Remember that `metadata` is a required argument when creating a payment, and should be used as a way to link this payment to an item of your business logic.
-
-## Subscription processing (server-side)
-
-Subscriptions run on Pi's on-chain Subscription contract. Renewals don't happen on their own: the merchant (the wallet that owns the subscription service) calls the contract's `process` to collect every payment that is due.
-
-In the Pi Browser, the client SDK's `Pi.SmartContract.Subscription.process` makes the merchant sign in the Pi Wallet and enter the passphrase each time. `SmartContract.Subscription.process` in this package does the same from your server instead: it builds the call, signs it with the merchant wallet's secret seed and sends it straight to the Pi Soroban RPC server. Nothing goes through the Pi Browser, so it can run from a scheduled job.
-
-> Subscriptions are available only on Pi Testnet for now, and need Node.js 20 or later (see [Versions](#versions)).
-
-### Example
+- the payment is read (`getPayment`). If the platform links a transaction to the payment, the cancel is left to the platform as without `sentTransaction` (it refuses with `payment_tx_present` when it holds one);
+- until the transaction's `maxTime` plus a 10 s grace has passed by this machine's clock, it throws `payment_tx_present` (with `txid` and `maxTime`) without asking anything else;
+- after that it looks the transaction up on Horizon: on chain as successful throws `payment_tx_present` (complete the payment instead; with `envelopeXdr`, the instance then also refuses `submitPayment` for the payment), on chain as failed, or not found once Horizon's latest ledger closed after `maxTime` and a second lookup still finds nothing, allows the cancel. Any other answer throws `unknown_error`;
+- `{ envelopeXdr }` must be your app wallet's signed transaction for this payment, checked as [`resubmitPayment`](#resubmitpaymentpaymentid-envelopexdr) checks it (else `envelope_mismatch`). With only `{ txid, maxTime }`, a failed record must hold such a transaction (else `unknown_error`). Prefer the envelope: it proves its own `txid` and `maxTime`, while a wrong `maxTime` you pass would end the wait too early.
+- A `sentTransaction` that isn't one of these shapes (a 64-character hex `txid` and a positive `maxTime` in Unix seconds) throws `invalid_sent_transaction` before any request.
 
 ```javascript
-import { SmartContract, PiSubscriptionError } from "pi-backend";
-// CommonJS: const { SmartContract, PiSubscriptionError } = require("pi-backend");
-
-// The merchant wallet's secret seed (starts with S). Keep it on your server only, e.g. in an environment variable.
-const merchantSecret = process.env.PI_MERCHANT_SECRET;
-const serviceId = "0"; // your service_id on the Subscription contract
-const BATCH = 20;
-
-// 1. Preview the first batch without signing or sending. `total` is how many subscriptions to page through.
-const preview = await SmartContract.Subscription.process(merchantSecret, serviceId, 0, BATCH, { mode: "simulate" });
-
-// 2. Collect renewals, one batch per transaction.
-for (let offset = 0; offset < preview.total; offset += BATCH) {
-  try {
-    const { txid, result } = await SmartContract.Subscription.process(merchantSecret, serviceId, offset, BATCH);
-    console.log(txid, result); // { charged, failed, skipped, total }
-  } catch (err) {
-    if (err instanceof PiSubscriptionError && err.code === "transaction_not_confirmed") {
-      // Sent, but the outcome is unknown: look up err.txid before running this batch again.
-    }
-    throw err;
-  }
+// After a restart: stored = { txid: err.txid, maxTime: err.maxTime, envelopeXdr: err.envelopeXdr } from submitPayment's unknown_error.
+try {
+  await pi.cancelPayment(paymentId, { envelopeXdr: stored.envelopeXdr });
+} catch (err) {
+  // payment_tx_present: the transaction may still land (wait for maxTime) or landed (look it up, then completePayment).
+  // unknown_error: Horizon or the platform gave no usable answer. Check again later; don't cancel without the check.
 }
 ```
+
+Errors about a transaction this instance signed carry its `txid`, `maxTime` and `envelopeXdr` (see [`submitPayment`](#submitpaymentpaymentid)). If this instance signed a transaction for the payment and that transaction may still be included (a `submitPayment` call is still running, or the transaction's 180 s validity window plus a 10 s grace hasn't ended), it throws `payment_tx_present` without asking the platform (the platform can answer with the same code when it holds a transaction for the payment; either way, don't cancel) (so does a payment whose `submitPayment` Horizon confirmed, and one whose transaction Horizon finds as successful: complete it instead). After the window it asks Horizon for the transaction: a 404 only allows the cancel once Horizon's latest ledger closed at or after the window and a second lookup still finds nothing (before that it throws `payment_tx_present`), a transaction Horizon holds as failed allows it, and any other answer, or a record whose hash, envelope or result isn't the sent transaction's, throws `unknown_error` with the `txid`: cancelling then could mark a payment cancelled that is paid on chain. After a `submitPayment` that ended in `unknown_error`, check Horizon for the `txid` and `completePayment` if it landed; if it didn't, wait for the window to end and then cancel. The platform's answer must carry boolean status flags, otherwise `unknown_error` is thrown. If the cancel request itself gets no decision from the platform (a timeout, a dropped connection, an answer that can't be read), the platform may still apply it later: the instance then refuses `submitPayment` for that payment with `unknown_error` until a `cancelPayment` call gets a decision (a valid answer, or a 4xx refusal with one of the platform's cancel codes: `payment_not_found`, `forbidden`, `already_completed`, `cancelled_payment`, `payment_tx_present`; a 5xx answer, or a 4xx with another code such as an authentication failure or a rate limit, is not one) or `completePayment` confirms the payment completed. The refusal is also dropped 24 hours after it was set. Check the payment with `getPayment` and call `cancelPayment` again. A cancel request that isn't answered within 20 s is aborted like every Pi Platform API request, and is such a cancel without a decision: the `unknown_error`'s message says the payment may have been cancelled.
+
+#### `getIncompleteServerPayments()`
+
+Returns the incomplete server payments reported by the Pi Platform. Use it to recover from "You need to complete the ongoing payment first to create a new one."
+
+1. If the payment has a linked transaction or you saved a `txid`, check the transaction on the payment's network. If you lost the hash after a submission attempt, check the app wallet's outgoing transactions for the payment ID in the memo. The payment object can have `transaction: null` until completion.
+2. If the matching payment transaction succeeded, call `completePayment(paymentId, txid)`.
+3. If the payment has no linked transaction, verify that no earlier attempt succeeded and any pending attempt has expired or failed. Then submit the existing payment if it is still due, or cancel it (with the stored `txid` and `maxTime` or `envelopeXdr` as `cancelPayment`'s second argument, if you have them). If a transaction is already linked, `submitPayment` throws `PiPaymentError` with code `payment_already_has_linked_txid` even when the linked transaction is unverified. Keep that payment for reconciliation if you cannot complete it.
+
+If you don't know what the payment maps to in your business logic, use its `metadata` to find out. That's why `metadata` is required when creating a payment.
 
 ### `SmartContract.Subscription.process`
 
@@ -312,7 +385,7 @@ type IntegerInput = string | number | bigint; // a number, a bigint or a string 
 
 type ProcessOptions = {
   mode?: ProcessMode;          // "simulate" | "submit", default "submit"
-  rpcUrl?: string;             // default: Pi Testnet RPC (https://rpc.testnet.minepi.com)
+  rpcUrl?: string;             // default: Pi Testnet RPC (https://rpc.testnet.minepi.com); may carry credentials, see below
   networkPassphrase?: string;  // default: "Pi Testnet"
   contractAddress?: string;    // default: the Pi Testnet Subscription contract
   timeoutSecs?: number;        // how long the transaction stays valid (1..4294967295), default 180
@@ -337,6 +410,8 @@ type ProcessResult = {
 };
 ```
 
+If your RPC provider uses HTTP Basic authentication, put the credentials in `rpcUrl` (`https://user:password@rpc.example.com/`, with any reserved character in them percent-encoded). They are removed from the URL and sent as an `Authorization: Basic` header on every RPC request. They are also removed from any URL in an error's `detail`. Credentials that aren't valid percent-encoding are refused with `invalid_options`. Credentials need an `https:` URL: in an `http:` URL they would cross the network in clear text, so they are refused with `invalid_rpc_url` unless the host is this machine (`localhost`, `127.0.0.0/8` or `[::1]`). With credentials, an RPC answer that redirects (3xx) is not followed but reported as `rpc_error`, so the `Authorization` header only ever reaches the server in `rpcUrl`.
+
 The return type follows `mode`, so TypeScript code can read `preview.total` or `outcome.txid` without narrowing. All of these types are exported from `pi-backend`.
 
 Omitting options or an option value uses its default. Passing `null` for options or any option value is an argument error before any RPC request.
@@ -346,7 +421,7 @@ What it does, in order:
 1. Checks the arguments. Nothing is sent if one is invalid.
 2. Loads the merchant account and builds `process(merchant, serviceId, offset, limit)`, with the merchant's public key derived from the secret.
 3. Simulates the call. With `mode: "simulate"` it stops here and resolves with the `ProcessResult` the call would produce.
-4. With `mode: "submit"` (the default) it signs the call, sends it and waits for the result, then resolves with `{ txid, ledger, result }`. It can poll past the inclusion deadline to give the RPC server time to report the outcome. The transaction is sent only while at least 5 seconds (about one ledger close) of its validity window are left, so a send can't miss the last ledger that may include it; when the requests before it took longer, nothing is sent and the call fails with `rpc_error` (see the table). With `timeoutSecs` of 10 or less there is no such margin.
+4. With `mode: "submit"` (the default) it signs the call, sends it and waits for the result, then resolves with `{ txid, ledger, result }`. The confirmation wait uses the transaction's validity window plus time for RPC polling (it can poll past the inclusion deadline to give the RPC server time to report the outcome). Account loading and simulation also take time. The transaction is sent only while at least 5 seconds (about one ledger close) of its validity window are left, so a send can't miss the last ledger that may include it; when the requests before it took longer, nothing is sent and the call fails with `rpc_error` (see the table). With `timeoutSecs` of 10 or less there is no such margin.
 5. If the RPC confirms that the submitted transaction was included and its contract call failed with a trap, a resource limit failure or an insufficient refundable fee, the SDK can retry once. These failures can occur when a subscription falls due between simulation and inclusion.
 
    The SDK gives the RPC server up to 15 seconds, including requests, to reach the failed transaction's ledger and return a fresh simulation. A retry requires a readable ledger for both the failed transaction and the new simulation. If only the simulation's ledger is unreadable, the call fails with `unexpected_response`. The retry shares the first transaction's inclusion deadline. The SDK checks that at least 90 seconds remain before preparing the retry and just before sending it. If the window has run short when the retry is ready to send, the SDK reports the original failure without `firstAttempt`. After a resource limit failure, the retry is sent only if it reserves more of some resource (CPU instructions, read bytes or write bytes) than the first transaction, as when a subscription fell due in between, and there is no retry at all if the first transaction was prepared by the footprint guard (step 6), whose reservation evidently wasn't enough. A retry that isn't sent is reported like the other one: the original failure without `firstAttempt`. After `insufficient_refundable_fee`, the retry reserves up to 3x the simulated resource fee. The unused refundable fee is returned to the merchant.
@@ -382,12 +457,14 @@ Errors are thrown as `PiSubscriptionError` with a `code`:
 | `fee_too_high` | The fee exceeds a limit (the error's `message` says so for all three; `detail` says which): it is larger than a transaction can carry, larger than `maxFee` (step 7; `detail` gives the fee and the cap), or the footprint guard would add more than 1 Pi to it (step 6). Nothing was sent, unless the error has `firstAttempt`. Use a smaller `limit` (or raise `maxFee` if the fee is expected); if `detail` mentions the footprint guard, check the RPC server too. |
 | `transaction_rejected` | The RPC server didn't accept the transaction. `detail` contains the decoded result code (e.g. `txInsufficientBalance`) when available, or the send status (`ERROR` or `TRY_AGAIN_LATER`). A definitive rejection names the sent transaction's hash and has no contradictory success result. The SDK polls for the sent transaction if the rejection has a missing or different hash or contains a success result. |
 | `transaction_failed` | The transaction was included but failed. `txid` identifies the last attempt and `firstAttempt` identifies the first one when there was a retry. `detail` contains the result code (e.g. `txFailed: invokeHostFunctionTrapped`) when available, or `unreadable transaction result`. No subscriber was charged (the merchant paid the transaction fees), so the batch can be run again. This relies on the RPC server's `FAILED` status, even when its result details can't be read: a failed contract call rolls its charges back. |
-| `transaction_not_confirmed` | A send was attempted and the outcome is unknown. This includes cases where the polling deadline passes after a send rejection or lookup with a different hash, or a lookup status that contradicts its decoded transaction result or contract return value. Look up `txid` before sending again. |
-| `unexpected_response`, `rpc_error` | The RPC server answered with something the SDK couldn't read, or a request to it failed (or, before a retry, it didn't reach the failed transaction's ledger within 15 s, or didn't report which ledger it was at). An `rpc_error` with no `txid` can also mean that the transaction's validity window ended, or had less than 5 seconds left (step 4), before it could be sent because the requests before it were slow: nothing was sent, and the batch can be run again. An `unexpected_response` with a `txid` means the transaction was already sent (it may have succeeded): look it up before running the batch again. |
+| `transaction_not_confirmed` | A send was attempted and the outcome is unknown. This includes cases where the polling deadline passes after a send rejection or lookup with a different hash, or a lookup status that contradicts its decoded transaction result or contract return value. The transaction may already have landed, or it may still land within its validity window. Look up `txid` before sending again. |
+| `unexpected_response`, `rpc_error` | The RPC server answered with something the SDK couldn't read, or a request to it failed (or, before a retry, it didn't reach the failed transaction's ledger within 15 s, or didn't report which ledger it was at). An `rpc_error` with no `txid` can also mean that the transaction's validity window ended, or had less than 5 seconds left (step 4), before it could be sent because the requests before it were slow: nothing was sent, and the batch can be run again. An `unexpected_response` with a `txid` means the transaction was already sent (it may have succeeded): treat it like `transaction_not_confirmed`: don't run the batch again right away. Look the `txid` up once its validity window (`timeoutSecs`) has passed; if it landed, the batch ran. Running it again before you know costs another transaction fee, and while the first transaction can still land, only one of the two will (they use the same sequence number). |
 
 An error with `firstAttempt` comes from a call that retried: its first transaction was included and failed (no subscriber was charged), and the merchant paid its fee. That holds whatever the error, including those that otherwise mean nothing was sent (`simulation_failed`, `state_archived`, `fee_too_high`, `account_not_found`, `rpc_error`, or `unexpected_response` without a `txid`): they then come from preparing the retry, which wasn't sent. If the SDK attempted to send the retry, `txid` identifies that transaction even when the send request's outcome is unknown.
 
 The merchant account pays the fee. On the default Pi Testnet contract a call has cost about 0.01 to 0.02 Pi. It grows with the number of subscriptions in the batch, and with rent: the contract extends the lifetime of every entry it touches, which costs more when entries are close to expiring. The SDK normally adds 50% headroom to the simulated resource fee (the unused refundable part is returned). The merchant pays a fee for each attempt included in a ledger. A retry after `insufficient_refundable_fee` can reserve up to 3x the simulated resource fee, plus the inclusion fee. If the balance cannot cover the amount reserved for a transaction, the RPC server can reject it with `transaction_rejected` (`txInsufficientBalance`).
+
+### Subscriptions and A2U from the same wallet
 
 **Don't run `process` at the same time as A2U payments from the same wallet.** Every transaction uses the sending account's next sequence number. If the merchant secret is also your app wallet's seed (the one you pass to `new PiNetwork(apiKey, walletPrivateSeed)`), a `process` call and an A2U payment can be built with the same sequence number. When that happens, only one can land. On Pi Testnet both outcomes happen:
 
@@ -400,13 +477,38 @@ To avoid it, run them one after the other (for example, run the scheduled `proce
 
 ## Troubleshooting
 
-### Error when creating a payment: "You need to complete the ongoing payment first to create a new one."
+**"You need to complete the ongoing payment first to create a new one."** Your app has a payment it hasn't finished. Call `getIncompleteServerPayments()` and finish or cancel it (see [`getIncompleteServerPayments`](#getincompleteserverpayments)).
 
-See documentation for the `getIncompleteServerPayments` above.
+**`createPayment` fails with "User hasn't authorized "wallet_address" scope".** The user signed in without the `wallet_address` scope. Have them sign in again with `Pi.authenticate(["username", "payments", "wallet_address"], ...)`.
+
+**`process` fails with `simulation_failed` and `NotServiceOwner`.** `PI_MERCHANT_SECRET` isn't the wallet that owns the service. Use the secret seed of the wallet that registered it.
+
+**Install complains about `engines`, or the package fails to load.** Check `node -v` and use Node.js 22.12 or later. npm warns with `EBADENGINE` by default, and Yarn 1 refuses the install. The package checks the Node.js version at load time. In ES modules, a dependency can fail to load before the version check runs. Apps on older Node.js can use 0.1.x.
+
+## Working on this package
+
+Use Node.js 22.13 or later in the 22.x series, or Node.js 24 or later, to install the repository's development dependencies. Apps that install `pi-backend` can use Node.js 22.12 or later.
+
+```shell
+git clone https://github.com/pi-apps/pi-nodejs.git && cd pi-nodejs
+yarn install
+
+yarn test          # unit tests
+yarn type-check    # TypeScript checks (src and all tests, including the end-to-end suite)
+yarn build         # builds dist/ (ES module, CommonJS and type declarations)
+yarn test:e2e      # builds, then runs the A2U and process end-to-end suites against the built package and local emulators
+```
+
+To try your local build in an app before it's published, pack it and install the file:
+
+```shell
+npm pack                                        # creates pi-backend-<version>.tgz
+cd /path/to/your/app && npm install /path/to/pi-nodejs/pi-backend-<version>.tgz
+```
 
 ## Releasing
 
-Run every check on the exact commit to publish (there is no CI): `yarn type-check`, `yarn build`, `yarn test` and `yarn test:e2e` (the end-to-end suite runs `process` against the built package and a local Soroban RPC emulator; `PI_E2E_SLOW=1` adds the real-time timeout cases). npm never allows republishing a version, so publish only after all of them pass.
+Run every check on the exact commit to publish (there is no CI), on Node.js 22.12 or later: `yarn lint`, `yarn type-check`, `yarn build`, `yarn test`, `yarn test:e2e`, `yarn check:consumers` (fresh TypeScript apps under each module resolution type-check against the packed package) and `npm pack --dry-run` (check the file list). Publish without `--ignore-scripts`: `prepublishOnly` runs them all again (it needs network access for the consumer check). The end-to-end suites run the A2U payment flow and `process` against the built package and local emulators; `PI_E2E_SLOW=1` adds the real-time timeout cases. npm never allows republishing a version, so publish only after all of them pass.
 
 1.x is released on npm's `next` tag first, so that projects on `latest` (0.1.3) aren't affected:
 

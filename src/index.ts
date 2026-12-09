@@ -1,40 +1,273 @@
+// Must stay the first import: it checks the Node.js version before any dependency loads in the CommonJS build (in
+// the ESM build the dependencies load first; see nodeVersion.ts).
+import "./nodeVersion.js";
 import * as StellarSdk from "@stellar/stellar-sdk";
-import { NetworkPassphrase, PaymentArgs, PaymentDTO, TransactionData } from "./types";
-import { createPlatformApiClient, isMainnet, isSubmitTransactionErrorResponse } from "./utils";
-import { config } from "./config";
+import { NetworkPassphrase, PaymentArgs, PaymentDTO, SentTransaction, TransactionData } from "./types/index.js";
+import { createPlatformApiClient, isMainnet, isSubmitTransactionErrorResponse } from "./utils.js";
+import { config } from "./config.js";
 import { AxiosInstance, isAxiosError } from "axios";
-import { PiPaymentError } from "./PiPaymentError";
-import { PiPaymentApiCancelError, PiPaymentApiCompleteError, PiPaymentApiCreateError } from "./types/errors";
-import { SmartContract } from "./subscription";
-import { PiSubscriptionError } from "./PiSubscriptionError";
+import { PiPaymentError, PiPaymentErrorCode } from "./PiPaymentError.js";
+import { PiPaymentApiCancelError, PiPaymentApiCompleteError, PiPaymentApiCreateError } from "./types/errors.js";
+import { SmartContract } from "./subscription.js";
+import { PiSubscriptionError } from "./PiSubscriptionError.js";
+
+// The first operation's result code, else the transaction's, from a Horizon error the SDK threw. Only an HTTP 400
+// answer carries a definite rejection (a gateway's 5xx can wrap anything), and nothing here may throw: the caller
+// is holding a signed transaction's hash.
+const rejectionResultCode = (err: unknown): string | undefined => {
+  try {
+    const response = (err as { response?: { status?: unknown; data?: unknown } } | null)?.response;
+    if (response?.status !== 400 || !isSubmitTransactionErrorResponse(response.data)) return undefined;
+    const codes: unknown = response.data.extras?.result_codes;
+    if (typeof codes !== "object" || codes === null) return undefined;
+    const { operations, transaction } = codes as { operations?: unknown; transaction?: unknown };
+    const operationCode = Array.isArray(operations)
+      ? operations.find((code: unknown) => typeof code === "string" && code !== "")
+      : undefined;
+    const code: unknown = operationCode ?? transaction;
+    if (transaction === "tx_success" || transaction === "tx_fee_bump_inner_success") return undefined;
+    // A "success" among rejection codes contradicts itself.
+    if (code === "tx_success" || code === "tx_fee_bump_inner_success" || code === "op_success") return undefined;
+    return typeof code === "string" && code !== "" ? code : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
+const snake = (name: string) => name.replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`);
+
+// Horizon's name for a transaction result (XDR name txBadSeq -> tx_bad_seq), with the two it spells differently.
+const horizonTxCode = (xdrName: string): string =>
+  xdrName === "txNoAccount"
+    ? "tx_no_source_account"
+    : xdrName === "txBadMinSeqAgeOrGap"
+      ? "tx_bad_minseq_age_or_gap"
+      : snake(xdrName);
+
+// Horizon's name for an operation result: opBadAuth -> op_bad_auth, a payment's paymentNoDestination ->
+// op_no_destination.
+const horizonOperationCode = (result: StellarSdk.xdr.OperationResult): string => {
+  const name = result.switch().name;
+  if (name === "opNoAccount") return "op_no_source_account";
+  if (name !== "opInner") return snake(name);
+  const inner = result.tr().value() as { switch(): { name: string } };
+  const innerName = inner.switch().name;
+  return snake(innerName.replace(/^payment/, "op"));
+};
+
+// Whether a Horizon submit answer's envelope/result XDR is consistent with the transaction that was sent. An absent
+// field says nothing; a present one must be readable and agree. `success` says what the result must be.
+const xdrAgrees = (
+  fields: { envelope_xdr?: unknown; result_xdr?: unknown } | undefined,
+  // The transaction that was sent, or just its hash and network (a txid the caller stored).
+  transaction: { hash(): Buffer; networkPassphrase: string },
+  success: boolean,
+  // The transaction result code the answer reports (a rejection): the decoded result must say the same.
+  reportedCode?: unknown,
+  // The first operation result code the answer reports, when it reports operation codes.
+  reportedOperationCode?: string
+): boolean => {
+  try {
+    if (fields?.envelope_xdr !== undefined) {
+      if (typeof fields.envelope_xdr !== "string") return false;
+      const envelope = StellarSdk.TransactionBuilder.fromXDR(fields.envelope_xdr, transaction.networkPassphrase);
+      // Horizon resolves a submission to a fee-bump that wraps it: the inner transaction is ours.
+      const inner = "innerTransaction" in envelope ? envelope.innerTransaction : envelope;
+      if (!inner.hash().equals(transaction.hash())) return false;
+    }
+    if (fields?.result_xdr !== undefined) {
+      if (typeof fields.result_xdr !== "string") return false;
+      const decoded = StellarSdk.xdr.TransactionResult.fromXDR(fields.result_xdr, "base64");
+      const outerName = decoded.result().switch().name;
+      // A fee-bump around the transaction reports the inner transaction's result: that is the one to check.
+      const wrapped = outerName === "txFeeBumpInnerSuccess" || outerName === "txFeeBumpInnerFailed";
+      // ...and names the transaction it is about, which must be ours.
+      if (wrapped && !decoded.result().innerResultPair().transactionHash().equals(transaction.hash())) return false;
+      const core = wrapped ? decoded.result().innerResultPair().result().result() : decoded.result();
+      const resultName = core.switch().name;
+      const isSuccess = resultName === "txSuccess";
+      if (isSuccess !== success) return false;
+      // The outer result of a fee-bump must say the same as the inner one.
+      if (wrapped && (outerName === "txFeeBumpInnerSuccess") !== isSuccess) return false;
+      // The payment has one operation: a result with another number of operation results isn't about it.
+      if (resultName === "txFailed" || resultName === "txSuccess") {
+        if (core.results().length !== 1) return false;
+      }
+      if (isSuccess) {
+        // The one operation result must be a successful payment.
+        const op = core.results()[0];
+        const ok =
+          op.switch().name === "opInner" &&
+          op.tr().switch().name === "payment" &&
+          op.tr().paymentResult().switch().name === "paymentSuccess";
+        if (!ok) return false;
+      }
+      if (!isSuccess && resultName === "txFailed") {
+        const op = core.results()[0];
+        // The one operation is a payment: another kind of operation's result isn't about this transaction.
+        if (op.switch().name === "opInner" && op.tr().switch().name !== "payment") return false;
+        // A failed transaction's operation can't have succeeded.
+        if (op.switch().name === "opInner" && op.tr().switch().name === "payment" && op.tr().paymentResult().switch().name === "paymentSuccess") {
+          return false;
+        }
+      }
+      if (typeof reportedCode === "string" && horizonTxCode(resultName) !== reportedCode) return false;
+      if (reportedOperationCode !== undefined) {
+        // Only a failed transaction has operation results to report.
+        if (resultName !== "txFailed") return false;
+        if (horizonOperationCode(core.results()[0]) !== reportedOperationCode) return false;
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+// The state of a platform answer for a payment: booleans for the status flags, and the linked transaction as null or
+// an object with a string txid. Anything else can't be acted on.
+const paymentState = (
+  data: PaymentDTO
+): { cancelled: boolean; completed: boolean; verified: boolean; txid: string | null; txVerified: boolean | undefined } | undefined => {
+  const { status, transaction } = data as { status?: Record<string, unknown>; transaction?: unknown };
+  if (typeof status !== "object" || status === null) return undefined;
+  if (
+    typeof status.developer_approved !== "boolean" ||
+    typeof status.transaction_verified !== "boolean" ||
+    typeof status.cancelled !== "boolean" ||
+    typeof status.user_cancelled !== "boolean" ||
+    typeof status.developer_completed !== "boolean"
+  ) {
+    return undefined;
+  }
+  let txid: string | null = null;
+  let txVerified: boolean | undefined;
+  if (transaction !== null && transaction !== undefined) {
+    if (typeof transaction !== "object" || typeof (transaction as { txid?: unknown }).txid !== "string" || (transaction as { txid: string }).txid === "") {
+      return undefined;
+    }
+    txid = (transaction as { txid: string }).txid;
+    const verified = (transaction as { verified?: unknown }).verified;
+    if (verified !== undefined && typeof verified !== "boolean") return undefined;
+    txVerified = verified;
+  }
+  // A payment can't be both completed and cancelled, and a verified transaction needs a transaction.
+  if (status.transaction_verified && txid === null) return undefined;
+  if (status.transaction_verified && txVerified === false) return undefined;
+  const cancelled = status.cancelled || status.user_cancelled;
+  if (cancelled && status.developer_completed) return undefined;
+  return { cancelled, completed: status.developer_completed, verified: status.transaction_verified, txid, txVerified };
+};
+
+// How long past a transaction's validity window it may still be included: the ledger close time can trail the clock.
+const INCLUSION_GRACE_MS = 10_000;
+
+// How long this instance keeps remembering a sent transaction (and a cancel that got no decision) after the
+// transaction's validity window has ended. Never less than the window: the guard stays while the transaction may
+// still be included. After that, the memory is dropped as after a restart, so a long-running server doesn't keep
+// every unsettled payment forever. A transaction Horizon confirmed is kept until the payment is completed.
+const GUARD_RETENTION_MS = 24 * 60 * 60 * 1000;
+const PRUNE_INTERVAL_MS = 60_000;
+
+// Every Platform API request is aborted after PI_BACKEND_HORIZON_TIMEOUT_MS (20 s; see utils.ts). An aborted complete or
+// cancel may still have been applied by the platform, so its error says to read the payment before retrying.
+const COMPLETE_UNDECIDED_MESSAGE =
+  "The platform's answer to the completion was lost, late (a platform request is aborted after 20 s) or unreadable: the payment may have been completed. Check it with getPayment before calling completePayment again.";
+const CANCEL_UNDECIDED_MESSAGE =
+  "The platform's answer to the cancel was lost, late (a platform request is aborted after 20 s) or unreadable: the payment may have been cancelled. Check it with getPayment before calling cancelPayment again.";
+
+// A sent transaction for cancelPayment to check on Horizon: one this instance remembers, or one the caller stored.
+type SentCheck = {
+  txid: string;
+  maxTimeMs: number; // Infinity: no limit
+  network: NetworkPassphrase;
+  // What the Horizon record must be about: the transaction itself, or just its hash and network.
+  expected: { hash(): Buffer; networkPassphrase: string };
+  transaction?: StellarSdk.Transaction;
+  // With only a stored txid: the payment a failed record's envelope must be for.
+  payment?: PaymentDTO;
+  data: { paymentId: string; txid: string; maxTime?: number; envelopeXdr?: string };
+  onChain?: () => void;
+};
+
+// The cancel refusals the platform documents. Only these are its decision about the cancel; any other 4xx (an
+// authentication failure, a rate limit, a proxy's answer) says nothing about whether an earlier cancel was applied.
+const CANCEL_DECISION_CODES: ReadonlySet<string> = new Set([
+  "payment_not_found",
+  "forbidden",
+  "already_completed",
+  "cancelled_payment",
+  "payment_tx_present",
+]);
+
+// Whether a platform answer is the payment that was asked about (an empty object or another payment's data isn't).
+const isPaymentAnswer = (data: unknown, paymentId: string): data is PaymentDTO =>
+  typeof data === "object" && data !== null && (data as { identifier?: unknown }).identifier === paymentId;
+
+// The hash an error body names for the payment asked about; the one for another payment is no use.
+const namedTxid = (body: unknown, paymentId: string): string | undefined => {
+  const payment = (body as { payment?: PaymentDTO } | null)?.payment;
+  const txid = payment?.transaction?.txid;
+  return payment?.identifier === paymentId && typeof txid === "string" ? txid : undefined;
+};
+
+// The URL path of a payment. An id that could point at another endpoint ("../../v2/me") is no payment id.
+const paymentPath = (paymentId: unknown): string => {
+  if (typeof paymentId !== "string" || paymentId === "" || paymentId === "." || paymentId === "..") {
+    throw new PiPaymentError("payment_not_found");
+  }
+  try {
+    return `/payments/${encodeURIComponent(paymentId)}`;
+  } catch {
+    // An unpaired surrogate can't be encoded; it is no payment id either.
+    throw new PiPaymentError("payment_not_found");
+  }
+};
+
+// Rejects when a Horizon request hasn't answered in time. The request itself can't be aborted through the Stellar
+// SDK, so it is left to finish on its own; what matters is that the caller gets an answer.
+const withDeadline = <T>(promise: Promise<T>, ms: number): Promise<T> =>
+  new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("Horizon did not answer in time")), ms);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        clearTimeout(timer);
+        reject(error);
+      }
+    );
+  });
 
 export default class PiNetwork {
-  private api: AxiosInstance;
-  private myKeypair: StellarSdk.Keypair;
-  private currentPayment: PaymentDTO | null = null;
+  // ES private fields: unlike TypeScript's `private`, they stay out of util.inspect, JSON.stringify and Object.keys,
+  // so logging a PiNetwork can't leak the wallet seed or the API key.
+  #api: AxiosInstance;
+  #myKeypair: StellarSdk.Keypair;
 
   constructor(apiKey: string, walletPrivateSeed: string) {
     this.validateSeedFormat(walletPrivateSeed);
     this.validateApiKey(apiKey);
 
-    this.myKeypair = StellarSdk.Keypair.fromSecret(walletPrivateSeed);
-    this.api = createPlatformApiClient(apiKey);
+    this.#myKeypair = StellarSdk.Keypair.fromSecret(walletPrivateSeed);
+    this.#api = createPlatformApiClient(apiKey);
   }
 
   public createPayment = async (payment: PaymentArgs): Promise<string> => {
     try {
       this.validatePaymentData(payment);
 
-      const response = await this.api.post<PaymentDTO>(`/payments`, { payment });
-      this.currentPayment = response.data;
-
+      const response = await this.#api.post<PaymentDTO>(`/payments`, { payment });
+      if (typeof response.data?.identifier !== "string") throw new PiPaymentError("unknown_error");
       return response.data.identifier;
     } catch (err) {
       if (err instanceof PiPaymentError) {
         throw err;
       }
 
-      if (isAxiosError<PiPaymentApiCreateError>(err) && err.response?.data.error) {
+      if (isAxiosError<PiPaymentApiCreateError>(err) && typeof err.response?.data?.error === "string") {
         throw new PiPaymentError(err.response?.data.error, {
           messageOverride: err.response.data.error_message,
           data:
@@ -46,90 +279,371 @@ export default class PiNetwork {
     }
   };
 
-  public submitPayment = async (paymentId: string): Promise<string> => {
+  // Payments this instance has signed a transaction for, by payment id, and the calls that are still running.
+  // They stop the same payment from being paid twice by a retry or a second concurrent call. They live in memory only:
+  // they don't protect across restarts or several server processes.
+  // Entries are dropped GUARD_RETENTION_MS after the transaction's validity window, except those Horizon confirmed
+  // (see pruneExpired).
+  private sentTransactions = new Map<string, { txid: string; transaction: StellarSdk.Transaction; validUntilMs: number; validUntilMono: number; maxTimeMs: number; network: NetworkPassphrase; confirmed: boolean }>();
+  private cancelsInFlight = new Map<string, number>();
+  // cancelPayment calls still checking a payment's transaction (on Horizon) before asking the platform, per payment.
+  private cancelsChecking = new Map<string, number>();
+  // Payments whose cancel request ended without a platform decision (timeout, dropped connection, unreadable
+  // answer): the platform may still cancel them, so this instance doesn't pay them until a cancel is settled.
+  // payment -> clock tick at which its cancel was left undecided, and the monotonic time of that (for pruning).
+  private cancelsUnsettled = new Map<string, { tick: number; atMono: number }>();
+  private lastPruneMono = -Infinity;
+  private cancelClock = 0;
+  private cancelDecisions = new Map<string, number>(); // platform decisions seen per payment (orders overlapping cancels)
+  private submissionsInFlight = new Map<string, Promise<string>>();
+
+  // The error data for a transaction this instance sent: its hash, its maxTime (Unix seconds) so a caller can wait
+  // out the validity window, even after a restart, before deciding it never landed, and its signed envelope, which
+  // resubmitPayment can send again after a restart (same sequence number: it lands at most once).
+  private sentData = (
+    paymentId: string,
+    sent: { txid: string; maxTimeMs: number; transaction?: StellarSdk.Transaction } | undefined
+  ): { paymentId: string; txid: string; maxTime?: number; envelopeXdr?: string } | undefined => {
+    if (sent === undefined) return undefined;
+    let envelopeXdr: string | undefined;
     try {
-      if (!this.currentPayment || this.currentPayment.identifier != paymentId) {
-        this.currentPayment = await this.getPayment(paymentId);
-        const txid = this.currentPayment.transaction?.txid;
+      envelopeXdr = sent.transaction?.toXDR();
+    } catch {
+      envelopeXdr = undefined; // the hash and maxTime still go along
+    }
+    return {
+      paymentId,
+      txid: sent.txid,
+      ...(Number.isFinite(sent.maxTimeMs) && sent.maxTimeMs > 0 ? { maxTime: sent.maxTimeMs / 1000 } : undefined),
+      ...(typeof envelopeXdr === "string" && envelopeXdr !== "" ? { envelopeXdr } : undefined),
+    };
+  };
 
-        if (txid) {
-          throw new PiPaymentError("payment_already_has_linked_txid", { data: { paymentId, txid } });
-        }
+  // Forgets sent transactions and undecided cancels GUARD_RETENTION_MS after the transaction's validity window, by
+  // both clocks, unless a call for the payment is running. At most once per PRUNE_INTERVAL_MS.
+  // A transaction Horizon confirmed is never forgotten: the payment is paid, and only completePayment (or a cancel the
+  // platform confirms) may lift its guard. Forgetting it would let cancelPayment cancel a paid payment unchecked and
+  // submitPayment pay it again.
+  private pruneExpired = (): void => {
+    const mono = performance.now();
+    if (mono - this.lastPruneMono < PRUNE_INTERVAL_MS) return;
+    this.lastPruneMono = mono;
+    const wall = Date.now();
+    const busy = (paymentId: string) =>
+      this.submissionsInFlight.has(paymentId) || this.cancelsInFlight.has(paymentId) || this.cancelsChecking.has(paymentId);
+    for (const [paymentId, sent] of this.sentTransactions) {
+      if (busy(paymentId) || sent.confirmed) continue;
+      // An unbounded window (Infinity) is never over.
+      if (wall >= sent.validUntilMs + GUARD_RETENTION_MS && mono >= sent.validUntilMono + GUARD_RETENTION_MS) {
+        this.sentTransactions.delete(paymentId);
       }
+    }
+    for (const [paymentId, mark] of this.cancelsUnsettled) {
+      if (!busy(paymentId) && mono >= mark.atMono + GUARD_RETENTION_MS) this.cancelsUnsettled.delete(paymentId);
+    }
+  };
 
-      const {
-        amount,
-        identifier: paymentIdentifier,
-        from_address: fromAddress,
-        to_address: toAddress,
-      } = this.currentPayment;
+  public submitPayment = (paymentId: string): Promise<string> => this.runSubmission(paymentId, this.submitPaymentOnce);
 
-      const piHorizon = this.getHorizonClient(this.currentPayment.network);
+  // Sends again the signed envelope an error gave (PiPaymentError.envelopeXdr), e.g. after a restart, when this
+  // instance no longer remembers the transaction. Nothing new is signed: the envelope must be a transaction this
+  // wallet signed for this payment (amount, destination, memo = payment id, network), and its sequence number lets
+  // it land at most once, however often it is sent. Resolves with its txid when Horizon confirms it is on chain
+  // (also when an earlier submission already landed it).
+  public resubmitPayment = (paymentId: string, envelopeXdr: string): Promise<string> =>
+    this.runSubmission(paymentId, (id) => this.resubmitPaymentOnce(id, envelopeXdr));
+
+  // A concurrent call for the same payment shares the running call's outcome instead of sending a second transaction.
+  private runSubmission = (paymentId: string, once: (paymentId: string) => Promise<string>): Promise<string> => {
+    // The id is checked before it keys anything: it must be a plain string (not a String object) a path can carry.
+    try {
+      paymentPath(paymentId);
+    } catch (err) {
+      return Promise.reject(err);
+    }
+    const running = this.submissionsInFlight.get(paymentId);
+    if (running) return running;
+    this.pruneExpired();
+    const call = once(paymentId).finally(() => {
+      this.submissionsInFlight.delete(paymentId);
+    });
+    this.submissionsInFlight.set(paymentId, call);
+    return call;
+  };
+
+  // Reads the payment and refuses to pay one that is closed, linked to a transaction, being cancelled, or answered
+  // in a shape that can't be trusted.
+  private openPayment = async (paymentId: string): Promise<PaymentDTO> => {
+    // A cancel is being asked of the platform: paying now could pay a payment that is being cancelled.
+    if ((this.cancelsInFlight.get(paymentId) ?? 0) > 0) throw new PiPaymentError("cancelled_payment", { data: { paymentId } });
+    // Always read the payment again: what it was when it was created, or when it was last read, may have changed
+    // (cancelled, completed, linked to a transaction).
+    const payment = await withDeadline(this.getPayment(paymentId), config.PI_BACKEND_HORIZON_TIMEOUT_MS);
+    // The platform must have answered for the payment that was asked for: its identifier goes on chain as the memo.
+    if (payment.identifier !== paymentId) throw new PiPaymentError("unknown_error");
+    // The platform reports "no transaction yet" as null and the state as a status object. An answer without them
+    // can't be trusted to say that the payment is open. A linked transaction is reported first: its txid is what
+    // the caller needs, whatever else is wrong with the answer.
+    const linkedTxid = payment.transaction?.txid;
+    if (typeof linkedTxid === "string" && linkedTxid !== "") {
+      throw new PiPaymentError("payment_already_has_linked_txid", { data: { paymentId, txid: linkedTxid } });
+    }
+    if (payment.transaction === undefined || paymentState(payment) === undefined) {
+      throw new PiPaymentError("unknown_error");
+    }
+    // Money must not go out for a payment the platform has closed.
+    const { status } = payment;
+    if (status.cancelled || status.user_cancelled) {
+      throw new PiPaymentError("cancelled_payment", { data: { paymentId } });
+    }
+    if (status.developer_completed) throw new PiPaymentError("already_completed", { data: { paymentId } });
+    // An earlier cancel request got no decision: it may still be applied. Call cancelPayment again to settle it.
+    if (this.cancelsUnsettled.has(paymentId)) throw new PiPaymentError("unknown_error", { data: { paymentId } });
+    return payment;
+  };
+
+  private submitPaymentOnce = async (paymentId: string): Promise<string> => {
+    let transaction: StellarSdk.Transaction;
+    let payment: PaymentDTO;
+    let piHorizon: StellarSdk.Horizon.Server;
+    try {
+      const earlier = this.sentTransactions.get(paymentId);
+      if (earlier !== undefined) {
+        throw new PiPaymentError("payment_already_has_linked_txid", { data: this.sentData(paymentId, earlier) });
+      }
+      payment = await this.openPayment(paymentId);
+      const { amount, identifier: paymentIdentifier, from_address: fromAddress, to_address: toAddress } = payment;
+      piHorizon = this.getHorizonClient(payment.network);
       const transactionData: TransactionData = {
         amount,
         paymentIdentifier,
         fromAddress,
         toAddress,
       };
+      transaction = await this.buildA2UTransaction(piHorizon, transactionData, payment.network);
+    } catch (err) {
+      if (err instanceof PiPaymentError) throw err;
+      // Nothing was signed.
+      throw new PiPaymentError("unknown_error");
+    }
+    return this.sendSigned(paymentId, transaction, payment.network, piHorizon, false);
+  };
 
-      const transaction = await this.buildA2UTransaction(piHorizon, transactionData, this.currentPayment.network);
-      const response = await piHorizon.submitTransaction(transaction);
+  private resubmitPaymentOnce = async (paymentId: string, envelopeXdr: unknown): Promise<string> => {
+    let transaction: StellarSdk.Transaction;
+    let payment: PaymentDTO;
+    try {
+      payment = await this.openPayment(paymentId);
+      if (payment.from_address !== this.#myKeypair.publicKey()) throw new PiPaymentError("private_seed_mismatch");
+      transaction = this.signedEnvelopeFor(payment, envelopeXdr);
+      const txid = transaction.hash().toString("hex");
+      // This instance sent another transaction for the payment: it may still land, so this one must not be sent.
+      const earlier = this.sentTransactions.get(paymentId);
+      if (earlier !== undefined && earlier.txid !== txid) {
+        throw new PiPaymentError("payment_already_has_linked_txid", { data: this.sentData(paymentId, earlier) });
+      }
+      // A transaction whose window has passed can't be included any more: sending it again is pointless. (A clock
+      // ahead of the network's only refuses earlier; one behind gets Horizon's tx_too_late.)
+      const maxTimeMs = Number(transaction.timeBounds?.maxTime) * 1000;
+      if (Number.isFinite(maxTimeMs) && maxTimeMs > 0 && Date.now() >= maxTimeMs) {
+        throw new PiPaymentError("envelope_expired", { data: this.sentData(paymentId, { txid, maxTimeMs, transaction }) });
+      }
+    } catch (err) {
+      if (err instanceof PiPaymentError) throw err;
+      throw new PiPaymentError("unknown_error");
+    }
+    return this.sendSigned(paymentId, transaction, payment.network, this.getHorizonClient(payment.network), true);
+  };
 
-      if (!response.successful) {
-        if (isSubmitTransactionErrorResponse(response)) {
-          const resultCode =
-            response.extras?.result_codes?.operations?.[0] ||
-            response.extras?.result_codes?.transaction ||
-            "unknown_error";
+  // The transaction in a signed envelope, if it is one this wallet signed for this payment: a single native payment
+  // of the payment's amount to its destination, with the payment id as the memo, signed for the payment's network.
+  private signedEnvelopeFor = (payment: PaymentDTO, envelopeXdr: unknown): StellarSdk.Transaction => {
+    const mismatch = () => new PiPaymentError("envelope_mismatch", { data: { paymentId: payment.identifier } });
+    if (typeof envelopeXdr !== "string" || envelopeXdr === "") throw mismatch();
+    try {
+      const parsed = StellarSdk.TransactionBuilder.fromXDR(envelopeXdr, payment.network);
+      // A fee-bump isn't what this SDK signs.
+      if ("innerTransaction" in parsed) throw new Error("fee-bump");
+      const transaction = parsed as StellarSdk.Transaction;
+      const me = this.#myKeypair;
+      // The hash covers the network passphrase: a signature for another network doesn't verify.
+      const hash = transaction.hash();
+      const signed = transaction.signatures.some(
+        (signature) => signature.hint().equals(me.signatureHint()) && me.verify(hash, signature.signature())
+      );
+      const raw = transaction.tx as StellarSdk.xdr.Transaction;
+      const operations = raw.operations();
+      const expectedOperation = StellarSdk.Operation.payment({
+        destination: payment.to_address,
+        asset: StellarSdk.Asset.native(),
+        amount: payment.amount.toString(),
+      });
+      const ok =
+        transaction.toEnvelope().switch().name === "envelopeTypeTx" &&
+        transaction.source === me.publicKey() &&
+        signed &&
+        operations.length === 1 &&
+        operations[0].toXDR("base64") === expectedOperation.toXDR("base64") &&
+        raw.memo().toXDR("base64") === StellarSdk.Memo.text(payment.identifier).toXDRObject().toXDR("base64");
+      if (!ok) throw new Error("not this payment's");
+      return transaction;
+    } catch {
+      throw mismatch();
+    }
+  };
 
-          throw new PiPaymentError(resultCode);
-        }
+  // Sends a transaction this instance signed (or a resubmitted envelope it signed earlier) and reads Horizon's
+  // answer. The double-pay guard is set before the request goes out.
+  private sendSigned = async (
+    paymentId: string,
+    transaction: StellarSdk.Transaction,
+    network: NetworkPassphrase,
+    piHorizon: StellarSdk.Horizon.Server,
+    resubmit: boolean
+  ): Promise<string> => {
+    const submittedTxid = transaction.hash().toString("hex");
+    // The transaction can be included until its validity window has ended. The window is 180 s from the moment
+    // the time bounds were fetched, which is before this point, so counting 180 s of this machine's clock from here
+    // ends no earlier than the real window, whatever the difference between this machine's clock and Horizon's. The
+    // later of that and the transaction's own maxTime is used, in case this clock is behind. (For a resubmitted
+    // envelope this is longer than its window: the guard errs on the side of staying.)
+    const maxTimeMs = Number(transaction.timeBounds?.maxTime) * 1000;
+    const localEndMs = Date.now() + config.PI_BACKEND_HORIZON_DEFAULT_TIMEBOUNDS * 1000;
+    const validUntilMs = Math.max(localEndMs, Number.isFinite(maxTimeMs) ? maxTimeMs : 0) + INCLUSION_GRACE_MS;
+    // The same window on the monotonic clock: a step of the wall clock (e.g. a time sync) can't end it early.
+    const unbounded = !(Number.isFinite(maxTimeMs) && maxTimeMs > 0); // maxTime 0 means no limit at all
+    const submittedMaxTimeMs = unbounded ? Infinity : maxTimeMs;
+    const validUntilMono = unbounded ? Infinity : performance.now() + (localEndMs - Date.now()) + INCLUSION_GRACE_MS;
+    // A resubmission of the transaction this instance already holds keeps what is known about it.
+    const earlier = this.sentTransactions.get(paymentId);
+    const same = earlier !== undefined && earlier.txid === submittedTxid;
+    this.sentTransactions.set(paymentId, {
+      txid: submittedTxid,
+      transaction,
+      validUntilMs: Math.max(unbounded ? Infinity : validUntilMs, same ? earlier.validUntilMs : -Infinity),
+      validUntilMono: Math.max(validUntilMono, same ? earlier.validUntilMono : -Infinity),
+      maxTimeMs: submittedMaxTimeMs,
+      network,
+      confirmed: same ? earlier.confirmed : false,
+    });
+    const held = this.sentData(paymentId, { txid: submittedTxid, maxTimeMs: submittedMaxTimeMs, transaction });
+    try {
+      const response = await withDeadline(
+        piHorizon.submitTransaction(transaction),
+        config.PI_BACKEND_HORIZON_SUBMIT_TIMEOUT_MS
+      );
+
+      // An included transaction always comes back with the ledger that closed it.
+      if (
+        response?.successful === true &&
+        response.hash === submittedTxid &&
+        Number.isInteger(response.ledger) &&
+        response.ledger > 0 &&
+        xdrAgrees(response as { envelope_xdr?: unknown; result_xdr?: unknown }, transaction, true)
+      ) {
+        // Horizon confirmed the inclusion: the payment is paid, and a later lookup that can't find it (a lagging
+        // replica) must never lead to cancelling it.
+        const entry = this.sentTransactions.get(paymentId);
+        if (entry) entry.confirmed = true;
+        return submittedTxid;
       }
 
-      // @ts-expect-error StellarSdk.Horizon.HorizonApi.TransactionResponse.id is misstyped
-      const txid = response.id as string | undefined;
-      if (!txid) {
-        throw new PiPaymentError("unknown_error");
-      }
-
-      return txid;
+      // Any other answer to a fulfilled request is an unknown outcome: only a rejected request (below) is definite.
     } catch (err) {
       if (err instanceof PiPaymentError) {
         throw err;
       }
-
-      throw new PiPaymentError("unknown_error");
-    } finally {
-      this.currentPayment = null;
+      // The Stellar SDK rejects when Horizon answers with an error status. A rejection that carries result codes
+      // is definite: the transaction made no payment (Horizon refused it, or it was included in a ledger and failed,
+      // which charges the fee and uses the sequence number but moves nothing), so report the code instead of an
+      // unknown outcome.
+      // The rejection must also be about this transaction: its envelope and result must be present and agree.
+      const resultCode = rejectionResultCode(err);
+      const extras = (err as { response?: { data?: { extras?: { envelope_xdr?: unknown; result_xdr?: unknown } } } })
+        ?.response?.data?.extras;
+      if (resultCode) {
+        const txCode = (err as { response?: { data?: { extras?: { result_codes?: { transaction?: unknown } } } } })
+          ?.response?.data?.extras?.result_codes?.transaction;
+        const operations = (
+          err as { response?: { data?: { extras?: { result_codes?: { operations?: unknown } } } } }
+        )?.response?.data?.extras?.result_codes?.operations;
+        const firstOperationCode = Array.isArray(operations)
+          ? operations.find((code: unknown) => typeof code === "string" && code !== "")
+          : undefined;
+        // Without the envelope and the result, nothing shows that the rejection is about the transaction that was
+        // sent, nor that its result codes are the ones Horizon decoded: the outcome stays unknown and the guard stays.
+        if (
+          typeof txCode !== "string" ||
+          typeof extras?.envelope_xdr !== "string" ||
+          typeof extras?.result_xdr !== "string" ||
+          !xdrAgrees(extras, transaction, false, txCode, firstOperationCode)
+        ) {
+          throw new PiPaymentError("unknown_error", { data: held });
+        }
+        // A resubmission's rejection says only that this copy wasn't included: an earlier copy of the same envelope
+        // may have landed (tx_bad_seq is what a landed one gets before Horizon has it). The guard stays.
+        if (resubmit) throw new PiPaymentError(resultCode as PiPaymentErrorCode, { data: held });
+        // Rejected: the transaction made no payment (refused, or included and failed), so the payment may be
+        // submitted again with a new transaction.
+        this.sentTransactions.delete(paymentId);
+        throw new PiPaymentError(resultCode as PiPaymentErrorCode, { data: { paymentId, txid: submittedTxid } });
+      }
     }
+
+    // Horizon may already have accepted the transaction. Its signed hash lets the caller look it up, its maxTime
+    // says when it can no longer be included, and its envelope can be resubmitted.
+    throw new PiPaymentError("unknown_error", { data: held });
   };
 
   public completePayment = async (paymentId: string, txid: string): Promise<PaymentDTO> => {
+    // The hash the caller supplied goes on errors where the completion may have gone through.
+    // Any unknown outcome after the request was sent says that the completion may have been applied.
+    const known = { messageOverride: COMPLETE_UNDECIDED_MESSAGE, data: typeof txid === "string" ? { paymentId, txid } : undefined };
     try {
-      const response = await this.api.post<PaymentDTO>(`/payments/${paymentId}/complete`, { txid });
+      const response = await this.#api.post<PaymentDTO>(`${paymentPath(paymentId)}/complete`, { txid });
+      if (!isPaymentAnswer(response.data, paymentId)) throw new PiPaymentError("unknown_error", known);
+      const state = paymentState(response.data);
+      // A payment can't be completed without a transaction.
+      if (state === undefined || (state.completed && state.txid === null)) throw new PiPaymentError("unknown_error", known);
+      // The answer must be about the transaction that was asked to be completed.
+      if (state.txid !== null && state.txid.toLowerCase() !== String(txid).toLowerCase()) {
+        throw new PiPaymentError("unknown_error", known);
+      }
+      // The guard is lifted only when the platform confirms the payment is completed with the transaction that was
+      // sent for it.
+      if (state.completed && state.verified && state.txVerified === true && state.txid?.toLowerCase() === this.sentTransactions.get(paymentId)?.txid.toLowerCase()) {
+        this.sentTransactions.delete(paymentId);
+      }
+      if (state.completed) this.cancelDecided(paymentId, true); // a completed payment can't be cancelled
       return response.data;
     } catch (err) {
-      if (isAxiosError<PiPaymentApiCompleteError>(err) && err.response?.data) {
+      if (err instanceof PiPaymentError) throw err;
+      if (isAxiosError<PiPaymentApiCompleteError>(err) && typeof err.response?.data?.error === "string") {
         throw new PiPaymentError(err.response.data.error, {
           messageOverride: err.response.data.error_message,
-          data:
-            err.response.data.error === "verification_failed"
+          data: {
+            ...known?.data,
+            ...(err.response.data.error === "verification_failed"
               ? { verificationError: err.response.data.verification_error }
-              : undefined,
+              : undefined),
+          },
         });
       }
-      throw new PiPaymentError("unknown_error");
-    } finally {
-      this.currentPayment = null;
+      throw new PiPaymentError("unknown_error", known);
     }
   };
 
   public getPayment = async (paymentId: string): Promise<PaymentDTO> => {
     try {
-      const response = await this.api.get<PaymentDTO>(`/payments/${paymentId}`);
+      const response = await this.#api.get<PaymentDTO>(paymentPath(paymentId));
+      if (!isPaymentAnswer(response.data, paymentId)) throw new PiPaymentError("unknown_error");
       return response.data;
     } catch (err) {
-      if (isAxiosError<{ error: "payment_not_found"; error_message: string }>(err) && err.response?.data.error) {
+      if (err instanceof PiPaymentError) throw err;
+      if (
+        isAxiosError<{ error: "payment_not_found"; error_message: string }>(err) &&
+        typeof err.response?.data?.error === "string"
+      ) {
         throw new PiPaymentError(err.response.data.error, {
           messageOverride: err.response.data.error_message,
         });
@@ -138,35 +652,318 @@ export default class PiNetwork {
     }
   };
 
-  public cancelPayment = async (paymentId: string): Promise<PaymentDTO> => {
+  // The platform decided about a payment's cancel. A terminal state (cancelled or completed) also stops cancels that
+  // are still in flight from being marked unsettled: whatever they did, the payment is closed.
+  // A decision that isn't terminal (a refusal, a valid answer for an open payment) settles only a cancel that was left
+  // undecided before that decision's own request was sent: an overlapping one may still be applied.
+  private cancelDecided = (paymentId: string, terminal: boolean, askedAt?: number): void => {
+    const markedAt = this.cancelsUnsettled.get(paymentId)?.tick;
+    if (markedAt !== undefined && (terminal || (askedAt !== undefined && askedAt > markedAt))) {
+      this.cancelsUnsettled.delete(paymentId);
+    }
+    if (terminal && this.cancelsInFlight.has(paymentId)) {
+      this.cancelDecisions.set(paymentId, (this.cancelDecisions.get(paymentId) ?? 0) + 1);
+    }
+  };
+
+  // A transaction the caller stored from an earlier payment error, read for cancelPayment: the txid and maxTime, or
+  // the signed envelope (checked as resubmitPayment checks it). Undefined when the platform links a transaction to the
+  // payment: the platform then decides about the cancel, as without a stored transaction.
+  private storedTransactionCheck = async (paymentId: string, stored: unknown): Promise<SentCheck | undefined> => {
+    const invalid = () => new PiPaymentError("invalid_sent_transaction", { data: { paymentId } });
+    if (typeof stored !== "object" || stored === null || Array.isArray(stored)) throw invalid();
+    const { txid, maxTime, envelopeXdr } = stored as { txid?: unknown; maxTime?: unknown; envelopeXdr?: unknown };
+    const txidOk = (value: unknown): value is string => typeof value === "string" && /^[0-9a-fA-F]{64}$/.test(value);
+    const maxTimeOk = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value) && value > 0;
+    if (envelopeXdr === undefined) {
+      if (!txidOk(txid) || !maxTimeOk(maxTime)) throw invalid();
+    } else if ((txid !== undefined && !txidOk(txid)) || (maxTime !== undefined && !maxTimeOk(maxTime))) {
+      throw invalid();
+    }
+    const payment = await this.getPayment(paymentId);
+    const linkedTxid = payment.transaction?.txid;
+    if (typeof linkedTxid === "string" && linkedTxid !== "") return undefined;
+    // The network says where to look the transaction up: an answer that doesn't say which can't be acted on.
+    if (paymentState(payment) === undefined || (payment.network !== "Pi Network" && payment.network !== "Pi Testnet")) {
+      throw new PiPaymentError("unknown_error", { data: { paymentId } });
+    }
+    const network = payment.network;
+    if (envelopeXdr === undefined) {
+      const hash = (txid as string).toLowerCase();
+      return {
+        txid: hash,
+        maxTimeMs: (maxTime as number) * 1000,
+        network,
+        expected: { hash: () => Buffer.from(hash, "hex"), networkPassphrase: network },
+        payment,
+        data: { paymentId, txid: hash, maxTime: maxTime as number },
+      };
+    }
+    const transaction = this.signedEnvelopeFor(payment, envelopeXdr);
+    const hash = transaction.hash().toString("hex");
+    const envelopeMaxTimeMs = Number(transaction.timeBounds?.maxTime) * 1000;
+    const maxTimeMs = Number.isFinite(envelopeMaxTimeMs) && envelopeMaxTimeMs > 0 ? envelopeMaxTimeMs : Infinity; // 0: no limit
+    // A txid or maxTime given with the envelope must be the envelope's.
+    if ((txid !== undefined && (txid as string).toLowerCase() !== hash) || (maxTime !== undefined && (maxTime as number) * 1000 !== maxTimeMs)) {
+      throw invalid();
+    }
+    return {
+      txid: hash,
+      maxTimeMs,
+      network,
+      expected: transaction,
+      transaction,
+      data: this.sentData(paymentId, { txid: hash, maxTimeMs, transaction }) ?? { paymentId, txid: hash },
+    };
+  };
+
+  // Asks Horizon about a sent transaction whose validity window has ended. Returns when it is not on chain (a failed
+  // record, or not found once Horizon's latest ledger closed after its window and a second lookup still finds
+  // nothing); throws payment_tx_present when it is, or may still be, and unknown_error for any answer that can't be
+  // trusted.
+  private checkSentOnHorizon = async (check: SentCheck): Promise<void> => {
+    const horizon = this.getHorizonClient(check.network);
+    const unknown = () => new PiPaymentError("unknown_error", { data: check.data });
+    const present = () => new PiPaymentError("payment_tx_present", { data: check.data });
+    // What Horizon says about the sent transaction: its record (successful or failed), or not found. Any other
+    // answer, or a record that isn't this transaction's or contradicts itself, is unknown.
+    const lookUp = async (): Promise<"successful" | "failed" | "not_found"> => {
+      let found: unknown;
+      try {
+        found = await withDeadline(
+          horizon.transactions().transaction(check.txid).call(),
+          config.PI_BACKEND_HORIZON_TIMEOUT_MS
+        );
+      } catch (err) {
+        // Horizon's own 404 (a problem document), not a gateway's or a proxy's.
+        const body = (err as { response?: { status?: unknown; title?: unknown } } | null)?.response;
+        if (err instanceof StellarSdk.NotFoundError && body?.status === 404 && typeof body.title === "string") {
+          return "not_found";
+        }
+        throw unknown();
+      }
+      try {
+        const record = found as {
+          hash?: unknown;
+          inner_transaction?: { hash?: unknown };
+          fee_bump_transaction?: unknown;
+          successful?: unknown;
+          envelope_xdr?: unknown;
+          result_xdr?: unknown;
+        };
+        // A fee-bump around the sent transaction is found under the sent (inner) hash, and records its own.
+        const hash =
+          record.hash === check.txid
+            ? record.hash
+            : record.fee_bump_transaction !== undefined
+              ? record.inner_transaction?.hash
+              : undefined;
+        if (hash !== check.txid || typeof record.successful !== "boolean") throw new Error("not this record");
+        // The record's XDR must be the sent transaction's, and agree with its own flag.
+        if (!xdrAgrees(record, check.expected, record.successful)) throw new Error("XDR disagrees");
+        // A record that says "failed" authorizes a cancel, so it must be a complete one.
+        if (!record.successful && (typeof record.result_xdr !== "string" || typeof record.envelope_xdr !== "string")) {
+          throw new Error("incomplete record");
+        }
+        // Only a txid was stored: the failed transaction must still be this wallet's for this payment.
+        if (!record.successful && check.payment !== undefined) {
+          const envelope = StellarSdk.TransactionBuilder.fromXDR(record.envelope_xdr as string, check.network);
+          const inner = "innerTransaction" in envelope ? envelope.innerTransaction : envelope;
+          this.signedEnvelopeFor(check.payment, inner.toXDR());
+        }
+        return record.successful ? "successful" : "failed";
+      } catch {
+        throw unknown();
+      }
+    };
+    let outcome = await lookUp();
+    if (outcome === "not_found") {
+      // Not found is only conclusive once Horizon has ingested ledgers closed after the transaction's window
+      // (a replica that lags behind may not have the ledger yet), and the transaction is still not there after.
+      let closedAtMs: number;
+      try {
+        const latest = await withDeadline(
+          horizon.ledgers().order("desc").limit(1).call(),
+          config.PI_BACKEND_HORIZON_TIMEOUT_MS
+        );
+        closedAtMs = Date.parse(String((latest.records[0] as { closed_at?: unknown } | undefined)?.closed_at));
+      } catch {
+        throw unknown();
+      }
+      if (!Number.isFinite(closedAtMs) || closedAtMs < check.maxTimeMs) throw present();
+      outcome = await lookUp();
+    }
+    if (outcome === "successful") {
+      check.onChain?.();
+      throw present();
+    }
+  };
+
+  // Cancels the payment on the platform. A transaction sent for it that may land, or that landed, must not be
+  // cancelled under: one this instance remembers is checked, and so is one the caller stored from an earlier error
+  // (`sentTransaction`: the error's txid and maxTime, or its envelopeXdr), e.g. after a restart.
+  public cancelPayment = async (paymentId: string, sentTransaction?: SentTransaction): Promise<PaymentDTO> => {
+    // The hash held when the call started: another call may clear the guard meanwhile, and it is what the caller
+    // needs to settle an unknown outcome.
+    this.pruneExpired();
+    const heldEntry = this.sentTransactions.get(paymentId);
+    const heldTxid = heldEntry?.txid;
+    const heldData = this.sentData(paymentId, heldEntry);
+    let asked = false; // the cancel request was sent to the platform
+    let decisionsAtAsk = 0;
+    let askedAt = 0;
+    let checking = false;
     try {
-      const response = await this.api.post<PaymentDTO>(`/payments/${paymentId}/cancel`);
-      return response.data;
-    } catch (err) {
-      if (isAxiosError<PiPaymentApiCancelError>(err) && err.response?.data) {
-        throw new PiPaymentError(err.response.data.error, {
-          messageOverride: err.response.data.error_message,
-          data:
-            err.response.data.error === "forbidden" ||
-            err.response.data.error === "already_completed" ||
-            err.response.data.error === "cancelled_payment"
-              ? { payment: err.response.data.payment }
-              : undefined,
+      const path = paymentPath(paymentId);
+      // While this call runs, the payment's memory isn't pruned.
+      this.cancelsChecking.set(paymentId, (this.cancelsChecking.get(paymentId) ?? 0) + 1);
+      checking = true;
+      // A transaction that may still be included must not be cancelled under: while a call is sending it, or its
+      // validity window hasn't ended, the platform would be told "cancelled" for a payment that may be paid.
+      const sent = this.sentTransactions.get(paymentId);
+      if (
+        this.submissionsInFlight.has(paymentId) ||
+        (sent !== undefined &&
+          (sent.confirmed || Date.now() < sent.validUntilMs || performance.now() < sent.validUntilMono))
+      ) {
+        throw new PiPaymentError("payment_tx_present", { data: this.sentData(paymentId, sent) ?? { paymentId } });
+      }
+      // A transaction the caller stored, which this instance may not know (a restart, another process, pruning).
+      const stored = sentTransaction === undefined ? undefined : await this.storedTransactionCheck(paymentId, sentTransaction);
+      // It may still be included until its maxTime (by this clock, plus the grace for a ledger closing late).
+      if (stored !== undefined && !(Date.now() >= stored.maxTimeMs + INCLUSION_GRACE_MS)) {
+        throw new PiPaymentError("payment_tx_present", { data: stored.data });
+      }
+      // The windows have ended, but a transaction may have been included: ask Horizon before cancelling. A
+      // transaction that is on chain and successful means the payment was made, so it is completed, not cancelled.
+      if (sent !== undefined) {
+        await this.checkSentOnHorizon({
+          txid: sent.txid,
+          maxTimeMs: sent.maxTimeMs,
+          network: sent.network,
+          expected: sent.transaction,
+          data: this.sentData(paymentId, sent) ?? { paymentId, txid: sent.txid },
+          // A later lookup that can't find it (a lagging replica) must not allow a cancel.
+          onChain: () => (sent.confirmed = true),
         });
       }
-      throw new PiPaymentError("unknown_error");
+      if (stored !== undefined && stored.txid !== sent?.txid) {
+        const { transaction } = stored;
+        await this.checkSentOnHorizon({
+          ...stored,
+          // This instance now guards the payment as if it had sent the transaction and Horizon had confirmed it.
+          onChain: () => {
+            if (transaction === undefined || this.sentTransactions.has(paymentId)) return;
+            const endMs = stored.maxTimeMs + INCLUSION_GRACE_MS;
+            this.sentTransactions.set(paymentId, {
+              txid: stored.txid,
+              transaction,
+              validUntilMs: endMs,
+              validUntilMono: performance.now() + Math.max(0, endMs - Date.now()),
+              maxTimeMs: stored.maxTimeMs,
+              network: stored.network,
+              confirmed: true,
+            });
+          },
+        });
+      }
+      // A concurrent cancel may have found the transaction on chain meanwhile, or a submission for the payment may
+      // have started, or sent a transaction, while this call was checking.
+      const latest = this.sentTransactions.get(paymentId);
+      if (sent?.confirmed || this.submissionsInFlight.has(paymentId) || (latest !== undefined && (latest !== sent || latest.confirmed))) {
+        throw new PiPaymentError("payment_tx_present", { data: this.sentData(paymentId, latest ?? sent) ?? { paymentId } });
+      }
+      // While the platform is asked, a submitPayment for this payment is refused.
+      this.cancelsInFlight.set(paymentId, (this.cancelsInFlight.get(paymentId) ?? 0) + 1);
+      try {
+        asked = true;
+        decisionsAtAsk = this.cancelDecisions.get(paymentId) ?? 0;
+        askedAt = ++this.cancelClock;
+        const response = await this.#api.post<PaymentDTO>(`${path}/cancel`);
+        // An answer that can't be trusted: the hash this instance holds goes along, to settle the payment.
+        const sentHeld = { messageOverride: CANCEL_UNDECIDED_MESSAGE, data: this.sentData(paymentId, sent) };
+        if (!isPaymentAnswer(response.data, paymentId)) throw new PiPaymentError("unknown_error", sentHeld);
+        const state = paymentState(response.data);
+        if (state === undefined) throw new PiPaymentError("unknown_error", sentHeld);
+        this.cancelDecided(paymentId, state.cancelled || state.completed, askedAt);
+        // The guard is lifted only when the platform confirms the payment is cancelled.
+        if (state.cancelled) this.sentTransactions.delete(paymentId);
+        return response.data;
+      } finally {
+        const left = (this.cancelsInFlight.get(paymentId) ?? 1) - 1;
+        if (left > 0) this.cancelsInFlight.set(paymentId, left);
+        else this.cancelsInFlight.delete(paymentId);
+      }
+    } catch (err) {
+      // A 4xx answer with one of the platform's cancel refusals is a decision (the cancel was refused); a 5xx may
+      // have been applied, and any other 4xx (401, 429, a proxy's 403) isn't the platform's answer about the cancel.
+      const decided =
+        isAxiosError<PiPaymentApiCancelError>(err) &&
+        typeof err.response?.data?.error === "string" &&
+        CANCEL_DECISION_CODES.has(err.response.data.error) &&
+        (err.response.status ?? 0) >= 400 &&
+        (err.response.status ?? 0) < 500;
+      if (decided) {
+        const code = (err.response?.data as { error?: string }).error;
+        this.cancelDecided(paymentId, code === "already_completed" || code === "cancelled_payment", askedAt);
+      }
+      // Not marked if another cancel for the payment got a decision since this one was sent.
+      else if (asked && (this.cancelDecisions.get(paymentId) ?? 0) === decisionsAtAsk && !(err instanceof PiPaymentError && err.code !== "unknown_error")) {
+        this.cancelsUnsettled.set(paymentId, { tick: ++this.cancelClock, atMono: performance.now() });
+      }
+      if (err instanceof PiPaymentError) throw err;
+      if (isAxiosError<PiPaymentApiCancelError>(err) && typeof err.response?.data?.error === "string") {
+        throw new PiPaymentError(err.response.data.error, {
+          messageOverride: err.response.data.error_message,
+          // The hash this instance holds for the payment goes along, to settle it.
+          data: {
+            paymentId,
+            // The hash held when the call started (with its maxTime), else the one the platform names on the payment.
+            ...heldData,
+            txid: heldTxid ?? namedTxid(err.response.data, paymentId),
+            ...(err.response.data.error === "forbidden" ||
+            err.response.data.error === "already_completed" ||
+            err.response.data.error === "cancelled_payment"
+              ? // Only the payment asked about: another payment's data (and hash) is no use here.
+                isPaymentAnswer(err.response.data.payment, paymentId)
+                ? { payment: err.response.data.payment }
+                : undefined
+              : undefined),
+          },
+        });
+      }
+      // The hash this instance holds for the payment is what the caller needs to settle an unknown outcome. Once the
+      // request was sent, the message says that the cancel may have been applied.
+      throw new PiPaymentError("unknown_error", { messageOverride: asked ? CANCEL_UNDECIDED_MESSAGE : undefined, data: heldData });
     } finally {
-      this.currentPayment = null;
+      if (checking) {
+        const left = (this.cancelsChecking.get(paymentId) ?? 1) - 1;
+        if (left > 0) this.cancelsChecking.set(paymentId, left);
+        else this.cancelsChecking.delete(paymentId);
+      }
+      // Nothing is in flight any more: the counter that ordered overlapping cancels isn't needed.
+      if (!this.cancelsInFlight.has(paymentId)) this.cancelDecisions.delete(paymentId);
     }
   };
 
   public getIncompleteServerPayments = async (): Promise<Array<PaymentDTO>> => {
     try {
-      const response = await this.api.get<{ incomplete_server_payments: Array<PaymentDTO> }>(
+      const response = await this.#api.get<{ incomplete_server_payments: Array<PaymentDTO> }>(
         "/payments/incomplete_server_payments"
       );
-      return response.data.incomplete_server_payments;
+      const payments = response.data?.incomplete_server_payments;
+      if (!Array.isArray(payments)) throw new PiPaymentError("unknown_error");
+      return payments;
     } catch (err) {
+      if (err instanceof PiPaymentError) throw err;
+      if (
+        isAxiosError<{ error: string; error_message?: string }>(err) &&
+        typeof err.response?.data?.error === "string"
+      ) {
+        throw new PiPaymentError(err.response.data.error as PiPaymentErrorCode, {
+          messageOverride: err.response.data.error_message,
+        });
+      }
       throw new PiPaymentError("unknown_error");
     }
   };
@@ -201,7 +998,10 @@ export default class PiNetwork {
     const serverUrl = isMainnet(network)
       ? config.PI_BACKEND_HORIZON_MAINNET_URL
       : config.PI_BACKEND_HORIZON_TESTNET_URL;
-    return new StellarSdk.Horizon.Server(serverUrl);
+    const horizon = new StellarSdk.Horizon.Server(serverUrl);
+    // A request that reaches the timeout is aborted, so its connection is closed. (The submission sets its own.)
+    horizon.httpClient.defaults.timeout = config.PI_BACKEND_HORIZON_TIMEOUT_MS;
+    return horizon;
   };
 
   private buildA2UTransaction = async (
@@ -209,12 +1009,19 @@ export default class PiNetwork {
     transactionData: TransactionData,
     network: NetworkPassphrase
   ): Promise<StellarSdk.Transaction> => {
-    if (transactionData.fromAddress !== this.myKeypair.publicKey()) {
+    if (transactionData.fromAddress !== this.#myKeypair.publicKey()) {
       throw new PiPaymentError("private_seed_mismatch");
     }
 
-    const myAccount = await piHorizon.loadAccount(this.myKeypair.publicKey());
-    const baseFee = await piHorizon.fetchBaseFee();
+    const timeoutMs = config.PI_BACKEND_HORIZON_TIMEOUT_MS;
+    const myAccount = await withDeadline(piHorizon.loadAccount(this.#myKeypair.publicKey()), timeoutMs);
+    // A negative or non-numeric sequence number is no real account's; signing on it would send a transaction Horizon can't accept.
+    if (!/^(0|[1-9]\d*)$/.test(myAccount.sequenceNumber())) throw new PiPaymentError("unknown_error");
+    const baseFee = await withDeadline(piHorizon.fetchBaseFee(), timeoutMs);
+    // An unusable or absurd fee answer must not become a signed transaction.
+    if (!Number.isInteger(baseFee) || baseFee <= 0 || baseFee > config.PI_BACKEND_MAX_BASE_FEE_STROOPS) {
+      throw new PiPaymentError("unknown_error");
+    }
 
     const paymentOperation = StellarSdk.Operation.payment({
       destination: transactionData.toAddress,
@@ -225,13 +1032,16 @@ export default class PiNetwork {
     const transaction = new StellarSdk.TransactionBuilder(myAccount, {
       fee: baseFee.toString(),
       networkPassphrase: network,
-      timebounds: await piHorizon.fetchTimebounds(config.PI_BACKEND_HORIZON_DEFAULT_TIMEBOUNDS),
+      timebounds: await withDeadline(
+        piHorizon.fetchTimebounds(config.PI_BACKEND_HORIZON_DEFAULT_TIMEBOUNDS),
+        timeoutMs
+      ),
     })
       .addOperation(paymentOperation)
       .addMemo(StellarSdk.Memo.text(transactionData.paymentIdentifier))
       .build();
 
-    transaction.sign(this.myKeypair);
+    transaction.sign(this.#myKeypair);
     return transaction;
   };
 }
@@ -243,5 +1053,6 @@ export type {
   ProcessOptions,
   ProcessResult,
   ProcessSubmitResult,
-} from "./types/subscription";
+} from "./types/subscription.js";
 export type { PiSubscriptionErrorCode, PiSubscriptionFirstAttempt } from "./PiSubscriptionError.js";
+export type { SentTransaction } from "./types/index.js";
