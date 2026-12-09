@@ -526,7 +526,9 @@ export default class PiNetwork {
         throw err;
       }
       // The Stellar SDK rejects when Horizon answers with an error status. A rejection that carries result codes
-      // is definite: the transaction was not included, so report the code instead of an unknown outcome.
+      // is definite: the transaction made no payment (Horizon refused it, or it was included in a ledger and failed,
+      // which charges the fee and uses the sequence number but moves nothing), so report the code instead of an
+      // unknown outcome.
       // The rejection must also be about this transaction: its envelope and result must be present and agree.
       const resultCode = rejectionResultCode(err);
       const extras = (err as { response?: { data?: { extras?: { envelope_xdr?: unknown; result_xdr?: unknown } } } })
@@ -553,7 +555,8 @@ export default class PiNetwork {
         // A resubmission's rejection says only that this copy wasn't included: an earlier copy of the same envelope
         // may have landed (tx_bad_seq is what a landed one gets before Horizon has it). The guard stays.
         if (resubmit) throw new PiPaymentError(resultCode as PiPaymentErrorCode, { data: held });
-        // Rejected: the transaction was not included, so the payment may be submitted again.
+        // Rejected: the transaction made no payment (refused, or included and failed), so the payment may be
+        // submitted again with a new transaction.
         this.sentTransactions.delete(paymentId);
         throw new PiPaymentError(resultCode as PiPaymentErrorCode, { data: { paymentId, txid: submittedTxid } });
       }
