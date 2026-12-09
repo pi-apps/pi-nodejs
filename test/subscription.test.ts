@@ -589,10 +589,14 @@ describe("Subscription.process", () => {
       }
     });
 
+    // fee_too_high's message, whichever limit the fee exceeded (detail says which).
+    const FEE_TOO_HIGH_MESSAGE = "The fee exceeds a limit: what a transaction can carry, maxFee, or the footprint guard's bound (see detail).";
+
     it("refuses a fee larger than a transaction can carry", async () => {
       const calls = stubServer({ simulate: () => rawSimulation(undefined, "99999999999") });
-      await rejectsWith(Subscription.process(merchant.secret(), 7, 0, 20, options), "fee_too_high");
+      const err = await rejectsWith(Subscription.process(merchant.secret(), 7, 0, 20, options), "fee_too_high");
       assert.equal(calls.sent.length, 0);
+      assert.equal(err.message, FEE_TOO_HIGH_MESSAGE);
     });
 
     describe("maxFee", () => {
@@ -638,6 +642,7 @@ describe("Subscription.process", () => {
           err.detail,
           `The transaction's fee, ${FEE} stroops, exceeds maxFee (${FEE - 1} stroops). Nothing was sent.`
         );
+        assert.equal(err.message, FEE_TOO_HIGH_MESSAGE, "the message covers maxFee too");
         assert.equal(err.firstAttempt, undefined);
       });
     });

@@ -44,7 +44,8 @@ export type PiSubscriptionErrorCode =
 
 const errorMessages: Record<PiSubscriptionErrorCode, string> = {
   account_not_found: "The merchant account does not exist on this network.",
-  fee_too_high: "The fee is higher than a transaction can carry.",
+  fee_too_high:
+    "The fee exceeds a limit: what a transaction can carry, maxFee, or the footprint guard's bound (see detail).",
   invalid_contract_address: "Contract address must be a contract address (C...).",
   invalid_limit: "Limit must be an integer in 0..4294967295.",
   invalid_merchant_secret: "Merchant secret must be a valid secret seed (S...).",
@@ -103,8 +104,8 @@ export class PiSubscriptionError extends Error implements IPiSubscriptionError {
   public contractErrorName?: string;
   public detail?: string;
   public firstAttempt?: PiSubscriptionFirstAttempt;
-  // Set by process() when the footprint guard couldn't prepare the first transaction, which was then sent as
-  // simulated: the guard's error code and detail.
+  // Set by process() when the footprint guard didn't prepare the first transaction, which was then sent as
+  // simulated: the guard's error code and detail, or "fallback: <reason>" when it fell back without an error.
   public footprintGuardError?: string;
 
   constructor(code: PiSubscriptionErrorCode, data?: PiSubscriptionErrorAdditionalData) {
