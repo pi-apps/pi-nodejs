@@ -459,10 +459,16 @@ describe("A2U submitPayment against a Horizon stub", () => {
     );
     assert.equal(posts(), 2);
 
-    // Without the XDR, or with another transaction's envelope: unknown, and the guard stays.
+    // Without the XDR, with another transaction's envelope, or with codes its result contradicts: unknown, and the
+    // guard stays.
     for (const extras of [
       () => ({ result_codes: { transaction: "tx_bad_seq" } }),
       () => ({ envelope_xdr: otherEnvelope(), result_codes: { transaction: "tx_bad_seq" }, result_xdr: badSeqResultXdr() }),
+      () => ({
+        envelope_xdr: postedEnvelope(),
+        result_codes: { transaction: "tx_failed", operations: ["op_underfunded"] },
+        result_xdr: badSeqResultXdr(),
+      }),
     ]) {
       const fresh = new PiNetwork(API_KEY, appWallet.secret());
       submitReply = mainnetRejection(extras);
@@ -1793,6 +1799,25 @@ describe("A2U envelopeXdr on errors and resubmitPayment", () => {
       req.path === `/transactions/${err.txid}` ? notFound : req.path.endsWith("/cancel") ? { status: 200, body: platformPayment } : undefined;
     const cancelled = await restarted.cancelPayment(PAYMENT_ID);
     assert.equal(cancelled.status.cancelled, true);
+  });
+
+  it("keeps the guard when a resubmission is rejected in a 200 answer (Pi Mainnet's form)", async () => {
+    const err = await lostSubmit(new PiNetwork(API_KEY, appWallet.secret()));
+    requests = [];
+    submitReply = () => ({ ...rejectWith("tx_bad_seq", badSeqResultXdr)(), status: 200 });
+    const restarted = new PiNetwork(API_KEY, appWallet.secret());
+    await assert.rejects(restarted.resubmitPayment(PAYMENT_ID, err.envelopeXdr as string), (e: unknown) => {
+      assert.ok(e instanceof PiPaymentError);
+      assert.equal(e.code, "tx_bad_seq");
+      assert.equal(e.txid, err.txid);
+      assert.equal(e.envelopeXdr, err.envelopeXdr);
+      return true;
+    });
+    await assert.rejects(
+      restarted.submitPayment(PAYMENT_ID),
+      (e: unknown) => e instanceof PiPaymentError && e.code === "payment_already_has_linked_txid" && e.txid === err.txid
+    );
+    assert.equal(posted().length, 1);
   });
 
   it("refuses an envelope whose maxTime has passed, without sending it", async (t) => {

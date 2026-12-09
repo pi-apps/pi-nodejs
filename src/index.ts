@@ -11,9 +11,10 @@ import { PiPaymentApiCancelError, PiPaymentApiCompleteError, PiPaymentApiCreateE
 import { SmartContract } from "./subscription.js";
 import { PiSubscriptionError } from "./PiSubscriptionError.js";
 
-// The first operation's result code, else the transaction's, from a Horizon error the SDK threw. Only an HTTP 400
-// answer carries a definite rejection (a gateway's 5xx can wrap anything), and nothing here may throw: the caller
-// is holding a signed transaction's hash.
+// The first operation's result code, else the transaction's, from a Horizon error the SDK threw (or, for Pi Mainnet's
+// 200 answer carrying the error document, the error submitPaymentOnce makes from it). Only a 400 carries a definite
+// rejection (a gateway's 5xx can wrap anything), and nothing here may throw: the caller is holding a signed
+// transaction's hash.
 const rejectionResultCode = (err: unknown): string | undefined => {
   try {
     const response = (err as { response?: { status?: unknown; data?: unknown } } | null)?.response;
