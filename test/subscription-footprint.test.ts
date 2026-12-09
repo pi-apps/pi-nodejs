@@ -1219,6 +1219,24 @@ describe("footprint guard", () => {
         assert.equal(err.footprintGuardError, undefined, "the first attempt didn't need the guard");
       });
 
+      it("sends the retry as simulated after a footprint error when its guard has nothing to widen (no fallback)", async () => {
+        // The new simulation already writes every key a charge writes, so the guard promotes nothing and adds no
+        // account: that isn't a fallback, and the fresh simulation is what the retry is for.
+        const calls = stubServer({
+          simulate: (n) =>
+            n === 1 ? rawSimulation(0) : rawSimulation(0, roKeys().slice(3), [...rwKeys(), ...promotedKeys()]),
+          transaction: (n) => (n === 1 ? trapped([diagnosticError(FOOTPRINT_MESSAGE)]) : rawSuccess()),
+        });
+        const result = await Subscription.process(merchant.secret(), 7, 0, 20, options);
+        assert.equal(calls.sent.length, 2, "the retry was sent");
+        const retry = sorobanData(calls.sent[1]).resources();
+        assert.deepEqual(ids(retry.footprint().readWrite()), ids([...rwKeys(), ...promotedKeys()]), "as simulated");
+        assert.deepEqual(ids(retry.footprint().readOnly()), ids(roKeys().slice(3)), "as simulated");
+        assert.equal(retry.writeBytes(), SIM_WRITE_BYTES, "not widened");
+        assert.equal("footprintGuardError" in result, false, "no fallback to report");
+        assert.equal(result.firstAttempt?.detail, "txFailed: invokeHostFunctionTrapped");
+      });
+
       it("widens the retry when the first attempt touched an entry outside its footprint, even if the new simulation has no failed charge", async () => {
         const calls = stubServer({
           simulate: () => rawSimulation(0),
