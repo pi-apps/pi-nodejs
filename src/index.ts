@@ -799,7 +799,17 @@ export default class PiNetwork {
           this.signedEnvelopeFor(check.payment, inner.toXDR());
         }
         // Only a txid was stored and it is on chain: it guards this payment only if it is this wallet's transaction
-        // for this payment, checked as the envelope form is (else a wrong txid would block the payment).
+        // for this payment, checked as the envelope form is (else a wrong txid would block the payment). A record
+        // without its source or memo can't be judged either way, so the outcome is unknown, not "another payment's".
+        if (
+          record.successful &&
+          check.payment !== undefined &&
+          (typeof record.source_account !== "string" ||
+            typeof record.memo_type !== "string" ||
+            (record.memo_type !== "none" && typeof record.memo !== "string"))
+        ) {
+          throw new Error("incomplete record");
+        }
         const foreign = record.successful && check.payment !== undefined && !this.isPaymentsRecord(check.payment, check.network, record);
         if (!foreign) return record.successful ? "successful" : "failed";
       } catch {
