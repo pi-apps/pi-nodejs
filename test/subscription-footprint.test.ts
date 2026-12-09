@@ -6,7 +6,9 @@ import { PiSubscriptionError } from "../src/PiSubscriptionError.js";
 import {
   FetchedEntry,
   hasFootprintError,
+  INSTRUCTIONS_PER_ADDED_ENTRY,
   INSTRUCTIONS_PER_FAILED_CHARGE,
+  keysToAdd,
   keysToPromote,
   MAX_GUARD_ADDED_FEE,
   NETWORK_COST_KEYS,
@@ -111,6 +113,13 @@ const COSTS = {
   feeRatePerInstructionsIncrement: 7,
   feeWriteEntry: 2500,
   feeWrite1Kb: 875,
+  txMaxDiskReadEntries: 200,
+  txMaxDiskReadBytes: 200_000,
+  txMaxFootprintEntries: 400,
+  feeDiskReadEntry: 1563,
+  feeDiskRead1Kb: 447,
+  feeTxSize1Kb: 406,
+  feeHistorical1Kb: 4059,
 };
 type Costs = typeof COSTS;
 
@@ -132,13 +141,13 @@ const costEntries = (costs: Costs = COSTS) => [
         ledgerMaxDiskReadBytes: 400000,
         ledgerMaxWriteLedgerEntries: 1000,
         ledgerMaxWriteBytes: 286720,
-        txMaxDiskReadEntries: 200,
-        txMaxDiskReadBytes: 200000,
+        txMaxDiskReadEntries: costs.txMaxDiskReadEntries,
+        txMaxDiskReadBytes: costs.txMaxDiskReadBytes,
         txMaxWriteLedgerEntries: costs.txMaxWriteEntries,
         txMaxWriteBytes: costs.txMaxWriteBytes,
-        feeDiskReadLedgerEntry: xdr.Int64.fromString("1563"),
+        feeDiskReadLedgerEntry: xdr.Int64.fromString(String(costs.feeDiskReadEntry)),
         feeWriteLedgerEntry: xdr.Int64.fromString(String(costs.feeWriteEntry)),
-        feeDiskRead1Kb: xdr.Int64.fromString("447"),
+        feeDiskRead1Kb: xdr.Int64.fromString(String(costs.feeDiskRead1Kb)),
         sorobanStateTargetSizeBytes: xdr.Int64.fromString("3000000000"),
         rentFee1KbSorobanStateSizeLow: xdr.Int64.fromString("-17000"),
         rentFee1KbSorobanStateSizeHigh: xdr.Int64.fromString("10000"),
@@ -149,8 +158,24 @@ const costEntries = (costs: Costs = COSTS) => [
   xdr.LedgerEntryData.configSetting(
     xdr.ConfigSettingEntry.configSettingContractLedgerCostExtV0(
       new xdr.ConfigSettingContractLedgerCostExtV0({
-        txMaxFootprintEntries: 400,
+        txMaxFootprintEntries: costs.txMaxFootprintEntries,
         feeWrite1Kb: xdr.Int64.fromString(String(costs.feeWrite1Kb)),
+      })
+    )
+  ),
+  xdr.LedgerEntryData.configSetting(
+    xdr.ConfigSettingEntry.configSettingContractBandwidthV0(
+      new xdr.ConfigSettingContractBandwidthV0({
+        ledgerMaxTxsSizeBytes: 133_120,
+        txMaxSizeBytes: 132_096,
+        feeTxSize1Kb: xdr.Int64.fromString(String(costs.feeTxSize1Kb)),
+      })
+    )
+  ),
+  xdr.LedgerEntryData.configSetting(
+    xdr.ConfigSettingEntry.configSettingContractHistoricalDataV0(
+      new xdr.ConfigSettingContractHistoricalDataV0({
+        feeHistorical1Kb: xdr.Int64.fromString(String(costs.feeHistorical1Kb)),
       })
     )
   ),
@@ -397,6 +422,13 @@ const networkCosts = (costs: Costs = COSTS): NetworkCosts => ({
   feeRatePerInstructionsIncrement: BigInt(costs.feeRatePerInstructionsIncrement),
   feeWriteEntry: BigInt(costs.feeWriteEntry),
   feeWrite1Kb: BigInt(costs.feeWrite1Kb),
+  txMaxDiskReadEntries: BigInt(costs.txMaxDiskReadEntries),
+  txMaxDiskReadBytes: BigInt(costs.txMaxDiskReadBytes),
+  txMaxFootprintEntries: BigInt(costs.txMaxFootprintEntries),
+  feeDiskReadEntry: BigInt(costs.feeDiskReadEntry),
+  feeDiskRead1Kb: BigInt(costs.feeDiskRead1Kb),
+  feeTxSize1Kb: BigInt(costs.feeTxSize1Kb),
+  feeHistorical1Kb: BigInt(costs.feeHistorical1Kb),
 });
 
 describe("footprint guard", () => {
@@ -448,7 +480,7 @@ describe("footprint guard", () => {
     });
 
     it("throws when an entry isn't the setting its key names", () => {
-      const swapped = [costEntries()[1], costEntries()[0], costEntries()[2]];
+      const swapped = [costEntries()[1], costEntries()[0], ...costEntries().slice(2)];
       const entries = fetched(
         NETWORK_COST_KEYS,
         (key) => swapped[NETWORK_COST_KEYS.findIndex((k) => k.toXDR("base64") === key.toXDR("base64"))]
@@ -888,7 +920,7 @@ describe("footprint guard", () => {
       const swapped = costEntries();
       const calls = stubServer({
         simulate: () => rawSimulation(1),
-        entries: ledger({ costs: [swapped[1], swapped[0], swapped[2]] }),
+        entries: ledger({ costs: [swapped[1], swapped[0], ...swapped.slice(2)] }),
       });
       await Subscription.process(merchant.secret(), 7, 0, 20, options);
       assert.equal(calls.sent.length, 1);
@@ -1028,6 +1060,305 @@ describe("footprint guard", () => {
         const err = await rejectsWith(Subscription.process(merchant.secret(), 7, 0, 20, options), "rpc_error");
         assert.equal(calls.sent.length, 1);
         assert.equal(err.firstAttempt?.txid, calls.sent[0].hash().toString("hex"));
+      });
+    });
+  });
+
+  // The native Pi asset contract (SAC) moves the charge: transfer_from spends the subscriber's allowance, debits the
+  // subscriber's account entry and credits the merchant's. A charge that failed in simulation may not have reached
+  // either account, and when no charge in the batch succeeded, neither is in the footprint.
+  describe("keys a charge that goes through writes but the simulation never touched", () => {
+    const NATIVE_SAC = StellarSdk.Asset.native().contractId(options.networkPassphrase);
+    const scAddress = (address: string) => new StellarSdk.Address(address).toScVal();
+    // The SAC's allowance entry: Vec[Symbol("Allowance"), Map{from, spender}], temporary, under the SAC.
+    const allowanceKey = (from: string, spender = CONTRACT, contract = NATIVE_SAC) =>
+      xdr.LedgerKey.contractData(
+        new xdr.LedgerKeyContractData({
+          contract: new StellarSdk.Address(contract).toScAddress(),
+          key: xdr.ScVal.scvVec([
+            xdr.ScVal.scvSymbol("Allowance"),
+            xdr.ScVal.scvMap([
+              new xdr.ScMapEntry({ key: xdr.ScVal.scvSymbol("from"), val: scAddress(from) }),
+              new xdr.ScMapEntry({ key: xdr.ScVal.scvSymbol("spender"), val: scAddress(spender) }),
+            ]),
+          ]),
+          durability: xdr.ContractDataDurability.temporary(),
+        })
+      );
+    // The subscription contract's chg_fail event: topics [Symbol("chg_fail")], data (subscriber, service_id, sub_id).
+    const chargeFailed = (who: string, contract = CONTRACT, topic = "chg_fail") =>
+      new xdr.DiagnosticEvent({
+        inSuccessfulContractCall: true,
+        event: new xdr.ContractEvent({
+          ext: new xdr.ExtensionPoint(0),
+          contractId: StellarSdk.StrKey.decodeContract(contract) as unknown as StellarSdk.xdr.Hash,
+          type: xdr.ContractEventType.contract(),
+          body: new xdr.ContractEventBody(
+            0,
+            new xdr.ContractEventV0({
+              topics: [xdr.ScVal.scvSymbol(topic)],
+              data: xdr.ScVal.scvVec([
+                scAddress(who),
+                xdr.ScVal.scvU64(xdr.Uint64.fromString("557")),
+                xdr.ScVal.scvU64(xdr.Uint64.fromString("290")),
+              ]),
+            })
+          ),
+        }),
+      });
+
+    // A one-subscriber batch whose only charge failed at the balance step (Pi RPC's stricter minimum balance): the
+    // SAC read the allowance and the subscriber's account, never the merchant's.
+    const balanceStepRo = () => [
+      accountKey(subscriber),
+      dataKey("SubReservedAmount", 290),
+      dataKey("Service", 557),
+      instanceKey(),
+      instanceKey(NATIVE_SAC),
+      codeKey(),
+    ];
+    const balanceStepRw = () => [dataKey("Sub", 290), allowanceKey(subscriber.publicKey())];
+    // The same batch failing at the allowance step: the SAC read the allowance only.
+    const allowanceStepRo = () => [
+      dataKey("SubReservedAmount", 290),
+      dataKey("Service", 557),
+      instanceKey(),
+      instanceKey(NATIVE_SAC),
+      codeKey(),
+      allowanceKey(subscriber.publicKey()),
+    ];
+    const allowanceStepRw = () => [dataKey("Sub", 290)];
+
+    const builder = (ro: StellarSdk.xdr.LedgerKey[], rw: StellarSdk.xdr.LedgerKey[]) =>
+      new StellarSdk.SorobanDataBuilder(transactionData(ro, rw));
+    const add = (ro: StellarSdk.xdr.LedgerKey[], rw: StellarSdk.xdr.LedgerKey[], events: StellarSdk.xdr.DiagnosticEvent[] = []) =>
+      ids(
+        keysToAdd(builder(ro, rw), {
+          merchant: merchant.publicKey(),
+          contractAddress: CONTRACT,
+          networkPassphrase: options.networkPassphrase,
+          events,
+        })
+      ).sort();
+    const sorted = (keys: StellarSdk.xdr.LedgerKey[]) => ids(keys).sort();
+
+    // A simulation of that batch: nothing charged, one charge failed.
+    const allFailed = (ro: StellarSdk.xdr.LedgerKey[], rw: StellarSdk.xdr.LedgerKey[], events: StellarSdk.xdr.DiagnosticEvent[] = []) => ({
+      ...rawSimulation(1, ro, rw),
+      results: [
+        { auth: [], xdr: processResultScVal({ charged: 0, failed: 1, skipped: 0, total: 1 }).toXDR("base64") },
+      ],
+      ...(events.length ? { events: events.map((event) => event.toXDR("base64")) } : {}),
+    });
+
+    describe("keysToAdd", () => {
+      it("adds the merchant's account when the batch's only charge failed at the balance step", () => {
+        assert.deepEqual(add(balanceStepRo(), balanceStepRw()), sorted([accountKey(merchant)]));
+        assert.deepEqual(
+          add(balanceStepRo(), balanceStepRw(), [chargeFailed(subscriber.publicKey())]),
+          sorted([accountKey(merchant)]),
+          "the subscriber's account is already in the footprint (it is promoted)"
+        );
+      });
+
+      it("adds the subscriber's account after an allowance-step failure, named by the allowance entry or the chg_fail event", () => {
+        const both = sorted([accountKey(merchant), accountKey(subscriber)]);
+        assert.deepEqual(add(allowanceStepRo(), allowanceStepRw()), both, "allowance entry, no events");
+        const withoutAllowance = allowanceStepRo().slice(0, -1);
+        assert.deepEqual(
+          add(withoutAllowance, allowanceStepRw(), [chargeFailed(subscriber.publicKey())]),
+          both,
+          "chg_fail event only"
+        );
+        assert.deepEqual(add(allowanceStepRo(), allowanceStepRw(), [chargeFailed(subscriber.publicKey())]), both);
+      });
+
+      it("adds every failed subscriber of the batch once", () => {
+        const other = StellarSdk.Keypair.random();
+        const third = StellarSdk.Keypair.random();
+        const events = [chargeFailed(other.publicKey()), chargeFailed(other.publicKey()), chargeFailed(third.publicKey())];
+        assert.deepEqual(
+          add([...allowanceStepRo(), allowanceKey(other.publicKey())], allowanceStepRw(), events),
+          sorted([accountKey(merchant), accountKey(subscriber), accountKey(other), accountKey(third)])
+        );
+      });
+
+      it("adds nothing that is already in the footprint, read-only or read-write", () => {
+        assert.deepEqual(add([...balanceStepRo()], [...balanceStepRw(), accountKey(merchant)]), []);
+        assert.deepEqual(add([accountKey(merchant), ...allowanceStepRo()], [accountKey(subscriber), ...allowanceStepRw()]), []);
+      });
+
+      it("adds nothing when no charge reached the asset contract (no allowance read, no chg_fail event)", () => {
+        assert.deepEqual(add(roKeys(), [dataKey("Sub", 290)]), []);
+        assert.deepEqual(add([], []), []);
+      });
+
+      it("ignores other contracts' events and allowances, other events, unreadable events and contract-address subscribers", () => {
+        const stranger = StellarSdk.Keypair.random().publicKey();
+        const otherContract = StellarSdk.StrKey.encodeContract(Buffer.alloc(32, 5));
+        const unreadable = new xdr.DiagnosticEvent({
+          inSuccessfulContractCall: true,
+          event: new xdr.ContractEvent({
+            ext: new xdr.ExtensionPoint(0),
+            contractId: StellarSdk.StrKey.decodeContract(CONTRACT) as unknown as StellarSdk.xdr.Hash,
+            type: xdr.ContractEventType.contract(),
+            body: new xdr.ContractEventBody(
+              0,
+              new xdr.ContractEventV0({ topics: [xdr.ScVal.scvSymbol("chg_fail")], data: xdr.ScVal.scvU32(1) })
+            ),
+          }),
+        });
+        assert.deepEqual(
+          add(
+            [allowanceKey(stranger, otherContract), allowanceKey(stranger, CONTRACT, otherContract)],
+            [dataKey("Sub", 290)],
+            [
+              chargeFailed(stranger, otherContract),
+              chargeFailed(stranger, CONTRACT, "sub_exh"),
+              unreadable,
+              diagnosticError(FOOTPRINT_MESSAGE),
+            ]
+          ),
+          []
+        );
+        // A contract-address subscriber's balance isn't an account entry: only the merchant's account is added.
+        assert.deepEqual(add([], [dataKey("Sub", 290)], [chargeFailed(otherContract)]), sorted([accountKey(merchant)]));
+      });
+    });
+
+    describe("planning with added keys", () => {
+      it("adds them read-write after the promoted keys and reserves their entries, reads, writes, instructions, size and fee", () => {
+        const data = builder(balanceStepRo(), balanceStepRw());
+        const candidates = keysToPromote(data);
+        const additions = [accountKey(merchant)];
+        const entries = fetched([...candidates, ...additions, ...balanceStepRw()], entryFor);
+        const widening = planWidening(data, candidates, entries, networkCosts(), 1, additions);
+        assert.ok(widening);
+        const promoted = balanceStepRo().slice(0, 3);
+        assert.equal(widening.promoted, 3);
+        assert.equal(widening.added, 1);
+        const addedSize = sizes(additions);
+        const writeBytes = sizes([...balanceStepRw(), ...promoted, ...additions]);
+        assert.equal(widening.addedWriteBytes, writeBytes);
+        assert.equal(widening.addedDiskReadBytes, addedSize);
+        assert.equal(widening.addedInstructions, INSTRUCTIONS_PER_FAILED_CHARGE + INSTRUCTIONS_PER_ADDED_ENTRY);
+        const txBytes = additions[0].toXDR().length;
+        assert.equal(
+          widening.addedFee,
+          BigInt(
+            COSTS.feeWriteEntry * 4 +
+              ceilDiv(writeBytes * COSTS.feeWrite1Kb, 1024) +
+              ceilDiv((INSTRUCTIONS_PER_FAILED_CHARGE + INSTRUCTIONS_PER_ADDED_ENTRY) * COSTS.feeRatePerInstructionsIncrement, 10000) +
+              COSTS.feeDiskReadEntry * 1 +
+              ceilDiv(addedSize * COSTS.feeDiskRead1Kb, 1024) +
+              ceilDiv(txBytes * COSTS.feeTxSize1Kb, 1024) +
+              ceilDiv(txBytes * COSTS.feeHistorical1Kb, 1024)
+          )
+        );
+
+        widening.apply();
+        const built = data.build().resources();
+        assert.deepEqual(ids(built.footprint().readWrite()), ids([...balanceStepRw(), ...promoted, ...additions]));
+        assert.deepEqual(ids(built.footprint().readOnly()), ids(balanceStepRo().slice(3)));
+        assert.equal(built.diskReadBytes(), SIM_DISK_READ + addedSize);
+        assert.equal(built.writeBytes(), SIM_WRITE_BYTES + writeBytes);
+        assert.equal(built.instructions(), SIM_INSTRUCTIONS + INSTRUCTIONS_PER_FAILED_CHARGE + INSTRUCTIONS_PER_ADDED_ENTRY);
+      });
+
+      it("widens with additions alone, and never adds a key twice or one already in the footprint", () => {
+        // Nothing left to promote: everything the simulation read is read-write already.
+        const rw = [...balanceStepRw(), accountKey(subscriber)];
+        const data = builder([], rw);
+        const additions = [accountKey(merchant), accountKey(merchant), accountKey(subscriber)];
+        const widening = planWidening(data, [], fetched([...additions, ...rw], entryFor), networkCosts(), 1, additions);
+        assert.ok(widening);
+        assert.equal(widening.promoted, 0);
+        assert.equal(widening.added, 1);
+        widening.apply();
+        assert.deepEqual(ids(data.getReadWrite()), ids([...rw, accountKey(merchant)]));
+      });
+
+      it("leaves out an added key whose entry the RPC server doesn't have", () => {
+        const data = builder([], balanceStepRw());
+        const missing = accountKey(StellarSdk.Keypair.random());
+        assert.equal(planWidening(data, [], fetched(balanceStepRw(), entryFor), networkCosts(), 1, [missing]), null);
+      });
+
+      it("doesn't widen when the added keys would exceed a disk read or footprint limit, and does when they just fit", () => {
+        const ro = balanceStepRo();
+        const rw = balanceStepRw();
+        const additions = [accountKey(merchant)];
+        const fits = {
+          txMaxDiskReadBytes: SIM_DISK_READ + sizes(additions),
+          // The disk-read entries: the subscriber's account and the added merchant account.
+          txMaxDiskReadEntries: 2,
+          txMaxFootprintEntries: ro.length + rw.length + 1,
+          txMaxWriteEntries: rw.length + 3 + 1,
+        };
+        const planWith = (costs: Costs) => {
+          const data = builder(ro, rw);
+          const candidates = keysToPromote(data);
+          return planWidening(data, candidates, fetched([...candidates, ...additions, ...rw], entryFor), networkCosts(costs), 1, additions);
+        };
+        assert.ok(planWith({ ...COSTS, ...fits }));
+        for (const [limit, value] of Object.entries(fits)) {
+          assert.equal(planWith({ ...COSTS, ...fits, [limit]: value - 1 }), null, limit);
+        }
+      });
+
+      for (const name of ["feeDiskReadEntry", "feeDiskRead1Kb", "feeTxSize1Kb", "feeHistorical1Kb"] as const) {
+        it(`doesn't widen when the network reports a negative ${name}`, () => {
+          const data = builder(balanceStepRo(), balanceStepRw());
+          const candidates = keysToPromote(data);
+          const entries = fetched([...candidates, accountKey(merchant), ...balanceStepRw()], entryFor);
+          assert.equal(planWidening(data, candidates, entries, networkCosts({ ...COSTS, [name]: -1 }), 1, [accountKey(merchant)]), null);
+        });
+      }
+    });
+
+    describe("in Subscription.process", () => {
+      it("adds the merchant's account read-write to a one-subscriber batch whose only charge failed", async () => {
+        const calls = stubServer({ simulate: () => allFailed(balanceStepRo(), balanceStepRw()) });
+        await Subscription.process(merchant.secret(), 7, 0, 20, options);
+        const footprint = sorobanData(calls.sent[0]).resources().footprint();
+        assert.deepEqual(
+          ids(footprint.readWrite()),
+          ids([...balanceStepRw(), ...balanceStepRo().slice(0, 3), accountKey(merchant)])
+        );
+        assert.ok(ids(calls.ledgerRequests[1]).includes(accountKey(merchant).toXDR("base64")), "its size was read");
+      });
+
+      it("adds the subscriber's and the merchant's accounts after an allowance-step failure named by a chg_fail event", async () => {
+        const ro = allowanceStepRo().slice(0, -1);
+        const calls = stubServer({
+          simulate: () => allFailed(ro, allowanceStepRw(), [chargeFailed(subscriber.publicKey())]),
+        });
+        await Subscription.process(merchant.secret(), 7, 0, 20, options);
+        const data = sorobanData(calls.sent[0]);
+        const rw = ids(data.resources().footprint().readWrite());
+        assert.ok(rw.includes(accountKey(subscriber).toXDR("base64")));
+        assert.ok(rw.includes(accountKey(merchant).toXDR("base64")));
+        assert.equal(data.resources().diskReadBytes(), SIM_DISK_READ + sizes([accountKey(subscriber), accountKey(merchant)]));
+      });
+
+      it("prices the added keys into the fee before the margin", async () => {
+        const calls = stubServer({ simulate: () => allFailed(balanceStepRo(), balanceStepRw()) });
+        await Subscription.process(merchant.secret(), 7, 0, 20, options);
+        const data = builder(balanceStepRo(), balanceStepRw());
+        const candidates = keysToPromote(data);
+        const additions = [accountKey(merchant)];
+        // The ledger stub gives the merchant's account its own entry (as entryFor does), so sizes match.
+        const widening = planWidening(data, candidates, fetched([...candidates, ...additions, ...balanceStepRw()], entryFor), networkCosts(), 1, additions);
+        assert.ok(widening);
+        const resourceFee = ((BigInt(40000) + widening.addedFee) * BigInt(150)) / BigInt(100);
+        assert.equal(sorobanData(calls.sent[0]).resourceFee().toString(), String(resourceFee));
+      });
+
+      it("adds nothing with footprintGuard: false", async () => {
+        const calls = stubServer({ simulate: () => allFailed(balanceStepRo(), balanceStepRw()) });
+        await Subscription.process(merchant.secret(), 7, 0, 20, { ...options, footprintGuard: false });
+        assert.deepEqual(ids(sorobanData(calls.sent[0]).resources().footprint().readWrite()), ids(balanceStepRw()));
+        assert.equal(calls.ledgerRequests.length, 1);
       });
     });
   });

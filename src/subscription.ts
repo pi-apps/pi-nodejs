@@ -4,6 +4,7 @@ import { parseContractError, PiSubscriptionError, PiSubscriptionErrorCode } from
 import {
   FetchedEntry,
   hasFootprintError,
+  keysToAdd,
   keysToPromote,
   MAX_GUARD_ADDED_FEE,
   NETWORK_COST_KEYS,
@@ -891,14 +892,20 @@ async function processSubscriptions(
 
   // The footprint guard (see footprintGuard.ts): plans the widening of a simulated transaction for failedCharges
   // charges that the network may allow, or returns null when there is nothing to widen or it wouldn't fit.
-  const planGuard = async (data: StellarSdk.SorobanDataBuilder, failedCharges: number, maxTime: number) => {
+  // events are the simulation's, which name the subscribers whose charge failed.
+  const planGuard = async (
+    data: StellarSdk.SorobanDataBuilder,
+    events: StellarSdk.xdr.DiagnosticEvent[],
+    failedCharges: number,
+    maxTime: number
+  ) => {
     const candidates = keysToPromote(data);
-    if (candidates.length === 0 || networkCosts === null) return null;
+    const additions = keysToAdd(data, { merchant: keypair.publicKey(), contractAddress, networkPassphrase, events });
+    if ((candidates.length === 0 && additions.length === 0) || networkCosts === null) return null;
+    const keys = [...candidates, ...additions, ...data.getReadWrite()];
     const entries = await fetchLedgerEntries(
       server,
-      networkCosts === undefined
-        ? [...candidates, ...data.getReadWrite(), ...NETWORK_COST_KEYS]
-        : [...candidates, ...data.getReadWrite()],
+      networkCosts === undefined ? [...keys, ...NETWORK_COST_KEYS] : keys,
       maxTime
     );
     if (networkCosts === undefined) {
@@ -910,7 +917,7 @@ async function processSubscriptions(
         });
       }
     }
-    return networkCosts && planWidening(data, candidates, entries, networkCosts, failedCharges);
+    return networkCosts && planWidening(data, candidates, entries, networkCosts, failedCharges, additions);
   };
 
   // Set when the footprint guard couldn't prepare the first transaction, which was then sent as simulated. It is
@@ -932,6 +939,7 @@ async function processSubscriptions(
       try {
         widening = await planGuard(
           simulation.response.transactionData,
+          simulation.response.events,
           result.failed,
           Number(transaction.timeBounds?.maxTime)
         );

@@ -174,6 +174,45 @@ const instanceKey = (contract = CONTRACT) =>
     })
   );
 
+// The native Pi asset contract (SAC) the subscription contract pays through, and its allowance entry:
+// Vec[Symbol("Allowance"), Map{from, spender}], temporary.
+const NATIVE_SAC = StellarSdk.Asset.native().contractId(PASSPHRASE);
+const sacAllowanceKey = (from: StellarSdk.Keypair) =>
+  xdr.LedgerKey.contractData(
+    new xdr.LedgerKeyContractData({
+      contract: new StellarSdk.Address(NATIVE_SAC).toScAddress(),
+      key: xdr.ScVal.scvVec([
+        xdr.ScVal.scvSymbol("Allowance"),
+        xdr.ScVal.scvMap([
+          new xdr.ScMapEntry({ key: xdr.ScVal.scvSymbol("from"), val: new StellarSdk.Address(from.publicKey()).toScVal() }),
+          new xdr.ScMapEntry({ key: xdr.ScVal.scvSymbol("spender"), val: new StellarSdk.Address(CONTRACT).toScVal() }),
+        ]),
+      ]),
+      durability: xdr.ContractDataDurability.temporary(),
+    })
+  );
+// The subscription contract's charge-failure event: topics [Symbol("chg_fail")], data (subscriber, service_id, sub_id).
+const chargeFailedEvent = (who: StellarSdk.Keypair) =>
+  new xdr.DiagnosticEvent({
+    inSuccessfulContractCall: true,
+    event: new xdr.ContractEvent({
+      ext: new xdr.ExtensionPoint(0),
+      contractId: StellarSdk.StrKey.decodeContract(CONTRACT) as unknown as StellarSdk.xdr.Hash,
+      type: xdr.ContractEventType.contract(),
+      body: new xdr.ContractEventBody(
+        0,
+        new xdr.ContractEventV0({
+          topics: [xdr.ScVal.scvSymbol("chg_fail")],
+          data: xdr.ScVal.scvVec([
+            new StellarSdk.Address(who.publicKey()).toScVal(),
+            xdr.ScVal.scvU64(xdr.Uint64.fromString("7")),
+            xdr.ScVal.scvU64(xdr.Uint64.fromString("290")),
+          ]),
+        })
+      ),
+    }),
+  });
+
 const COSTS = {
   txMaxInstructions: 400_000_000,
   txMaxWriteEntries: 200,
@@ -181,6 +220,13 @@ const COSTS = {
   feeRatePerInstructionsIncrement: 7,
   feeWriteEntry: 2500,
   feeWrite1Kb: 875,
+  txMaxDiskReadEntries: 200,
+  txMaxDiskReadBytes: 200_000,
+  txMaxFootprintEntries: 400,
+  feeDiskReadEntry: 1563,
+  feeDiskRead1Kb: 447,
+  feeTxSize1Kb: 406,
+  feeHistorical1Kb: 4059,
 };
 type Costs = typeof COSTS;
 const costEntries = (c: Costs): StellarSdk.xdr.LedgerEntryData[] => [
@@ -201,13 +247,13 @@ const costEntries = (c: Costs): StellarSdk.xdr.LedgerEntryData[] => [
         ledgerMaxDiskReadBytes: 400000,
         ledgerMaxWriteLedgerEntries: 1000,
         ledgerMaxWriteBytes: 286720,
-        txMaxDiskReadEntries: 200,
-        txMaxDiskReadBytes: 200000,
+        txMaxDiskReadEntries: c.txMaxDiskReadEntries,
+        txMaxDiskReadBytes: c.txMaxDiskReadBytes,
         txMaxWriteLedgerEntries: c.txMaxWriteEntries,
         txMaxWriteBytes: c.txMaxWriteBytes,
-        feeDiskReadLedgerEntry: xdr.Int64.fromString("1563"),
+        feeDiskReadLedgerEntry: xdr.Int64.fromString(String(c.feeDiskReadEntry)),
         feeWriteLedgerEntry: xdr.Int64.fromString(String(c.feeWriteEntry)),
-        feeDiskRead1Kb: xdr.Int64.fromString("447"),
+        feeDiskRead1Kb: xdr.Int64.fromString(String(c.feeDiskRead1Kb)),
         sorobanStateTargetSizeBytes: xdr.Int64.fromString("3000000000"),
         rentFee1KbSorobanStateSizeLow: xdr.Int64.fromString("-17000"),
         rentFee1KbSorobanStateSizeHigh: xdr.Int64.fromString("10000"),
@@ -217,7 +263,17 @@ const costEntries = (c: Costs): StellarSdk.xdr.LedgerEntryData[] => [
   ),
   xdr.LedgerEntryData.configSetting(
     xdr.ConfigSettingEntry.configSettingContractLedgerCostExtV0(
-      new xdr.ConfigSettingContractLedgerCostExtV0({ txMaxFootprintEntries: 400, feeWrite1Kb: xdr.Int64.fromString(String(c.feeWrite1Kb)) })
+      new xdr.ConfigSettingContractLedgerCostExtV0({ txMaxFootprintEntries: c.txMaxFootprintEntries, feeWrite1Kb: xdr.Int64.fromString(String(c.feeWrite1Kb)) })
+    )
+  ),
+  xdr.LedgerEntryData.configSetting(
+    xdr.ConfigSettingEntry.configSettingContractBandwidthV0(
+      new xdr.ConfigSettingContractBandwidthV0({ ledgerMaxTxsSizeBytes: 133_120, txMaxSizeBytes: 132_096, feeTxSize1Kb: xdr.Int64.fromString(String(c.feeTxSize1Kb)) })
+    )
+  ),
+  xdr.LedgerEntryData.configSetting(
+    xdr.ConfigSettingEntry.configSettingContractHistoricalDataV0(
+      new xdr.ConfigSettingContractHistoricalDataV0({ feeHistorical1Kb: xdr.Int64.fromString(String(c.feeHistorical1Kb)) })
     )
   ),
 ];
@@ -290,6 +346,11 @@ class Chain {
   simRestore = false;
   simRo: StellarSdk.xdr.LedgerKey[] = [];
   simRw: StellarSdk.xdr.LedgerKey[] = [];
+  // Contract events the simulation reports (e.g. chg_fail for a charge it saw fail).
+  simEvents: StellarSdk.xdr.DiagnosticEvent[] = [];
+  // The entries a charge that the chain lets through writes. When set, a transaction that charges anyone without
+  // all of them in its read-write footprint traps on an access outside the footprint, as the network does.
+  chargeWrites?: StellarSdk.xdr.LedgerKey[];
   // CPU instructions the n-th simulation reserves (e.g. more once a renewal fell due); default 2,000,000 with a
   // footprint (simRo/simRw), none without.
   simInstructions?: (n: number) => number;
@@ -340,6 +401,12 @@ class Chain {
     this.ledger += 1;
     r.ledger = this.ledger;
     this.balance -= BigInt(r.tx.fee);
+    if (r.outcome.kind === "success" && this.chargeWrites && this.dueIds.size > 0) {
+      const readWrite = new Set(
+        r.tx.toEnvelope().v1().tx().ext().sorobanData().resources().footprint().readWrite().map((k) => k.toXDR("base64"))
+      );
+      if (this.chargeWrites.some((k) => !readWrite.has(k.toXDR("base64")))) r.outcome = { kind: "fail", footprint: true };
+    }
     r.visibleAt = now + (r.outcome.kind === "success" ? r.outcome.visibleDelay ?? 0 : 0);
     if (r.outcome.kind === "success") {
       for (const id of this.dueIds) {
@@ -369,7 +436,14 @@ class Chain {
         if (!this.config) return undefined;
         const entries = costEntries(this.config);
         const name = key.configSetting().configSettingId().name;
-        return name === "configSettingContractComputeV0" ? entries[0] : name === "configSettingContractLedgerCostV0" ? entries[1] : entries[2];
+        const order = [
+          "configSettingContractComputeV0",
+          "configSettingContractLedgerCostV0",
+          "configSettingContractLedgerCostExtV0",
+          "configSettingContractBandwidthV0",
+          "configSettingContractHistoricalDataV0",
+        ];
+        return entries[order.indexOf(name)];
       }
       case "trustline":
         return xdr.LedgerEntryData.trustline(
@@ -425,6 +499,7 @@ class Chain {
         const fee = typeof this.minResourceFee === "function" ? this.minResourceFee(n) : this.minResourceFee;
         return {
           ...base,
+          ...(this.simEvents.length ? { events: this.simEvents.map((e) => e.toXDR("base64")) } : {}),
           minResourceFee: fee,
           transactionData: data.build().toXDR("base64"),
           results: [{ auth: [], xdr: resultScVal(this.simResult()).toXDR("base64") }],
@@ -1622,7 +1697,8 @@ for (const version of VERSIONS) {
         "per-transaction write-byte limit below the need": (c) => (c.config = { ...COSTS, txMaxWriteBytes: 100 }),
         "per-transaction written-entry limit below the need": (c) => (c.config = { ...COSTS, txMaxWriteEntries: 3 }),
         "negative write fee": (c) => (c.config = { ...COSTS, feeWriteEntry: -5 }),
-        "zero fees and limits": (c) => (c.config = { txMaxInstructions: 0, txMaxWriteEntries: 0, txMaxWriteBytes: 0, feeRatePerInstructionsIncrement: 0, feeWriteEntry: 0, feeWrite1Kb: 0 }),
+        "zero fees and limits": (c) =>
+          (c.config = Object.fromEntries(Object.keys(COSTS).map((name) => [name, 0])) as Costs),
       };
       for (const [name, set] of Object.entries(hostile)) {
         scenario(`[hostile network settings: ${name}] the transaction is sent as simulated and lands`, async (env) => {
@@ -1712,6 +1788,49 @@ for (const version of VERSIONS) {
         env.expect(await env.call({ footprintGuard: false }), { code: "transaction_failed", txid: "first", detail: "txFailed: invokeHostFunctionTrapped", sends: 1 });
         assert.equal(env.chain.count("simulateTransaction"), 1, "no retry was prepared");
         assert.equal(env.chain.count("getLedgerEntries"), 1);
+      });
+
+      // A one-subscriber batch whose only due charge fails in simulation (Pi RPC's stricter minimum balance) while
+      // the chain lets it through. The SAC then also writes the merchant's account, which the simulation never read,
+      // and, when the simulated failure was at the allowance step, the subscriber's account too.
+      const oneFailedCharge = (env: Env, step: "balance" | "allowance") => {
+        const c = env.chain;
+        c.total = 1;
+        c.dueIds = new Set([1]);
+        c.simFailed = 1;
+        const shared = [dataKey("SubReservedAmount", 290), dataKey("Service", 557), instanceKey(), instanceKey(NATIVE_SAC)];
+        if (step === "balance") {
+          c.simRo = [accountKey(subscriber), ...shared];
+          c.simRw = [dataKey("Sub", 290), sacAllowanceKey(subscriber)];
+        } else {
+          c.simRo = [...shared, sacAllowanceKey(subscriber)];
+          c.simRw = [dataKey("Sub", 290)];
+          c.simEvents = [chargeFailedEvent(subscriber)];
+        }
+        c.chargeWrites = [accountKey(env.merchant), accountKey(subscriber), sacAllowanceKey(subscriber), dataKey("Sub", 290)];
+      };
+      const hasKey = (keys: StellarSdk.xdr.LedgerKey[], key: StellarSdk.xdr.LedgerKey) =>
+        keys.some((k) => k.toXDR("base64") === key.toXDR("base64"));
+
+      for (const step of ["balance", "allowance"] as const) {
+        scenario(`[one subscriber, its only charge failed in simulation at the ${step} step, the chain lets it through] the guard adds the accounts and the first attempt lands`, async (env) => {
+          oneFailedCharge(env, step);
+          const v = env.value(await env.call());
+          assert.equal(env.chain.sentHashes().length, 1, "no retry");
+          assert.equal(v.firstAttempt, undefined);
+          assert.deepEqual(v.result, { charged: 1, failed: 0, skipped: 0, total: 1 });
+          const fp = footprintOf(env.chain.txs.get(v.txid)!);
+          assert.ok(hasKey(fp.rw, accountKey(env.merchant)), "merchant's account read-write");
+          assert.ok(hasKey(fp.rw, accountKey(subscriber)), "subscriber's account read-write");
+          assert.equal(fp.resources.diskReadBytes() > 432, true, "the added accounts' reads are reserved");
+        });
+      }
+
+      scenario("[footprintGuard off, one subscriber, its only charge failed in simulation, the chain lets it through] traps on the footprint and isn't retried", async (env) => {
+        oneFailedCharge(env, "balance");
+        env.expect(await env.call({ footprintGuard: false }), { code: "transaction_failed", txid: "first", detail: "txFailed: invokeHostFunctionTrapped", sends: 1 });
+        assert.equal(env.chain.count("simulateTransaction"), 1, "no retry was prepared");
+        assert.equal(env.chain.chargedIds.size, 0, "nobody was charged");
       });
 
       scenario("[footprintGuard off, first attempt trapped without a footprint diagnostic] the retry is sent as simulated", async (env) => {
