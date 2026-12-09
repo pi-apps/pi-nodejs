@@ -10,7 +10,7 @@
 ## What's new in 1.0.0
 
 - **Subscription processing:** `SmartContract.Subscription.process` collects due renewals from your server. [How to use it](#3-collect-subscription-renewals).
-- **Payouts fail closed:** `submitPayment` won't sign a second transaction for a payment whose first one may still land, `cancelPayment` checks the chain before cancelling, and every unclear outcome is reported as `unknown_error` with what you need to settle it. New: `resubmitPayment`, and `cancelPayment`'s second argument. Calls that 0.1.x allowed may now be refused: see [step 7 of Upgrading](#upgrading-from-01x-to-1x).
+- **Payouts fail closed:** within one `PiNetwork` instance, `submitPayment` won't sign a second transaction for a payment whose first one may still land, and `cancelPayment` checks the chain before cancelling (across processes or restarts, only when you pass back the stored `txid`/`maxTime`/`envelopeXdr`: see [Several processes or instances](#several-processes-or-instances)), and every unclear outcome is reported as `unknown_error` with what you need to settle it. New: `resubmitPayment`, and `cancelPayment`'s second argument. Calls that 0.1.x allowed may now be refused: see [step 7 of Upgrading](#upgrading-from-01x-to-1x).
 - **Clear errors:** payment methods throw `PiPaymentError` and subscription processing throws `PiSubscriptionError`, each with a `code`.
 - **ES modules and CommonJS:** both `import` and `require()` work.
 - **Updated dependencies:** `@stellar/stellar-sdk` 16 replaces `toml` with `smol-toml`, and Pi Platform API requests use `axios` 1.21.1 or later.
