@@ -17,18 +17,19 @@ Published under the npm `next` tag (`npm install pi-backend@next`). The default 
 
 ### Breaking changes
 
-- **Node.js 22.12 or later** is required: `@stellar/stellar-sdk` 16 needs Node.js 22, and `require("pi-backend")` loads ES-module-only dependencies, which Node.js supports from 22.12.
+- **Node.js 22.12 or later** is required. `@stellar/stellar-sdk` 16 needs Node.js 22 or later and its CommonJS build uses `require()` to load ES-module-only dependencies. Node.js 22 enables that support by default from 22.12. Apps on older Node.js can use 0.1.x.
+- Pi Blockchain requests (Horizon and Soroban RPC) go through `@stellar/stellar-sdk` 16's `fetch`-based client instead of axios, so they no longer follow `HTTP_PROXY`/`HTTPS_PROXY` by default. To route them through a proxy, start Node.js 22.21+ or 24.5+ with `NODE_USE_ENV_PROXY=1` or `--use-env-proxy` (24.0–24.4: only `NODE_USE_ENV_PROXY=1`). Node.js 22.12–22.20 and 23.x support neither; there, upgrade Node.js or set undici's `EnvHttpProxyAgent` as the global dispatcher in your app (see the README's upgrade notes). Pi Platform API requests still use axios.
 - The `PiNetwork` constructor no longer takes a third `options` argument (`{ baseUrl }`); the Platform API URL is always `https://api.minepi.com`.
 - Payment methods throw `PiPaymentError` (with a `code`) instead of plain `Error`s or raw axios errors, and validate their arguments up front (e.g. `missing_api_key`, `invalid_wallet_private_seed`).
 
 ### Changed
 
-- Dependencies: `@stellar/stellar-sdk` ^14.5.0 → ^16.4.1 (the Stellar SDK's LTS line) and `axios` ^1.8.4 → ^1.21.1. Loading 1.x on Node.js older than 22.12 throws an error that says so.
-- Pi Blockchain requests (Horizon and Soroban RPC) go through `@stellar/stellar-sdk` 16's `fetch`-based client instead of axios, so they no longer follow `HTTP_PROXY`/`HTTPS_PROXY` by default (see "Proxies" in the README's upgrade notes). Pi Platform API requests still use axios.
+- Dependencies: `@stellar/stellar-sdk` ^14.5.0 → ~16.4.1 (the Stellar SDK's LTS line) and `axios` ^1.8.4 → ^1.21.1. The Stellar SDK is held to 16.4.x patch releases, because the `rpcUrl` redirect guard and the error handling rely on how 16.4's HTTP client reports redirects and failed requests; a later minor version is taken only after it is checked. Loading 1.x on Node.js older than 22.12 throws an error that says so.
 
 ### Fixed
 
-- `npm audit` reported no vulnerabilities at release time: `@stellar/stellar-sdk` 16 replaces the `toml` package (high-severity advisories) with `smol-toml`, and `axios` requires 1.21.1 or later. (`@stellar/stellar-sdk` pins its own copy of `axios`, currently 1.20.0, for its network requests; a later advisory against it is fixed by updating the Stellar SDK, or with an `overrides` entry in your app.)
+- `npm audit` reported no vulnerabilities at release time. `@stellar/stellar-sdk` 16 replaces the `toml` package (high-severity advisories) with `smol-toml`. Pi Platform API requests use `axios` 1.21.1 or later. Stellar SDK 16.4.1 also installs its own copy of `axios` 1.20.0, which shows up in `npm audit`, but pi-backend's requests don't go through it: the SDK loads it only in its opt-in `@stellar/stellar-sdk/axios` and `@stellar/stellar-sdk/http-client/axios` entry points, which pi-backend doesn't import. Pi Blockchain requests use the Stellar SDK's default `fetch` client. A later advisory against that copy is fixed by updating the Stellar SDK, or with an `overrides` entry in your app.
+- Removing URL credentials from a `PiSubscriptionError`'s `detail` no longer runs past the end of a URL without credentials to a later `@` (for example in JSON text), which removed unrelated text.
 - The package's config file is found when the package is loaded as an ES module.
 - Dependencies are no longer bundled into the build, so the Stellar SDK's own `require()` calls keep working.
 - The type declarations resolve in TypeScript's `node10`, `node16`, `nodenext` and `bundler` modes, with or without `skipLibCheck`. The bare `types` and `utils` imports are now relative, and relative imports carry `.js` extensions. CommonJS consumers using conditional exports get their own declarations in `dist/cjs/`, avoiding TS1479 when TypeScript requires a CommonJS declaration.
