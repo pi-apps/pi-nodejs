@@ -121,7 +121,8 @@ let EVIL_PORT = 0;
 let seq: bigint;
 let balance: number;
 let ledgerNo: number;
-let historyElder: number;
+let historyElder: number | undefined; // undefined: the root leaves history_elder_ledger out
+let latestSequenceShown: "real" | "missing"; // "missing": the latest ledger's record has no sequence
 let clockOffsetMs: number;
 const landed = new Map<string, Landed>();
 const accounts = new Set<string>();
@@ -174,6 +175,7 @@ const resetWorld = () => {
   balance = START_BALANCE;
   ledgerNo = 100;
   historyElder = 1;
+  latestSequenceShown = "real";
   clockOffsetMs = 0;
   landed.clear();
   accounts.clear();
@@ -402,7 +404,8 @@ const horizonReply = (req: Req): Reply => {
   // Horizon's root: the oldest ledger it keeps history for (full history unless a test prunes it).
   if (req.method === "GET" && req.path === "/") return { status: 200, body: { history_elder_ledger: historyElder } };
   if (req.method === "GET" && req.path === "/ledgers") {
-    return { status: 200, body: { _embedded: { records: [{ sequence: ledgerNo, closed_at: new Date(now()).toISOString() }] }, _links: {} } };
+    const latest = { closed_at: new Date(now()).toISOString(), ...(latestSequenceShown === "real" ? { sequence: ledgerNo } : {}) };
+    return { status: 200, body: { _embedded: { records: [latest] }, _links: {} } };
   }
   if (req.method === "POST" && req.path === "/transactions") return applyTransaction(req.body, req.net);
   const lookup = /^\/transactions\/([0-9a-f]{64})$/.exec(req.path);
@@ -1670,6 +1673,51 @@ const suite = (flavor: Flavor) => {
       historyElder = 1;
       expectOk(await settle(() => pi.cancelPayment(PAYMENT_ID)));
       assert.equal(stored(PAYMENT_ID).status.cancelled, true);
+    });
+    // Horizon's history range can't be checked: no cancel, unknown_error with the txid, "call cancelPayment again later".
+    const historyUnchecked: Array<[string, () => void]> = [
+      ["the root answers 503", () => fault({ step: "root", kind: "status", status: 503, times: 1 })],
+      ["the connection to the root is reset", () => fault({ step: "root", kind: "reset-no-reply", times: 1 })],
+      ["the root never answers (deadline)", () => fault({ step: "root", kind: "never", times: 1 })],
+      ["the root answers HTML", () => fault({ step: "root", kind: "raw", status: 200, contentType: "text/html", body: "<html>ok</html>", times: 1 })],
+      ["the root has no history_elder_ledger", () => (historyElder = undefined)],
+      ["the latest ledger has no sequence", () => (latestSequenceShown = "missing")],
+    ];
+    for (const [label, arrange] of historyUnchecked) {
+      test(`${tag} HISTORY UNCHECKED (${label}): cancelPayment refuses with unknown_error (txid kept), says to call again later, nothing cancelled; a later call cancels`, async () => {
+        const pi = mkPi(L());
+        fault({ step: "submit", kind: "status", status: 503, times: 1 });
+        const err = expectError(L(), await settle(() => pi.submitPayment(PAYMENT_ID)), { code: "unknown_error", txid: "signed" });
+        assertSent(err);
+        clearFaults();
+        advanceClock(200);
+        arrange();
+        const refused = expectError(L(), await settle(() => pi.cancelPayment(PAYMENT_ID)), { code: "unknown_error", txid: err.txid });
+        assert.match(refused.message, /history range couldn't be checked.*Nothing was cancelled: call cancelPayment again later/);
+        assert.doesNotMatch(refused.message, /no longer keeps history/);
+        assert.equal(requestsOf("cancel"), 0);
+        assert.equal(stored(PAYMENT_ID).status.cancelled, false);
+        clearFaults();
+        historyElder = 1;
+        latestSequenceShown = "real";
+        expectOk(await settle(() => pi.cancelPayment(PAYMENT_ID)));
+        assert.equal(stored(PAYMENT_ID).status.cancelled, true);
+      });
+    }
+    test(`${tag} FULL HISTORY (history_elder_ledger 2) a year after the window: a stored-transaction cancel still checks and cancels; elder 3 is refused as pruned`, async () => {
+      fault({ step: "submit", kind: "status", status: 503, times: 1 });
+      const err = expectError(L(), await settle(() => mkPi(L()).submitPayment(PAYMENT_ID)), { code: "unknown_error", txid: "signed" });
+      assertSent(err);
+      clearFaults();
+      advanceClock(365 * 86400); // the estimate of the first possible ledger is now far below 2
+      historyElder = 3;
+      const pruned = expectError(L(), await settle(() => mkPi(L()).cancelPayment(PAYMENT_ID, { envelopeXdr: err.envelopeXdr })), { code: "unknown_error", txid: err.txid });
+      assert.match(pruned.message, /no longer keeps history/);
+      assert.equal(requestsOf("cancel"), 0);
+      historyElder = 2; // what Pi's Testnet and Mainnet Horizons report
+      expectOk(await settle(() => mkPi(L()).cancelPayment(PAYMENT_ID, { envelopeXdr: err.envelopeXdr })));
+      assert.equal(stored(PAYMENT_ID).status.cancelled, true);
+      assert.equal(landed.size, 0);
     });
     test(`${tag} RESTART CANCEL with a stored envelope signed by another wallet -> envelope_mismatch, nothing cancelled`, async () => {
       fault({ step: "submit", kind: "status", status: 503, times: 1 });
