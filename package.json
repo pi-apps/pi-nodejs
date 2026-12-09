@@ -66,7 +66,7 @@
     "typescript": "^5.8.3"
   },
   "dependencies": {
-    "@stellar/stellar-sdk": "^16.4.1",
+    "@stellar/stellar-sdk": "~16.4.1",
     "axios": "^1.21.1",
     "dotenv": "^16.5.0"
   },
