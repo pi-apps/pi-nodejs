@@ -376,3 +376,7 @@ To avoid it, run them one after the other (for example, run the scheduled `proce
 
 See documentation for the `getIncompleteServerPayments` above.
 
+
+### Install complains about `engines`, or the package fails to load
+
+1.x needs Node.js 22.12 or later: run `node -v` and upgrade Node. npm only warns (`EBADENGINE`), but Yarn 1 refuses to install (`The engine "node" is incompatible with this module`). If it installs anyway, loading it throws "pi-backend 1.x requires Node.js 22.12 or later". To stay on an older Node.js, use 0.1.x.
