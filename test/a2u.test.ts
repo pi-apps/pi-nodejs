@@ -2079,6 +2079,41 @@ describe("A2U cancelPayment: confirmed transactions and transactions the caller 
     assert.equal((pi as unknown as { sentTransactions: Map<string, unknown> }).sentTransactions.has(PAYMENT_ID), false);
   });
 
+  it("doesn't send when a cancel finds a stored transaction on chain while a submit for the payment is preparing", async (t) => {
+    const stored = await lostSubmit(new PiNetwork(API_KEY, appWallet.secret()));
+    warpClocks(t, pastWindow());
+    // The stub's account answer, delayed and with a later sequence number, so the new transaction differs from the
+    // stored one (the same transaction sent twice can't pay twice).
+    const delayed = (req: Request, delayMs: number): Reply => {
+      const replace = override;
+      override = null;
+      try {
+        const reply = route(req);
+        return { ...reply, body: { ...(reply.body as object), sequence: String(BigInt(SEQUENCE) + 5n) }, delayMs };
+      } finally {
+        override = replace;
+      }
+    };
+    override = (req) =>
+      req.path === `/transactions/${stored.txid}`
+        ? { status: 200, body: onChainRecord(stored), delayMs: 150 }
+        : req.path.startsWith("/accounts/")
+          ? delayed(req, 400)
+          : undefined;
+    submitReply = () => ({ status: 200, body: { successful: true } }); // never reached
+    requests = [];
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+    // The cancel starts first (a submit already running would refuse it), then a submit starts while it checks.
+    const cancelling = pi.cancelPayment(PAYMENT_ID, stored).catch((e: unknown) => e);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const submitting = pi.submitPayment(PAYMENT_ID).catch((e: unknown) => e);
+    assert.ok(refusedWith("payment_tx_present", stored.txid)(await cancelling));
+    const submitted = await submitting;
+    assert.ok(refusedWith("payment_already_has_linked_txid", stored.txid)(submitted), String(submitted));
+    assert.ok(requests.some((r) => r.path.startsWith("/accounts/")), "the submit got as far as building its transaction");
+    assert.equal(posts(), 0, "no second payment");
+  });
+
   it("after a restart, refuses to cancel while a stored transaction may still land, by txid and maxTime or by envelope", async () => {
     const stored = await lostSubmit(new PiNetwork(API_KEY, appWallet.secret()));
     const restarted = new PiNetwork(API_KEY, appWallet.secret());
