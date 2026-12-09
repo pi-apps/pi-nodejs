@@ -91,12 +91,23 @@ async function createTestnetPayment(pi, check) {
   return id;
 }
 
+// Set once the A2U payment's transaction is on chain: from then on, rerunning `a2u` or `all` pays again.
+let a2uSent = false;
+
 async function a2u() {
   const pi = new PiNetwork(need("PI_API_KEY"), need("PI_WALLET_SEED"));
   const id = await createTestnetPayment(pi, "a2u");
   const txid = await pi.submitPayment(id);
+  a2uSent = true;
   console.log("A2U submitted, txid:", txid);
-  const done = await pi.completePayment(id, txid);
+  let done;
+  try {
+    done = await pi.completePayment(id, txid);
+  } catch (e) {
+    // The funds moved; only the platform record is open. It blocks the app's next A2U payment until completed.
+    console.error(`A2U payment ${id} was paid (txid ${txid}) but not completed: call completePayment("${id}", "${txid}").`);
+    throw e;
+  }
   console.log("A2U completed, status:", done.status);
 }
 
@@ -140,7 +151,6 @@ if (!["a2u", "process", "cancel", "all"].includes(step)) {
   console.error(`Unknown step "${step}": use a2u, process, cancel or all`);
   process.exit(2);
 }
-let a2uDone = false;
 try {
   // Every variable the chosen steps need is checked before anything is sent, so a missing or malformed one stops the
   // run before the A2U payment. This doesn't cover runtime failures: if `process` fails after the A2U payment went
@@ -164,7 +174,6 @@ try {
   }
   if (step === "a2u" || step === "all") {
     await a2u();
-    a2uDone = true;
     if (step === "all") {
       console.log("A2U payment done. If `process` fails, rerun with `process` only: rerunning `all` sends another A2U payment.");
     }
@@ -177,8 +186,8 @@ try {
   } else {
     console.error(e);
   }
-  if (step === "all" && a2uDone) {
-    console.error("The A2U payment went through. Rerun with `process` only: rerunning `all` sends another A2U payment.");
+  if (a2uSent) {
+    console.error("The A2U payment went through. Don't rerun `a2u` or `all` (that sends another A2U payment); rerun `process` only.");
   }
   process.exit(1);
 }
