@@ -1,4 +1,5 @@
 import { after, before, beforeEach, describe, it } from "node:test";
+import type { TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { inspect } from "node:util";
 import http from "node:http";
@@ -72,7 +73,7 @@ type Request = { method: string; path: string; headers: http.IncomingHttpHeaders
 type Reply = { status: number; body: unknown; delayMs?: number };
 
 // Moves both the wall clock and the monotonic clock forward.
-const warpClocks = (t: { mock: { method: (...args: any[]) => unknown } }, ms: number) => {
+const warpClocks = (t: TestContext, ms: number) => {
   const wall = Date.now.bind(Date);
   const mono = performance.now.bind(performance);
   t.mock.method(Date, "now", () => wall() + ms);
@@ -827,7 +828,7 @@ describe("A2U submitPayment against a Horizon stub", () => {
   });
 
   it("doesn't confirm a payment from a success result of another kind of operation", async () => {
-    submitReply = (body) => ({
+    submitReply = () => ({
       status: 200,
       body: {
         hash: postedTransaction().hash().toString("hex"),
@@ -1110,7 +1111,8 @@ describe("A2U submitPayment against a Horizon stub", () => {
   });
 
   it("refuses a payment answer without a status, an absurd base fee, and answers for another payment", async () => {
-    const { status: _status, ...noStatus } = payment();
+    const noStatus: Partial<PaymentDTO> = payment();
+    delete noStatus.status;
     platformPayment = noStatus as PaymentDTO;
     const pi = new PiNetwork(API_KEY, appWallet.secret());
     await assert.rejects(
@@ -1151,7 +1153,8 @@ describe("A2U submitPayment against a Horizon stub", () => {
   });
 
   it("refuses a platform answer that doesn't say whether a transaction is linked", async () => {
-    const { transaction: _omitted, ...withoutTransaction } = payment();
+    const withoutTransaction: Partial<PaymentDTO> = payment();
+    delete withoutTransaction.transaction;
     platformPayment = withoutTransaction as PaymentDTO;
     const pi = new PiNetwork(API_KEY, appWallet.secret());
     await assert.rejects(

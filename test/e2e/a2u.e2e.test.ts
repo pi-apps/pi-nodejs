@@ -1,4 +1,5 @@
 import { afterEach, before, after, beforeEach, describe, it } from "node:test";
+import type { TestContext } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import http from "node:http";
@@ -11,6 +12,7 @@ import type { AddressInfo } from "node:net";
 import * as StellarSdk from "@stellar/stellar-sdk";
 import type PiNetworkType from "../../src/index.js";
 import type { PiPaymentError as PiPaymentErrorType } from "../../src/index.js";
+import type { PaymentArgs, PaymentDTO } from "../../src/types/index.js";
 
 /*
  * End-to-end failure matrix for the A2U payment flow of the BUILT package (dist/index.js and dist/index.cjs).
@@ -73,6 +75,16 @@ interface Landed {
   reply: Reply;
 }
 
+// A payment as the emulated platform stores it: the platform's PaymentDTO, with a linked transaction the tests set
+// without its _link. Some tests break the shape on purpose (see "PLATFORM PAYMENT ...").
+type EmuPayment = Omit<PaymentDTO, "transaction"> & { transaction: { txid: string; verified: boolean; _link?: string } | null };
+
+// Horizon's error body, as horizonError builds it.
+interface HorizonErrorBody {
+  status: number;
+  extras?: { result_codes: { transaction?: string; operations?: string[] } };
+}
+
 // Injected behaviour for the next request(s) of a step.
 interface Fault {
   step: StepKey;
@@ -112,7 +124,7 @@ let ledgerNo: number;
 let clockOffsetMs: number;
 const landed = new Map<string, Landed>();
 const accounts = new Set<string>();
-const payments = new Map<string, any>();
+const payments = new Map<string, EmuPayment>();
 let requests: Req[] = [];
 let evilRequests: Req[] = [];
 let faults: Fault[] = [];
@@ -128,7 +140,7 @@ performance.now = () => realPerfNow() + clockOffsetMs;
 const now = () => Date.now();
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
-const paymentFor = (id: string, over: Record<string, unknown> = {}): any => ({
+const paymentFor = (id: string, over: Partial<EmuPayment> = {}): EmuPayment => ({
   identifier: id,
   user_uid: "user-uid",
   amount: AMOUNT,
@@ -149,6 +161,12 @@ const paymentFor = (id: string, over: Record<string, unknown> = {}): any => ({
   network: TESTNET,
   ...over,
 });
+// The stored payment of an id that the test has set up.
+const stored = (id: string): EmuPayment => {
+  const p = payments.get(id);
+  assert.ok(p, `the emulator has no payment ${id}`);
+  return p;
+};
 
 const resetWorld = () => {
   seq = START_SEQ;
@@ -244,7 +262,8 @@ const applyTransaction = (formBody: string, net: "testnet" | "mainnet"): Reply =
   if (!signed) return horizonError(400, { transaction: "tx_bad_auth" }, envelope ?? undefined);
   const fee = Number(tx.fee) / 1e7;
   if (balance < fee) return horizonError(400, { transaction: "tx_insufficient_balance" }, envelope ?? undefined);
-  const [op] = tx.operations as any[];
+  const [op] = tx.operations;
+  const payOp = op?.type === "payment" ? op : undefined;
   const memo = String(tx.memo.value ?? "");
   const record = (successful: boolean, reply: Reply, amount: number, destination: string): Reply => {
     seq += 1n;
@@ -253,13 +272,13 @@ const applyTransaction = (formBody: string, net: "testnet" | "mainnet"): Reply =
     landed.set(hash, { hash, ledger: ledgerNo, successful, memo, destination, amount, source: tx.source, reply });
     return reply;
   };
-  const amount = Number(op?.amount ?? 0);
-  if (op?.type === "payment") {
-    if (!accounts.has(op.destination)) {
-      return record(false, horizonError(400, { transaction: "tx_failed", operations: ["op_no_destination"] }, envelope ?? undefined), amount, op.destination);
+  const amount = Number(payOp?.amount ?? 0);
+  if (payOp) {
+    if (!accounts.has(payOp.destination)) {
+      return record(false, horizonError(400, { transaction: "tx_failed", operations: ["op_no_destination"] }, envelope ?? undefined), amount, payOp.destination);
     }
     if (amount > balance) {
-      return record(false, horizonError(400, { transaction: "tx_failed", operations: ["op_underfunded"] }, envelope ?? undefined), amount, op.destination);
+      return record(false, horizonError(400, { transaction: "tx_failed", operations: ["op_underfunded"] }, envelope ?? undefined), amount, payOp.destination);
     }
     balance -= amount;
   }
@@ -267,7 +286,7 @@ const applyTransaction = (formBody: string, net: "testnet" | "mainnet"): Reply =
     status: 200,
     body: { id: hash, hash, successful: true, ledger: ledgerNo + 1, result_xdr: successResultXdr() },
   };
-  return record(true, reply, amount, op?.destination);
+  return record(true, reply, amount, payOp?.destination ?? "");
 };
 
 // Builds, signs and lands a valid payment transaction straight in the ledger (a payment sent "outside" the call under test).
@@ -668,13 +687,13 @@ const named = (name: string): { name: string; opts: { todo?: string } } => {
   const hit = BUGS.find(([re]) => re.test(name));
   return hit ? { name: `BUG: ${name}`, opts: { todo: `BUG: ${hit[1]}` } } : { name, opts: {} };
 };
-const test = (name: string, fn: (t: any) => Promise<void> | void) => {
+const test = (name: string, fn: (t: TestContext) => Promise<void> | void) => {
   const n = named(name);
   it(n.name, n.opts, fn);
 };
 
-type Outcome = { ok: true; value: any } | { ok: false; error: any };
-const settle = async (fn: () => Promise<any>): Promise<Outcome> => {
+type Outcome<T = unknown> = { ok: true; value: T } | { ok: false; error: unknown };
+const settle = async <T>(fn: () => Promise<T>): Promise<Outcome<T>> => {
   let timer: NodeJS.Timeout | undefined;
   const hang = new Promise<never>((_, reject) => {
     timer = setTimeout(() => reject(new Error(`HANG: call did not settle within ${WATCHDOG_MS} ms`)), WATCHDOG_MS);
@@ -688,12 +707,16 @@ const settle = async (fn: () => Promise<any>): Promise<Outcome> => {
   }
 };
 
+// A property of a value that may not be an object.
+const field = (value: unknown, key: string): unknown =>
+  typeof value === "object" && value !== null ? (value as Record<string, unknown>)[key] : undefined;
+
 const secretsIn = (value: unknown): string[] => {
   const dump: string[] = [];
   try {
     dump.push(inspect(value, { depth: 12, showHidden: true }));
     dump.push(JSON.stringify(value, Object.getOwnPropertyNames(value as object)));
-    dump.push(String((value as any)?.stack ?? ""), String((value as any)?.message ?? ""));
+    dump.push(String(field(value, "stack") ?? ""), String(field(value, "message") ?? ""));
   } catch {
     /* ignore */
   }
@@ -725,7 +748,7 @@ const unsignedErr = (def: { fault: string }, code: string): ErrExpect =>
 
 const expectError = (lib: Lib, o: Outcome, e: ErrExpect) => {
   assert.ok(!o.ok, `expected a ${e.code} error but the call resolved with ${inspect(o.ok ? o.value : null, { depth: 2 }).slice(0, 300)}`);
-  const err = (o as { error: any }).error;
+  const err = o.ok ? undefined : o.error;
   assert.ok(err instanceof lib.PiPaymentError, `expected a PiPaymentError but got ${inspect(err, { depth: 1 }).slice(0, 400)}`);
   assert.equal(err.code, e.code, `error code (message: ${err.message})`);
   assert.deepEqual(secretsIn(err), [], "secret leaked into the error");
@@ -736,23 +759,36 @@ const expectError = (lib: Lib, o: Outcome, e: ErrExpect) => {
   else if (e.txid !== undefined) assert.equal(err.txid, e.txid);
   if (e.paymentId === "none") assert.equal(err.paymentId, undefined);
   else if (e.paymentId !== undefined) assert.equal(err.paymentId, e.paymentId);
-  return err as any;
+  return err;
 };
 // A payment the platform has completed carries its linked txid, so the SDK reports payment_already_has_linked_txid
 // (with that txid) before it looks at developer_completed; both mean "nothing was sent, the payment is done".
 const expectPaymentClosed = (lib: Lib, o: Outcome, txid: string) => {
   assert.ok(!o.ok, "a closed payment must not be paid again");
-  const err = (o as { error: any }).error;
+  const err = o.ok ? undefined : o.error;
   assert.ok(err instanceof lib.PiPaymentError, `got ${inspect(err, { depth: 1 }).slice(0, 300)}`);
   assert.ok(["payment_already_has_linked_txid", "already_completed"].includes(err.code), `code ${err.code}`);
   if (err.code === "payment_already_has_linked_txid") assert.equal(err.txid, txid);
 };
-const expectOk = (o: Outcome) => {
-  assert.ok(o.ok, `expected success but got ${inspect((o as any).error, { depth: 1 }).slice(0, 400)}`);
-  return (o as { value: any }).value;
+const expectOk = <T>(o: Outcome<T>): T => {
+  if (!o.ok) assert.fail(`expected success but got ${inspect(o.error, { depth: 1 }).slice(0, 400)}`);
+  return o.value;
 };
 
+// An error raised after signing carries the transaction's hash.
+function assertSigned(err: PiPaymentErrorType): asserts err is PiPaymentErrorType & { txid: string } {
+  assert.equal(typeof err.txid, "string", "the error must carry the signed transaction's hash");
+}
+// An error raised after signing carries what a recovery needs: the transaction's hash and its signed envelope.
+function assertSent(err: PiPaymentErrorType): asserts err is PiPaymentErrorType & { txid: string; envelopeXdr: string } {
+  assert.equal(typeof err.txid, "string", "the error must carry the signed transaction's hash");
+  assert.equal(typeof err.envelopeXdr, "string", "the error must carry the signed envelope");
+}
+
 const mkPi = (lib: Lib, seed = appWallet.secret()) => new lib.PiNetwork(API_KEY, seed);
+// Calls a payment method with an id of any type, as a JavaScript caller can (completePayment also gets a txid).
+const callWithId = (pi: PiNetworkType, method: "submitPayment" | "getPayment" | "cancelPayment" | "completePayment", id: unknown) =>
+  (pi[method] as (this: PiNetworkType, id: unknown, txid: string) => Promise<unknown>).call(pi, id, "t".repeat(64));
 const fault = (f: Fault) => faults.push(f);
 const clearFaults = () => (faults = []);
 const advanceClock = (seconds: number) => (clockOffsetMs += seconds * 1000);
@@ -779,7 +815,7 @@ const PLATFORM_ERROR: Record<number, string> = {
 type StepDef = {
   name: string;
   fault: StepKey; // the request the fault is injected on
-  drive: (pi: PiNetworkType) => Promise<any>;
+  drive: (pi: PiNetworkType) => Promise<unknown>;
   signed: boolean; // a transaction has been signed by the time this request is made
   direct: boolean; // a platform call made directly (not inside submitPayment)
   deadline: number;
@@ -830,13 +866,14 @@ const suite = (flavor: Flavor) => {
       assert.equal(tx.sequence, (START_SEQ + 1n).toString());
       assert.equal(tx.memo.value?.toString(), id);
       assert.equal(tx.operations.length, 1);
-      const op = tx.operations[0] as any;
+      const op = tx.operations[0];
+      assert.ok(op.type === "payment", `operation type ${op.type}`);
       assert.equal(op.destination, user.publicKey());
       assert.equal(op.amount, "1.5000000");
       assert.ok(Math.abs(Number(tx.timeBounds!.maxTime) - (Math.floor(now() / 1000) + 180)) <= 5, "180 s validity window");
       const done = expectOk(await settle(() => pi.completePayment(id, txid)));
       assert.equal(done.status.developer_completed, true);
-      assert.equal(done.transaction.txid, txid);
+      assert.equal(done.transaction?.txid, txid);
       assert.equal(successfulPaymentsFor(id).length, 1);
       assert.equal(piPaidFor(id), AMOUNT);
       assert.deepEqual(expectOk(await settle(() => pi.getIncompleteServerPayments())), []);
@@ -988,7 +1025,7 @@ const suite = (flavor: Flavor) => {
       });
     }
     test(`${tag} STATUS 400 payment_tx_present on cancelPayment -> payment_tx_present`, async () => {
-      payments.get(PAYMENT_ID).transaction = { txid: "a".repeat(64), verified: false };
+      stored(PAYMENT_ID).transaction = { txid: "a".repeat(64), verified: false };
       expectError(L(), await settle(() => mkPi(L()).cancelPayment(PAYMENT_ID)), { code: "payment_tx_present" });
     });
   });
@@ -1026,7 +1063,7 @@ const suite = (flavor: Flavor) => {
           fault(kind.fault(def));
           const started = Date.now();
           const o = await settle(() => def.drive(pi));
-          if (key === "submit>fee" && !o.ok && (o.error as any)?.code === "tx_insufficient_fee") {
+          if (key === "submit>fee" && !o.ok && field(o.error, "code") === "tx_insufficient_fee") {
             // NOTE: an unusable fee_stats answer (not JSON, empty, ...) makes stellar-sdk's fetchBaseFee fall back to 100
             // stroops, so the SDK signs and sends a transaction the chain rejects. Not fail-fast, but the outcome is
             // definite, specific, carries the txid, and nothing is lost.
@@ -1065,9 +1102,9 @@ const suite = (flavor: Flavor) => {
           assert.equal(value, lastHash());
           assert.equal(successfulPaymentsFor(PAYMENT_ID).length, 1);
         }
-        if (key === "complete") assert.equal(value.status.developer_completed, true);
-        if (key === "cancel") assert.equal(value.status.cancelled, true);
-        if (key === "getPayment") assert.equal(value.identifier, PAYMENT_ID);
+        if (key === "complete") assert.equal((value as PaymentDTO).status.developer_completed, true);
+        if (key === "cancel") assert.equal((value as PaymentDTO).status.cancelled, true);
+        if (key === "getPayment") assert.equal((value as PaymentDTO).identifier, PAYMENT_ID);
       });
 
       test(`${tag} connection refused on ${stepDefs()[key].name} -> unknown_error${stepDefs()[key].signed ? " with txid, and the guard keeps the payment blocked (a refusal can't be told from a lost reply)" : ", no txid"}`, async () => {
@@ -1147,14 +1184,14 @@ const suite = (flavor: Flavor) => {
     }
 
     test(`${tag} submitPayment: platform payment answer without the transaction field -> unknown_error, nothing sent`, async () => {
-      const p = paymentFor(PAYMENT_ID);
+      const p: Partial<EmuPayment> = paymentFor(PAYMENT_ID);
       delete p.transaction;
       fault({ step: "getPayment", kind: "status", status: 200, body: p });
       expectError(L(), await settle(() => mkPi(L()).submitPayment(PAYMENT_ID)), { code: "unknown_error", txid: "none" });
       expectNothingSent();
     });
     test(`${tag} submitPayment: platform payment answer without any status object -> unknown_error, nothing sent`, async () => {
-      const p = paymentFor(PAYMENT_ID);
+      const p: Partial<EmuPayment> = paymentFor(PAYMENT_ID);
       delete p.status;
       fault({ step: "getPayment", kind: "status", status: 200, body: p });
       expectError(L(), await settle(() => mkPi(L()).submitPayment(PAYMENT_ID)), { code: "unknown_error", txid: "none" });
@@ -1270,7 +1307,7 @@ const suite = (flavor: Flavor) => {
       const envelope = new URLSearchParams(requests.find((r) => r.path === "/transactions")!.body).get("tx")!;
       const again = applyTransaction(`tx=${encodeURIComponent(envelope)}`, "testnet");
       assert.equal(again.status, 200);
-      assert.equal((again.body as any).hash, txid);
+      assert.equal(field(again.body, "hash"), txid);
       assert.equal(successfulPaymentsFor(PAYMENT_ID).length, 1);
       // rebuilt: same payment, new timebounds -> same sequence consumed
       const account = new StellarSdk.Account(appWallet.publicKey(), START_SEQ.toString());
@@ -1279,13 +1316,13 @@ const suite = (flavor: Flavor) => {
         .addMemo(StellarSdk.Memo.text(PAYMENT_ID))
         .build();
       rebuilt.sign(appWallet);
-      assert.equal((applyTransaction(`tx=${encodeURIComponent(rebuilt.toEnvelope().toXDR("base64"))}`, "testnet").body as any).extras.result_codes.transaction, "tx_bad_seq");
+      assert.equal((applyTransaction(`tx=${encodeURIComponent(rebuilt.toEnvelope().toXDR("base64"))}`, "testnet").body as HorizonErrorBody).extras?.result_codes.transaction, "tx_bad_seq");
       advanceClock(181);
       const stale = new StellarSdk.TransactionBuilder(new StellarSdk.Account(appWallet.publicKey(), seq.toString()), { fee: String(BASE_FEE), networkPassphrase: TESTNET, timebounds: { minTime: 0, maxTime: Math.floor(now() / 1000) - 1 } })
         .addOperation(StellarSdk.Operation.payment({ destination: user.publicKey(), asset: StellarSdk.Asset.native(), amount: "1.5" }))
         .build();
       stale.sign(appWallet);
-      assert.equal((applyTransaction(`tx=${encodeURIComponent(stale.toEnvelope().toXDR("base64"))}`, "testnet").body as any).extras.result_codes.transaction, "tx_too_late");
+      assert.equal((applyTransaction(`tx=${encodeURIComponent(stale.toEnvelope().toXDR("base64"))}`, "testnet").body as HorizonErrorBody).extras?.result_codes.transaction, "tx_too_late");
     });
   });
 
@@ -1306,6 +1343,7 @@ const suite = (flavor: Flavor) => {
         const pi = mkPi(L());
         fault(f);
         const err = expectError(L(), await settle(() => pi.submitPayment(PAYMENT_ID)), { code: "unknown_error", txid: "signed", paymentId: PAYMENT_ID });
+        assertSigned(err);
         assert.equal(successfulPaymentsFor(PAYMENT_ID).length, 1, "it landed");
         assert.ok(landed.has(err.txid), "the reported txid is the one on chain");
         assert.equal(posts(), 1);
@@ -1332,6 +1370,7 @@ const suite = (flavor: Flavor) => {
       fault({ step: "submit", kind: "delay", ms: SUBMIT_TIMEOUT_MS + 200 });
       const started = Date.now();
       const err = expectError(L(), await settle(() => pi.submitPayment(PAYMENT_ID)), { code: "unknown_error", txid: "signed" });
+      assertSigned(err);
       assert.ok(Date.now() - started < SUBMIT_TIMEOUT_MS + 150, "returned at the deadline, not when the server finally answered");
       assert.equal(landed.size, 0, "not landed yet at the deadline");
       clearFaults();
@@ -1362,6 +1401,7 @@ const suite = (flavor: Flavor) => {
       const pi = mkPi(L());
       fault({ step: "submit", kind: "status", status: 504, landFirst: true, times: 1 });
       const err = expectError(L(), await settle(() => pi.submitPayment(PAYMENT_ID)), { code: "unknown_error", txid: "signed" });
+      assertSent(err);
       fault({ step: "complete", kind: "status", status: 500, times: 1 });
       expectError(L(), await settle(() => pi.completePayment(PAYMENT_ID, err.txid)), { code: "unknown_error" });
       expectError(L(), await settle(() => pi.submitPayment(PAYMENT_ID)), { code: "payment_already_has_linked_txid", txid: err.txid });
@@ -1373,8 +1413,8 @@ const suite = (flavor: Flavor) => {
       const pi = mkPi(L());
       const txid = expectOk(await settle(() => pi.submitPayment(PAYMENT_ID)));
       // the platform applies the completion, the answer is lost
-      payments.get(PAYMENT_ID).status.developer_completed = true;
-      payments.get(PAYMENT_ID).transaction = { txid, verified: true };
+      stored(PAYMENT_ID).status.developer_completed = true;
+      stored(PAYMENT_ID).transaction = { txid, verified: true };
       fault({ step: "complete", kind: "reset-no-reply", times: 1 });
       expectError(L(), await settle(() => pi.completePayment(PAYMENT_ID, txid)), { code: "unknown_error" });
       expectError(L(), await settle(() => pi.completePayment(PAYMENT_ID, txid)), { code: "already_completed" });
@@ -1455,6 +1495,7 @@ const suite = (flavor: Flavor) => {
     test(`${tag} RESTART RECOVERY landed but the reply was lost: a new instance resubmits the error's envelope -> the same txid, still one payment; again -> the same; completePayment settles`, async () => {
       fault({ step: "submit", kind: "status", status: 504, landFirst: true, times: 1 });
       const err = expectError(L(), await settle(() => mkPi(L()).submitPayment(PAYMENT_ID)), { code: "unknown_error", txid: "signed" });
+      assertSent(err);
       assert.equal(typeof err.envelopeXdr, "string");
       assert.equal(err.envelopeXdr, new URLSearchParams(requests.find((r) => r.path === "/transactions")!.body).get("tx"));
       clearFaults();
@@ -1472,6 +1513,7 @@ const suite = (flavor: Flavor) => {
     test(`${tag} RESTART RECOVERY never landed (503): a new instance resubmits the envelope -> it lands once; a third instance resubmitting gets the same txid, no second payment`, async () => {
       fault({ step: "submit", kind: "status", status: 503, times: 1 });
       const err = expectError(L(), await settle(() => mkPi(L()).submitPayment(PAYMENT_ID)), { code: "unknown_error", txid: "signed" });
+      assertSent(err);
       assert.equal(landed.size, 0);
       clearFaults();
       assert.equal(expectOk(await settle(() => mkPi(L()).resubmitPayment(PAYMENT_ID, err.envelopeXdr))), err.txid);
@@ -1482,6 +1524,7 @@ const suite = (flavor: Flavor) => {
     test(`${tag} RESTART RECOVERY the sequence was used by another transaction: the resubmission gets tx_bad_seq with the envelope, the guard is kept, nothing more is paid`, async () => {
       fault({ step: "submit", kind: "status", status: 503, times: 1 });
       const err = expectError(L(), await settle(() => mkPi(L()).submitPayment(PAYMENT_ID)), { code: "unknown_error", txid: "signed" });
+      assertSent(err);
       clearFaults();
       payments.set("pay-b", paymentFor("pay-b"));
       landDirect("pay-b"); // another payment from the wallet consumes the sequence number
@@ -1497,6 +1540,7 @@ const suite = (flavor: Flavor) => {
     test(`${tag} RESTART RECOVERY after the envelope's maxTime: envelope_expired with its txid and maxTime, nothing posted`, async () => {
       fault({ step: "submit", kind: "status", status: 503, times: 1 });
       const err = expectError(L(), await settle(() => mkPi(L()).submitPayment(PAYMENT_ID)), { code: "unknown_error", txid: "signed" });
+      assertSent(err);
       clearFaults();
       advanceClock(181);
       const before = posts();
@@ -1508,6 +1552,7 @@ const suite = (flavor: Flavor) => {
     test(`${tag} RESTART RECOVERY an envelope signed by another wallet, or for another payment, is refused (envelope_mismatch), nothing posted`, async () => {
       fault({ step: "submit", kind: "status", status: 503, times: 1 });
       const err = expectError(L(), await settle(() => mkPi(L()).submitPayment(PAYMENT_ID)), { code: "unknown_error", txid: "signed" });
+      assertSent(err);
       clearFaults();
       const original = new StellarSdk.Transaction(err.envelopeXdr, TESTNET);
       const forged = StellarSdk.TransactionBuilder.cloneFrom(original).build();
@@ -1535,7 +1580,7 @@ const suite = (flavor: Flavor) => {
     });
     test(`${tag} PROCESS RESTART after the platform linked the txid: payment_already_has_linked_txid with the linked txid, nothing sent`, async () => {
       const txid = expectOk(await settle(() => mkPi(L()).submitPayment(PAYMENT_ID)));
-      payments.get(PAYMENT_ID).transaction = { txid, verified: false };
+      stored(PAYMENT_ID).transaction = { txid, verified: false };
       const before = posts();
       expectError(L(), await settle(() => mkPi(L()).submitPayment(PAYMENT_ID)), { code: "payment_already_has_linked_txid", txid, paymentId: PAYMENT_ID });
       assert.equal(posts(), before);
@@ -1557,7 +1602,7 @@ const suite = (flavor: Flavor) => {
       payments.clear();
       const pi = mkPi(L());
       const id = expectOk(await settle(() => pi.createPayment({ amount: AMOUNT, memo: "m", metadata: {}, uid: "user-uid" })));
-      payments.get(id).status.user_cancelled = true; // the user cancelled in the Pi Browser
+      stored(id).status.user_cancelled = true; // the user cancelled in the Pi Browser
       expectError(L(), await settle(() => pi.submitPayment(id)), { code: "cancelled_payment", paymentId: id });
       assert.equal(posts(), 0);
       assert.equal(landed.size, 0);
@@ -1566,8 +1611,8 @@ const suite = (flavor: Flavor) => {
       payments.clear();
       const pi = mkPi(L());
       const id = expectOk(await settle(() => pi.createPayment({ amount: AMOUNT, memo: "m", metadata: {}, uid: "user-uid" })));
-      payments.get(id).status.developer_completed = true;
-      payments.get(id).transaction = { txid: "b".repeat(64), verified: true };
+      stored(id).status.developer_completed = true;
+      stored(id).transaction = { txid: "b".repeat(64), verified: true };
       const o = await settle(() => pi.submitPayment(id));
       assert.ok(!o.ok, "money must not be sent for an already completed payment");
       assert.equal(posts(), 0);
@@ -1593,7 +1638,7 @@ const suite = (flavor: Flavor) => {
 
   // ---- 8. payment states and wrong inputs ---------------------------------------------------------------------------
   describe(`${tag} payment states, wrong seed, invalid arguments`, () => {
-    const states: Array<[string, (p: any) => void, string, string | undefined]> = [
+    const states: Array<[string, (p: EmuPayment) => void, string, string | undefined]> = [
       ["cancelled by the developer", (p) => (p.status.cancelled = true), "cancelled_payment", undefined],
       ["cancelled by the user", (p) => (p.status.user_cancelled = true), "cancelled_payment", undefined],
       ["already completed", (p) => (p.status.developer_completed = true), "already_completed", undefined],
@@ -1601,7 +1646,7 @@ const suite = (flavor: Flavor) => {
     ];
     for (const [label, mutate, code, txid] of states) {
       test(`${tag} PAYMENT STATE ${label} -> ${code}, nothing sent and no account load`, async () => {
-        mutate(payments.get(PAYMENT_ID));
+        mutate(stored(PAYMENT_ID));
         expectError(L(), await settle(() => mkPi(L()).submitPayment(PAYMENT_ID)), { code, paymentId: PAYMENT_ID, txid: txid ?? "none" });
         assert.equal(requests.filter((r) => r.path !== `/v2/payments/${PAYMENT_ID}`).length, 0);
       });
@@ -1622,18 +1667,17 @@ const suite = (flavor: Flavor) => {
       expectNothingSent();
     });
     for (const [label, mutate] of [
-      ["to_address is not a valid address", (p: any) => (p.to_address = "GNOTANADDRESS")],
-      ["amount is not a number", (p: any) => (p.amount = "abc")],
-      ["amount is zero", (p: any) => (p.amount = 0)],
-      ["amount is negative", (p: any) => (p.amount = -1)],
-      ["network is missing", (p: any) => delete p.network],
-      ["identifier is longer than a 28-byte text memo", (p: any) => (p.identifier = "x".repeat(40))],
-    ] as Array<[string, (p: any) => void]>) {
+      ["to_address is not a valid address", (p: Record<string, unknown>) => (p.to_address = "GNOTANADDRESS")],
+      ["amount is not a number", (p: Record<string, unknown>) => (p.amount = "abc")],
+      ["amount is zero", (p: Record<string, unknown>) => (p.amount = 0)],
+      ["amount is negative", (p: Record<string, unknown>) => (p.amount = -1)],
+      ["network is missing", (p: Record<string, unknown>) => delete p.network],
+      ["identifier is longer than a 28-byte text memo", (p: Record<string, unknown>) => (p.identifier = "x".repeat(40))],
+    ] as Array<[string, (p: Record<string, unknown>) => void]>) {
       test(`${tag} PLATFORM PAYMENT ${label} -> unknown_error before anything is signed, nothing sent`, async () => {
         const id = label.startsWith("identifier") ? "x".repeat(40) : PAYMENT_ID;
         payments.set(id, paymentFor(id));
-        mutate(payments.get(id));
-        payments.set(id, payments.get(id));
+        mutate(stored(id));
         expectError(L(), await settle(() => mkPi(L()).submitPayment(id)), { code: "unknown_error", txid: "none" });
         expectNothingSent();
       });
@@ -1653,15 +1697,13 @@ const suite = (flavor: Flavor) => {
     for (const method of ["submitPayment", "getPayment", "cancelPayment", "completePayment"] as const) {
       for (const [label, id] of badIds) {
         test(`${tag} INVALID ARG ${method}(${label}) -> payment_not_found, no request sent`, async () => {
-          const pi: any = mkPi(L());
-          expectError(L(), await settle(() => pi[method](id, "t".repeat(64))), { code: "payment_not_found" });
+          expectError(L(), await settle(() => callWithId(mkPi(L()), method, id)), { code: "payment_not_found" });
           assert.equal(requests.length, 0);
         });
       }
       for (const evilId of ["../..", "../../v2/me", "a/b", "x?y=1", "x#frag", "x%2F..", "a b"]) {
         test(`${tag} INVALID ARG ${method}('${evilId}') -> payment_not_found from the platform, the request stays under /v2/payments/<one segment>`, async () => {
-          const pi: any = mkPi(L());
-          expectError(L(), await settle(() => pi[method](evilId, "t".repeat(64))), { code: "payment_not_found" });
+          expectError(L(), await settle(() => callWithId(mkPi(L()), method, evilId)), { code: "payment_not_found" });
           for (const r of requests) {
             if (method === "submitPayment" && r.path !== `/v2/payments/${encodeURIComponent(evilId)}`) continue;
             assert.match(r.rawPath, /^\/v2\/payments\/[^/]+(\/(complete|cancel))?$/, `path ${r.rawPath}`);
@@ -1673,13 +1715,13 @@ const suite = (flavor: Flavor) => {
     for (const [label, txid] of [["undefined", undefined], ["null", null], ["a number", 5], ["an object", {}]] as Array<[string, unknown]>) {
       test(`${tag} INVALID ARG completePayment txid ${label} -> missing_txid from the platform, nothing completed`, async () => {
         expectError(L(), await settle(() => mkPi(L()).completePayment(PAYMENT_ID, txid as string)), { code: "missing_txid" });
-        assert.equal(payments.get(PAYMENT_ID).status.developer_completed, false);
+        assert.equal(stored(PAYMENT_ID).status.developer_completed, false);
       });
     }
     test(`${tag} completePayment with a txid that is not on chain -> verification_failed with verificationError, nothing completed`, async () => {
       const err = expectError(L(), await settle(() => mkPi(L()).completePayment(PAYMENT_ID, "d".repeat(64))), { code: "verification_failed" });
       assert.ok(err.verificationError);
-      assert.equal(payments.get(PAYMENT_ID).status.developer_completed, false);
+      assert.equal(stored(PAYMENT_ID).status.developer_completed, false);
     });
     test(`${tag} completePayment with the txid of a payment for another memo -> txid_mismatch, nothing completed`, async () => {
       payments.set("pay-b", paymentFor("pay-b"));
@@ -1689,7 +1731,7 @@ const suite = (flavor: Flavor) => {
     test(`${tag} wrong API key -> unauthorized on every platform call, nothing sent`, async () => {
       const pi = new (L().PiNetwork)("wrong-key-XYZ", appWallet.secret());
       for (const call of [() => pi.getPayment(PAYMENT_ID), () => pi.submitPayment(PAYMENT_ID), () => pi.cancelPayment(PAYMENT_ID), () => pi.completePayment(PAYMENT_ID, "a")]) {
-        const err = expectError(L(), await settle(call), { code: "unauthorized" });
+        const err = expectError(L(), await settle<unknown>(call), { code: "unauthorized" });
         assert.ok(!inspect(err, { depth: 8 }).includes("wrong-key-XYZ"));
       }
       expectNothingSent();
@@ -1705,9 +1747,9 @@ const suite = (flavor: Flavor) => {
       ["numeric api key", [123, appWallet.secret()]],
     ] as Array<[string, unknown[]]>) {
       test(`${tag} INVALID ARG constructor with ${label} -> a PiPaymentError without the secret`, () => {
-        let thrown: any;
+        let thrown: unknown;
         try {
-          new (L().PiNetwork as any)(...args);
+          Reflect.construct(L().PiNetwork, args);
         } catch (e) {
           thrown = e;
         }
@@ -1780,7 +1822,7 @@ const suite = (flavor: Flavor) => {
       const err = expectError(L(), await settle(() => pi.createPayment(args)), { code: "ongoing_payment_found" });
       assert.equal(err.payment?.identifier, PAYMENT_ID);
       const list = expectOk(await settle(() => pi.getIncompleteServerPayments()));
-      assert.deepEqual(list.map((p: any) => p.identifier), [PAYMENT_ID]);
+      assert.deepEqual(list.map((p) => p.identifier), [PAYMENT_ID]);
     });
     for (const [label, bad] of [
       ["null", null],
@@ -1795,8 +1837,8 @@ const suite = (flavor: Flavor) => {
       ["numeric uid", { amount: 1, memo: "m", metadata: {}, uid: 7 }],
     ] as Array<[string, unknown]>) {
       test(`${tag} INVALID ARG createPayment(${label}) -> a specific validation code, no request sent`, async () => {
-        const o = await settle(() => mkPi(L()).createPayment(bad as any));
-        const err = (o as any).error;
+        const o = await settle(() => mkPi(L()).createPayment(bad as PaymentArgs));
+        const err = o.ok ? undefined : o.error;
         assert.ok(err instanceof L().PiPaymentError, `got ${inspect(err)}`);
         assert.notEqual(err.code, "unknown_error");
         assert.equal(requests.length, 0);
