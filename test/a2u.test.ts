@@ -2109,9 +2109,30 @@ describe("A2U cancelPayment: confirmed transactions and transactions the caller 
     const submitting = pi.submitPayment(PAYMENT_ID).catch((e: unknown) => e);
     assert.ok(refusedWith("payment_tx_present", stored.txid)(await cancelling));
     const submitted = await submitting;
-    assert.ok(refusedWith("payment_already_has_linked_txid", stored.txid)(submitted), String(submitted));
-    assert.ok(requests.some((r) => r.path.startsWith("/accounts/")), "the submit got as far as building its transaction");
+    // Refused while the cancel runs (the refusal in sendSigned, after the build, is the second line of defence).
+    assert.ok(refusedWith("cancelled_payment")(submitted), String(submitted));
     assert.equal(posts(), 0, "no second payment");
+  });
+
+  it("refuses a submit that starts while a cancel is still checking a stored transaction, whatever answers first", async (t) => {
+    const stored = await lostSubmit(new PiNetwork(API_KEY, appWallet.secret()));
+    warpClocks(t, pastWindow());
+    // The lookup answers late: without the refusal the submit would send before the cancel finds T1 on chain.
+    override = (req) =>
+      req.path === `/transactions/${stored.txid}` ? { status: 200, body: onChainRecord(stored), delayMs: 300 } : undefined;
+    requests = [];
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+    const cancelling = pi.cancelPayment(PAYMENT_ID, stored).catch((e: unknown) => e);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await assert.rejects(pi.submitPayment(PAYMENT_ID), (err: unknown) => {
+      assert.ok(err instanceof PiPaymentError);
+      assert.equal(err.code, "cancelled_payment");
+      assert.match(err.message, /A cancelPayment for this payment is running/);
+      return true;
+    });
+    assert.ok(refusedWith("payment_tx_present", stored.txid)(await cancelling));
+    assert.equal(posts(), 0, "no second payment");
+    assert.ok(!requests.some((r) => r.path.startsWith("/accounts/")), "the submit stopped before building");
   });
 
   it("after a restart, refuses to cancel while a stored transaction may still land, by txid and maxTime or by envelope", async () => {
@@ -2406,7 +2427,7 @@ describe("A2U cancelPayment: confirmed transactions and transactions the caller 
     }
   });
 
-  it("refuses to cancel when the instance sends a transaction for the payment while the stored one is being checked", async (t) => {
+  it("refuses a submit while a cancel checks a stored transaction; the cancel then goes ahead when it never landed", async (t) => {
     const stored = await lostSubmit(new PiNetwork(API_KEY, appWallet.secret()));
     warpClocks(t, pastWindow());
     override = (req) =>
@@ -2422,9 +2443,11 @@ describe("A2U cancelPayment: confirmed transactions and transactions the caller 
     const pi = new PiNetwork(API_KEY, appWallet.secret());
     requests = [];
     const cancelling = pi.cancelPayment(PAYMENT_ID, { txid: stored.txid, maxTime: stored.maxTime });
-    const txid = await pi.submitPayment(PAYMENT_ID);
-    await assert.rejects(cancelling, refusedWith("payment_tx_present", txid));
-    assert.equal(cancelRequests(), 0);
+    await assert.rejects(pi.submitPayment(PAYMENT_ID), refusedWith("cancelled_payment"));
+    const answer = await cancelling;
+    assert.equal(answer.status.cancelled, true);
+    assert.equal(cancelRequests(), 1);
+    assert.equal(requests.filter((r) => r.method === "POST" && r.path === "/transactions").length, 0, "nothing was sent");
   });
 
   it("says to check the payment with getPayment when a completion's or a cancel's answer is lost", async (t) => {
