@@ -86,7 +86,15 @@ const route = ({ method, params }: RpcCall): RpcReply => {
     case "sendTransaction":
       return { result: { status: "PENDING", hash: sentTransaction().hash().toString("hex"), latestLedger: 100 } };
     case "getTransaction":
-      return { result: { status: "SUCCESS", latestLedger: 101, ledger: 101, resultMetaXdr: resultMetaXdr() } };
+      return {
+        result: {
+          status: "SUCCESS",
+          txHash: sentTransaction().hash().toString("hex"),
+          latestLedger: 101,
+          ledger: 101,
+          resultMetaXdr: resultMetaXdr(),
+        },
+      };
     default:
       return { error: { code: -32601, message: `method not found: ${method}` } };
   }
