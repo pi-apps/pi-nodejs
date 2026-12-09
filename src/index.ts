@@ -562,9 +562,15 @@ export default class PiNetwork {
     const unbounded = !(Number.isFinite(maxTimeMs) && maxTimeMs > 0); // maxTime 0 means no limit at all
     const submittedMaxTimeMs = unbounded ? Infinity : maxTimeMs;
     const validUntilMono = unbounded ? Infinity : performance.now() + (localEndMs - Date.now()) + INCLUSION_GRACE_MS;
-    // A resubmission of the transaction this instance already holds keeps what is known about it.
+    // Checked again here, after the caller's awaits and with none before the send: another call may have recorded a
+    // transaction for this payment meanwhile (a cancel that found a stored transaction on chain, or a resubmission).
+    // Then this one is never sent. A resubmission of the transaction this instance already holds keeps what is known
+    // about it.
     const earlier = this.sentTransactions.get(paymentId);
-    const same = earlier !== undefined && earlier.txid === submittedTxid;
+    if (earlier !== undefined && earlier.txid !== submittedTxid) {
+      throw new PiPaymentError("payment_already_has_linked_txid", { data: this.sentData(paymentId, earlier) });
+    }
+    const same = earlier !== undefined;
     this.sentTransactions.set(paymentId, {
       txid: submittedTxid,
       transaction,
