@@ -55,7 +55,14 @@ npm and yarn save this as `"pi-backend": "^1.0.0"`, so later updates stay on 1.x
    }
    ```
    Invalid arguments are reported the same way, e.g. `missing_api_key`, `invalid_wallet_private_seed`, `amount_not_number`.
-6. **Proxies:** `@stellar/stellar-sdk` 16 sends Pi Blockchain requests (Horizon for A2U, Soroban RPC for subscriptions) with Node.js's built-in `fetch`, which ignores `HTTP_PROXY`/`HTTPS_PROXY` by default; 0.1.x sent them with axios, which reads them. Pi Platform API requests still use axios. To send Pi Blockchain requests through your proxy, start Node.js 22.21+ or 24.5+ with `NODE_USE_ENV_PROXY=1` or `--use-env-proxy` (24.0–24.4: only `NODE_USE_ENV_PROXY=1`). Node.js 22.12–22.20 and 23.x support neither: upgrade Node.js, or install [undici](https://www.npmjs.com/package/undici) in your app and call `setGlobalDispatcher(new EnvHttpProxyAgent())` before your first Pi Blockchain request.
+6. **Proxies:** if your server reaches the internet through `HTTP_PROXY`/`HTTPS_PROXY`, note that `@stellar/stellar-sdk` 16 sends Pi Blockchain requests (Horizon for A2U, Soroban RPC for subscriptions) with Node.js's built-in `fetch`, which ignores those variables by default. 0.1.x sent them with axios, which reads the variables. Requests to the Pi Platform API still use axios. To send Pi Blockchain requests through your proxy:
+   - **Node.js 22.21+ or 24.5+:** start Node.js with `NODE_USE_ENV_PROXY=1` or `--use-env-proxy`. On Node.js 24.0–24.4 only `NODE_USE_ENV_PROXY=1` works.
+   - **Node.js 22.12–22.20 and 23.x:** install `undici@7` in your app and set the global dispatcher before your first Pi Blockchain request. Node.js's built-in `fetch` then uses it, and it reads `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`. You can also upgrade Node.js to a version with built-in proxy support.
+
+     ```js
+     import { setGlobalDispatcher, EnvHttpProxyAgent } from "undici";
+     setGlobalDispatcher(new EnvHttpProxyAgent());
+     ```
 
 The payment methods themselves (`createPayment`, `submitPayment`, `completePayment`, `getPayment`, `cancelPayment`, `getIncompleteServerPayments`), their arguments and their return values are unchanged.
 
