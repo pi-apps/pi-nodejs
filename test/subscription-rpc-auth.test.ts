@@ -325,3 +325,60 @@ describe("credential redaction in error details", () => {
     }
   });
 });
+
+describe("credentials in rpcUrl: redirects and plain http", () => {
+  it("doesn't follow a redirect, so the Authorization header can't reach another server", async () => {
+    // Another origin (another port) that records whatever reaches it.
+    const reached: Array<string | undefined> = [];
+    const other = http.createServer((req, res) => {
+      reached.push(req.headers.authorization);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: 1, result: {} }));
+    });
+    await new Promise<void>((resolve) => other.listen(0, "127.0.0.1", resolve));
+    const otherPort = (other.address() as AddressInfo).port;
+    const redirector = http.createServer((req, res) => {
+      reached.push(`redirector:${req.headers.authorization}`);
+      res.writeHead(307, { Location: `http://127.0.0.1:${otherPort}/collect` });
+      res.end();
+    });
+    await new Promise<void>((resolve) => redirector.listen(0, "127.0.0.1", resolve));
+    const redirectorPort = (redirector.address() as AddressInfo).port;
+    try {
+      const url = `http://${USER}:${encodeURIComponent(PASSWORD)}@127.0.0.1:${redirectorPort}/soroban/rpc`;
+      await assert.rejects(SmartContract.Subscription.process(merchant.secret(), 7, 0, 20, options(url)), (err: unknown) => {
+        assert.ok(err instanceof PiSubscriptionError);
+        assert.equal(err.code, "rpc_error");
+        assertNoCredentials(err);
+        return true;
+      });
+      assert.deepEqual(reached, [`redirector:${EXPECTED_AUTH}`], "only the rpcUrl's server was contacted");
+    } finally {
+      await new Promise<void>((resolve) => other.close(() => resolve()));
+      await new Promise<void>((resolve) => redirector.close(() => resolve()));
+    }
+  });
+
+  it("refuses credentials in an http rpcUrl unless the host is this machine, without a request", async () => {
+    for (const host of ["rpc.example.com", "10.0.0.1", "127.0.0.1.example.com", "[::2]"]) {
+      await assert.rejects(
+        SmartContract.Subscription.process(merchant.secret(), 7, 0, 20, options(`http://${USER}:${encodeURIComponent(PASSWORD)}@${host}/`)),
+        (err: unknown) => {
+          assert.ok(err instanceof PiSubscriptionError);
+          assert.equal(err.code, "invalid_rpc_url", host);
+          assertNoCredentials(err);
+          return true;
+        }
+      );
+    }
+    assert.equal(requests.length, 0);
+    // localhost and the loopback addresses are accepted (the stub listens on 127.0.0.1).
+    for (const host of ["127.0.0.1", "localhost"]) {
+      const result = await SmartContract.Subscription.process(merchant.secret(), 7, 0, 20, {
+        ...options(`http://${USER}:${encodeURIComponent(PASSWORD)}@${host}:${port}/soroban/rpc`),
+        mode: "simulate",
+      });
+      assert.deepEqual(result, RESULT, host);
+    }
+  });
+});

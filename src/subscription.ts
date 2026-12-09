@@ -351,6 +351,12 @@ async function processSubscriptions(
     });
   }
   const rpcUrl = rpcEndpoint.url;
+  // Credentials over plain http would cross the network in clear text: only to this machine.
+  if (rpcEndpoint.headers && rpcUrl.protocol === "http:" && !/^(localhost|127(\.\d{1,3}){3}|\[::1\])$/.test(rpcUrl.hostname)) {
+    throw new PiSubscriptionError("invalid_rpc_url", {
+      data: { detail: "Credentials in rpcUrl need https (http only to localhost, 127.0.0.0/8 or [::1])." },
+    });
+  }
   const networkPassphrase = options.networkPassphrase ?? DEFAULT_NETWORK_PASSPHRASE;
   if (typeof networkPassphrase !== "string" || networkPassphrase === "") {
     throw new PiSubscriptionError("invalid_network_passphrase");
@@ -365,6 +371,8 @@ async function processSubscriptions(
     allowHttp: rpcUrl.protocol === "http:",
     headers: rpcEndpoint.headers,
   });
+  // With credentials, a redirect is an error, not followed: the Authorization header must only reach rpcUrl's server.
+  if (rpcEndpoint.headers) server.httpClient.defaults.maxRedirects = 0;
   const account = await loadAccount(server, keypair.publicKey());
 
   const operation = new StellarSdk.Contract(contractAddress).call(
