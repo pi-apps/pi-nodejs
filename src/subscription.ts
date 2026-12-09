@@ -736,7 +736,10 @@ const withFirstAttempt = (err: unknown, firstAttempt: FirstAttempt): PiSubscript
  * of the window is left by the time the retry is ready, or after a resource limit failure it would reserve no more
  * than the first attempt, it isn't sent and the call fails as if it hadn't retried.) There is no retry after a
  * resource limit failure of a transaction the footprint guard widened, nor after an access outside the footprint
- * with options.footprintGuard = false: either would fail the same way. options.retry = false turns this off.
+ * with options.footprintGuard = false or after the guard fell back for the first attempt: either would fail the same
+ * way. Nor is a trap retried when the first attempt wasn't prepared by the guard (guard off, fell back or failed)
+ * and the RPC returned no diagnostic events for it: it may have been an access outside the footprint. A trap whose
+ * diagnostic events don't mention an access outside the footprint is retried. options.retry = false turns this off.
  *
  * The call uses the merchant account's next sequence number. If the same wallet also sends other transactions
  * (for example A2U payments with PiNetwork created from the same seed), don't run them at the same time as
@@ -1118,8 +1121,10 @@ async function processSubscriptions(
       detail: first.outcome.detail,
       ...(firstGuardError === undefined ? {} : { footprintGuardError: firstGuardError }),
     };
-    // The first attempt wasn't widened although it may have needed it: the guard is off, or it fell back.
-    const unwidenedByGuard = !footprintGuardEnabled || first.guardFallback !== undefined;
+    // The first attempt wasn't widened although it may have needed it: the guard is off, it fell back, or its
+    // preparation failed (an error sends the first attempt as simulated too).
+    const unwidenedByGuard =
+      !footprintGuardEnabled || first.guardFallback !== undefined || (firstGuardError !== undefined && !first.widened);
     const resourceLimit = invokeCode === "invokeHostFunctionResourceLimitExceeded";
     const canRetry =
       retryEnabled &&

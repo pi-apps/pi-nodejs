@@ -1129,6 +1129,20 @@ describe("footprint guard", () => {
         assert.match(String(err.footprintGuardError), reason);
       });
 
+      it("isn't retried after a trap with no diagnostic events when the first attempt's guard failed", async () => {
+        const base = ledger();
+        const calls = stubServer({
+          simulate: () => rawSimulation(1),
+          transaction: (n) => (n === 1 ? trapped() : rawSuccess()),
+          entries: (keys) => (keys.length === 1 ? base(keys) : Promise.reject(new Error("socket hang up"))),
+        });
+        const err = await rejectsWith(Subscription.process(merchant.secret(), 7, 0, 20, options), "transaction_failed");
+        assert.equal(calls.sent.length, 1, "no second fee");
+        assert.equal(calls.simulated, 1, "no retry was prepared");
+        assert.equal(err.firstAttempt, undefined);
+        assert.equal(err.footprintGuardError, "rpc_error: getLedgerEntries: socket hang up");
+      });
+
       it("is still retried after a trap with no diagnostic events when the first attempt needed no guard", async () => {
         const calls = stubServer({
           simulate: () => rawSimulation(0),
