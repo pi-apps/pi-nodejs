@@ -105,7 +105,7 @@ export class PiSubscriptionError extends Error implements IPiSubscriptionError {
     const detail = data?.data?.detail;
     // Find the URL delimiter before checking the scheme to avoid rescanning long diagnostic tokens.
     this.detail =
-      typeof detail === "string" ? detail.replace(/:\/\/(?<=[a-z][a-z\d+.-]*:\/\/)[^\s/?#]*@/gi, "://") : detail;
+      typeof detail === "string" ? detail.replace(/:\/\/(?<=[a-z][a-z\d+.-]*:\/\/)[^\s/?#\\]*@/gi, "://") : detail;
   }
 }
 
