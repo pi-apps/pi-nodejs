@@ -618,10 +618,13 @@ describe("A2U submitPayment against a Horizon stub", () => {
     override = (req) =>
       req.method === "POST" && req.path.endsWith("/cancel") ? { status: 200, body: cancelled } : undefined;
     const before = requests.length;
-    await assert.rejects(
-      pi.cancelPayment(PAYMENT_ID),
-      (err: unknown) => err instanceof PiPaymentError && err.code === "payment_tx_present"
-    );
+    await assert.rejects(pi.cancelPayment(PAYMENT_ID), (err: unknown) => {
+      assert.ok(err instanceof PiPaymentError);
+      assert.equal(err.code, "payment_tx_present");
+      // The SDK's own refusal says what to do (the platform's carries its own message).
+      assert.match(err.message, /may still be included: complete the payment with its txid/);
+      return true;
+    });
     assert.equal(requests.length, before, "no request while the transaction may still land");
     // Past the validity window and the inclusion grace (the stub's Horizon clock is in 2030).
     warpClocks(t, pastWindow());
