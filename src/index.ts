@@ -196,6 +196,9 @@ const PRUNE_INTERVAL_MS = 60_000;
 // cancel may still have been applied by the platform, so its error says to read the payment before retrying.
 const COMPLETE_UNDECIDED_MESSAGE =
   "The platform's answer to the completion was lost, late (a platform request is aborted after 20 s) or unreadable: the payment may have been completed. Check it with getPayment before calling completePayment again.";
+// A submission whose outcome is unknown: the transaction was signed and may have reached Horizon.
+const MAY_HAVE_LANDED_MESSAGE =
+  "The transaction was signed and may have landed, or may still land until its maxTime. Don't submit again: send the same envelope with resubmitPayment, or look the txid up on Horizon after maxTime and then complete or cancel.";
 // A submit that failed before anything was signed (the platform or Horizon didn't answer, or answered something the
 // SDK can't use): this call made no transaction, so it can be retried.
 const NOT_SIGNED_MESSAGE =
@@ -466,7 +469,7 @@ export default class PiNetwork {
     } catch (err) {
       if (err instanceof PiPaymentError) throw err;
       // Nothing was signed.
-      throw new PiPaymentError("unknown_error", { messageOverride: NOT_SIGNED_MESSAGE, data: { paymentId } });
+      throw new PiPaymentError("unknown_error", { messageOverride: NOT_SIGNED_MESSAGE });
     }
     return this.sendSigned(paymentId, transaction, payment.network, piHorizon, false);
   };
@@ -492,7 +495,7 @@ export default class PiNetwork {
       }
     } catch (err) {
       if (err instanceof PiPaymentError) throw err;
-      throw new PiPaymentError("unknown_error", { messageOverride: NOT_RESENT_MESSAGE, data: { paymentId } });
+      throw new PiPaymentError("unknown_error", { messageOverride: NOT_RESENT_MESSAGE });
     }
     return this.sendSigned(paymentId, transaction, payment.network, this.getHorizonClient(payment.network), true);
   };
@@ -632,7 +635,7 @@ export default class PiNetwork {
           typeof extras?.result_xdr !== "string" ||
           !xdrAgrees(extras, transaction, false, txCode, firstOperationCode)
         ) {
-          throw new PiPaymentError("unknown_error", { data: held });
+          throw new PiPaymentError("unknown_error", { messageOverride: MAY_HAVE_LANDED_MESSAGE, data: held });
         }
         // A resubmission's rejection says only that this copy wasn't included: an earlier copy of the same envelope
         // may have landed (tx_bad_seq is what a landed one gets before Horizon has it). The guard stays.
@@ -646,7 +649,7 @@ export default class PiNetwork {
 
     // Horizon may already have accepted the transaction. Its signed hash lets the caller look it up, its maxTime
     // says when it can no longer be included, and its envelope can be resubmitted.
-    throw new PiPaymentError("unknown_error", { data: held });
+    throw new PiPaymentError("unknown_error", { messageOverride: MAY_HAVE_LANDED_MESSAGE, data: held });
   };
 
   public completePayment = async (paymentId: string, txid: string): Promise<PaymentDTO> => {
