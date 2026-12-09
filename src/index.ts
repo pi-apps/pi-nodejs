@@ -213,6 +213,10 @@ const NOT_RESENT_MESSAGE =
 // may still be included until its maxTime, or is being submitted right now (then the error has no txid yet).
 const TX_PRESENT_MESSAGE =
   "A transaction for this payment is on chain, may still be included, or is being submitted: complete the payment with its txid once known, or cancel only after its maxTime if it never lands.";
+// A submission refused because a cancelPayment for the payment is running on this instance: it may be checking a
+// stored transaction on Horizon or asking the platform, and paying now could pay twice or pay a cancelled payment.
+const CANCEL_RUNNING_MESSAGE =
+  "A cancelPayment for this payment is running on this instance: wait for its outcome before submitting.";
 const CANCEL_UNDECIDED_MESSAGE =
   "The platform's answer to the cancel was lost, late (a platform request is aborted after 20 s) or unreadable: the payment may have been cancelled. Check it with getPayment before calling cancelPayment again.";
 
@@ -298,7 +302,6 @@ export default class PiNetwork {
     this.validateApiKey(apiKey);
 
     credentials.set(this, { keypair: StellarSdk.Keypair.fromSecret(walletPrivateSeed), api: createPlatformApiClient(apiKey) });
-    warnIfProxyIgnored();
   }
 
   public createPayment = async (payment: PaymentArgs): Promise<string> => {
@@ -418,11 +421,18 @@ export default class PiNetwork {
     return call;
   };
 
+  private refuseWhileCancelling = (paymentId: string): void => {
+    if ((this.cancelsInFlight.get(paymentId) ?? 0) > 0 || (this.cancelsChecking.get(paymentId) ?? 0) > 0) {
+      throw new PiPaymentError("cancelled_payment", { messageOverride: CANCEL_RUNNING_MESSAGE, data: { paymentId } });
+    }
+  };
+
   // Reads the payment and refuses to pay one that is closed, linked to a transaction, being cancelled, or answered
   // in a shape that can't be trusted.
   private openPayment = async (paymentId: string): Promise<PaymentDTO> => {
-    // A cancel is being asked of the platform: paying now could pay a payment that is being cancelled.
-    if ((this.cancelsInFlight.get(paymentId) ?? 0) > 0) throw new PiPaymentError("cancelled_payment", { data: { paymentId } });
+    // A cancel is running: it may find a stored transaction on chain, or be asking the platform. Paying now could pay
+    // twice, or pay a payment that is being cancelled.
+    this.refuseWhileCancelling(paymentId);
     // Always read the payment again: what it was when it was created, or when it was last read, may have changed
     // (cancelled, completed, linked to a transaction).
     const payment = await withDeadline(this.getPayment(paymentId), config.PI_BACKEND_HORIZON_TIMEOUT_MS);
@@ -570,6 +580,7 @@ export default class PiNetwork {
     if (earlier !== undefined && earlier.txid !== submittedTxid) {
       throw new PiPaymentError("payment_already_has_linked_txid", { data: this.sentData(paymentId, earlier) });
     }
+    this.refuseWhileCancelling(paymentId);
     const same = earlier !== undefined;
     this.sentTransactions.set(paymentId, {
       txid: submittedTxid,
@@ -1165,6 +1176,8 @@ export default class PiNetwork {
   };
 
   private getHorizonClient = (network: NetworkPassphrase) => {
+    // Right before the first Horizon request, so a proxy dispatcher the app sets after `new PiNetwork` counts.
+    warnIfProxyIgnored();
     const serverUrl = isMainnet(network)
       ? config.PI_BACKEND_HORIZON_MAINNET_URL
       : config.PI_BACKEND_HORIZON_TESTNET_URL;
