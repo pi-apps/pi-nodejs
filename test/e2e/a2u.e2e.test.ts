@@ -786,9 +786,12 @@ function assertSent(err: PiPaymentErrorType): asserts err is PiPaymentErrorType 
 }
 
 const mkPi = (lib: Lib, seed = appWallet.secret()) => new lib.PiNetwork(API_KEY, seed);
-// Calls a payment method with an id of any type, as a JavaScript caller can (completePayment also gets a txid).
+// Calls a payment method with an id of any type, as a JavaScript caller can (completePayment also gets a txid; the
+// others get nothing else: cancelPayment's second argument is a stored transaction).
 const callWithId = (pi: PiNetworkType, method: "submitPayment" | "getPayment" | "cancelPayment" | "completePayment", id: unknown) =>
-  (pi[method] as (this: PiNetworkType, id: unknown, txid: string) => Promise<unknown>).call(pi, id, "t".repeat(64));
+  method === "completePayment"
+    ? (pi[method] as (this: PiNetworkType, id: unknown, txid: string) => Promise<unknown>).call(pi, id, "t".repeat(64))
+    : (pi[method] as (this: PiNetworkType, id: unknown) => Promise<unknown>).call(pi, id);
 const fault = (f: Fault) => faults.push(f);
 const clearFaults = () => (faults = []);
 const advanceClock = (seconds: number) => (clockOffsetMs += seconds * 1000);
@@ -1563,6 +1566,66 @@ const suite = (flavor: Flavor) => {
       expectError(L(), await settle(() => mkPi(L()).resubmitPayment("pay-b", err.envelopeXdr)), { code: "envelope_mismatch", txid: "none", paymentId: "pay-b" });
       assert.equal(posts(), before);
       assert.equal(landed.size, 0);
+    });
+    test(`${tag} RESTART CANCEL never landed (503): a new instance given the stored txid/maxTime or envelope refuses to cancel inside the window, then cancels after it; nothing paid`, async () => {
+      fault({ step: "submit", kind: "status", status: 503, times: 1 });
+      const err = expectError(L(), await settle(() => mkPi(L()).submitPayment(PAYMENT_ID)), { code: "unknown_error", txid: "signed" });
+      assertSent(err);
+      assert.equal(typeof err.maxTime, "number");
+      clearFaults();
+      const byTxid = { txid: err.txid, maxTime: err.maxTime as number };
+      const present = expectError(L(), await settle(() => mkPi(L()).cancelPayment(PAYMENT_ID, byTxid)), { code: "payment_tx_present", txid: err.txid, paymentId: PAYMENT_ID });
+      assert.equal(present.maxTime, err.maxTime);
+      expectError(L(), await settle(() => mkPi(L()).cancelPayment(PAYMENT_ID, { envelopeXdr: err.envelopeXdr })), { code: "payment_tx_present", txid: err.txid });
+      assert.equal(requestsOf("cancel"), 0, "the platform is not asked while the transaction may still land");
+      assert.equal(requestsOf("txLookup"), 0);
+      advanceClock(200); // past the validity window and the grace
+      const cancelled = expectOk(await settle(() => mkPi(L()).cancelPayment(PAYMENT_ID, { envelopeXdr: err.envelopeXdr })));
+      assert.equal(cancelled.status.cancelled, true);
+      assert.equal(requestsOf("txLookup"), 2, "looked up, then again after the ledger check");
+      expectError(L(), await settle(() => mkPi(L()).submitPayment(PAYMENT_ID)), { code: "cancelled_payment" });
+      assert.equal(landed.size, 0);
+    });
+    test(`${tag} RESTART CANCEL landed but the reply was lost: a new instance given the stored txid/maxTime or envelope finds it on chain after the window and refuses to cancel; completePayment settles; one payment`, async () => {
+      fault({ step: "submit", kind: "status", status: 504, landFirst: true, times: 1 });
+      const err = expectError(L(), await settle(() => mkPi(L()).submitPayment(PAYMENT_ID)), { code: "unknown_error", txid: "signed" });
+      assertSent(err);
+      clearFaults();
+      advanceClock(200);
+      expectError(L(), await settle(() => mkPi(L()).cancelPayment(PAYMENT_ID, { txid: err.txid, maxTime: err.maxTime as number })), { code: "payment_tx_present", txid: err.txid });
+      const restarted = mkPi(L());
+      expectError(L(), await settle(() => restarted.cancelPayment(PAYMENT_ID, { envelopeXdr: err.envelopeXdr })), { code: "payment_tx_present", txid: err.txid });
+      assert.equal(requestsOf("cancel"), 0, "a paid payment is never cancelled");
+      // The instance given the envelope now guards the payment.
+      const before = posts();
+      expectError(L(), await settle(() => restarted.submitPayment(PAYMENT_ID)), { code: "payment_already_has_linked_txid", txid: err.txid });
+      expectError(L(), await settle(() => restarted.cancelPayment(PAYMENT_ID)), { code: "payment_tx_present", txid: err.txid });
+      assert.equal(posts(), before);
+      expectOk(await settle(() => restarted.completePayment(PAYMENT_ID, err.txid)));
+      assert.equal(successfulPaymentsFor(PAYMENT_ID).length, 1);
+      assert.equal(stored(PAYMENT_ID).status.cancelled, false);
+    });
+    test(`${tag} RESTART CANCEL with a stored envelope signed by another wallet -> envelope_mismatch, nothing cancelled`, async () => {
+      fault({ step: "submit", kind: "status", status: 503, times: 1 });
+      const err = expectError(L(), await settle(() => mkPi(L()).submitPayment(PAYMENT_ID)), { code: "unknown_error", txid: "signed" });
+      assertSent(err);
+      clearFaults();
+      advanceClock(200);
+      const forged = StellarSdk.TransactionBuilder.cloneFrom(new StellarSdk.Transaction(err.envelopeXdr, TESTNET)).build();
+      forged.sign(stranger);
+      expectError(L(), await settle(() => mkPi(L()).cancelPayment(PAYMENT_ID, { envelopeXdr: forged.toXDR() })), { code: "envelope_mismatch", txid: "none" });
+      assert.equal(requestsOf("cancel"), 0);
+      assert.equal(stored(PAYMENT_ID).status.cancelled, false);
+    });
+    test(`${tag} ABORTED complete/cancel (no answer within the deadline) -> unknown_error whose message says to check the payment with getPayment first`, async () => {
+      landDirect();
+      const txid = [...landed.keys()][0];
+      fault({ step: "complete", kind: "never", times: 1 });
+      const completeErr = expectError(L(), await settle(() => mkPi(L()).completePayment(PAYMENT_ID, txid)), { code: "unknown_error", txid });
+      assert.match(completeErr.message, /may have been completed.*getPayment/);
+      fault({ step: "cancel", kind: "never", times: 1 });
+      const cancelErr = expectError(L(), await settle(() => mkPi(L()).cancelPayment(PAYMENT_ID)), { code: "unknown_error" });
+      assert.match(cancelErr.message, /may have been cancelled.*getPayment/);
     });
     test(`${tag} PROCESS RESTART after a definite rejection: the new instance pays once`, async () => {
       balance = 1;

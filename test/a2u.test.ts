@@ -1855,3 +1855,252 @@ describe("A2U envelopeXdr on errors and resubmitPayment", () => {
     assert.match(new PiPaymentError("envelope_mismatch").message, /signed for this payment/);
   });
 });
+
+describe("A2U cancelPayment: confirmed transactions and transactions the caller stored", () => {
+  const notFound = { status: 404, body: { type: "not_found", title: "Resource Missing", status: 404 } };
+  const cancelled = () => ({ ...payment(), status: { ...payment().status, cancelled: true } });
+  const cancelRequests = () => requests.filter((r) => r.method === "POST" && r.path.endsWith("/cancel")).length;
+  const posts = () => requests.filter((r) => r.method === "POST" && r.path === "/transactions").length;
+  const lookups = (txid: string) => requests.filter((r) => r.path === `/transactions/${txid}`).length;
+  // A submission whose reply is lost (503): an unknown outcome, with txid, maxTime and the signed envelope.
+  const lostSubmit = async (pi: PiNetwork) => {
+    submitReply = () => ({ status: 503, body: { title: "Service Unavailable", status: 503 } });
+    const err = await pi.submitPayment(PAYMENT_ID).then(
+      () => assert.fail("expected an unknown outcome"),
+      (e: unknown) => e as PiPaymentError
+    );
+    assert.ok(err instanceof PiPaymentError && err.code === "unknown_error");
+    assert.ok(typeof err.txid === "string" && typeof err.maxTime === "number" && typeof err.envelopeXdr === "string");
+    return { txid: err.txid, maxTime: err.maxTime, envelopeXdr: err.envelopeXdr };
+  };
+  const refusedWith = (code: string, txid?: string) => (err: unknown) =>
+    err instanceof PiPaymentError && err.code === code && (txid === undefined || err.txid === txid);
+
+  it("keeps a transaction Horizon confirmed past the day after its window: cancel and submit stay refused until completePayment", async (t) => {
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+    const txid = await pi.submitPayment(PAYMENT_ID);
+    // 25 hours after the window, by both clocks: an unconfirmed transaction would be forgotten by now.
+    warpClocks(t, pastWindow() + 25 * 3600_000);
+    override = (req) =>
+      req.path.startsWith("/transactions/") ? notFound : req.path.endsWith("/cancel") ? { status: 200, body: cancelled() } : undefined;
+    requests = [];
+    await assert.rejects(pi.cancelPayment(PAYMENT_ID), refusedWith("payment_tx_present", txid));
+    assert.equal(requests.length, 0, "nothing is asked: the payment is paid");
+    await assert.rejects(pi.submitPayment(PAYMENT_ID), refusedWith("payment_already_has_linked_txid", txid));
+    assert.equal(posts(), 0);
+    // completePayment's confirmation lifts it.
+    const completed = {
+      ...payment(),
+      status: { ...payment().status, developer_completed: true, transaction_verified: true },
+      transaction: { txid, verified: true, _link: "" },
+    };
+    override = (req) => (req.path.endsWith("/complete") ? { status: 200, body: completed } : undefined);
+    await pi.completePayment(PAYMENT_ID, txid);
+    assert.equal((pi as unknown as { sentTransactions: Map<string, unknown> }).sentTransactions.has(PAYMENT_ID), false);
+  });
+
+  it("after a restart, refuses to cancel while a stored transaction may still land, by txid and maxTime or by envelope", async () => {
+    const stored = await lostSubmit(new PiNetwork(API_KEY, appWallet.secret()));
+    const restarted = new PiNetwork(API_KEY, appWallet.secret());
+    requests = [];
+    await assert.rejects(restarted.cancelPayment(PAYMENT_ID, { txid: stored.txid, maxTime: stored.maxTime }), (err: unknown) => {
+      assert.ok(refusedWith("payment_tx_present", stored.txid)(err));
+      assert.equal((err as PiPaymentError).maxTime, stored.maxTime);
+      return true;
+    });
+    await assert.rejects(restarted.cancelPayment(PAYMENT_ID, { envelopeXdr: stored.envelopeXdr }), (err: unknown) => {
+      assert.ok(refusedWith("payment_tx_present", stored.txid)(err));
+      assert.equal((err as PiPaymentError).envelopeXdr, stored.envelopeXdr);
+      return true;
+    });
+    // The whole error's fields together are accepted too.
+    await assert.rejects(restarted.cancelPayment(PAYMENT_ID, stored), refusedWith("payment_tx_present", stored.txid));
+    assert.equal(cancelRequests(), 0);
+    assert.equal(lookups(stored.txid), 0, "within the window a lookup proves nothing");
+  });
+
+  it("after a restart and the window, refuses to cancel a stored transaction Horizon has as successful; with the envelope the instance then guards the payment", async (t) => {
+    const stored = await lostSubmit(new PiNetwork(API_KEY, appWallet.secret()));
+    warpClocks(t, pastWindow());
+    override = (req) =>
+      req.path === `/transactions/${stored.txid}`
+        ? { status: 200, body: { successful: true, hash: stored.txid } }
+        : req.path.endsWith("/cancel")
+          ? { status: 200, body: cancelled() }
+          : undefined;
+    const byTxid = new PiNetwork(API_KEY, appWallet.secret());
+    await assert.rejects(byTxid.cancelPayment(PAYMENT_ID, { txid: stored.txid.toUpperCase(), maxTime: stored.maxTime }), refusedWith("payment_tx_present", stored.txid));
+    const byEnvelope = new PiNetwork(API_KEY, appWallet.secret());
+    await assert.rejects(byEnvelope.cancelPayment(PAYMENT_ID, { envelopeXdr: stored.envelopeXdr }), refusedWith("payment_tx_present", stored.txid));
+    assert.equal(cancelRequests(), 0);
+    // That instance now remembers the transaction as confirmed: a later cancel without it, or a new submission, is refused.
+    override = (req) => (req.path.startsWith("/transactions/") ? notFound : req.path.endsWith("/cancel") ? { status: 200, body: cancelled() } : undefined);
+    requests = [];
+    await assert.rejects(byEnvelope.cancelPayment(PAYMENT_ID), refusedWith("payment_tx_present", stored.txid));
+    await assert.rejects(byEnvelope.submitPayment(PAYMENT_ID), refusedWith("payment_already_has_linked_txid", stored.txid));
+    assert.equal(cancelRequests(), 0);
+    assert.equal(posts(), 0);
+  });
+
+  it("after a restart and the window, cancels when Horizon doesn't have the stored transaction once its ledgers are past maxTime, not before", async (t) => {
+    const stored = await lostSubmit(new PiNetwork(API_KEY, appWallet.secret()));
+    warpClocks(t, pastWindow());
+    override = (req) =>
+      req.path === `/transactions/${stored.txid}` ? notFound : req.path.endsWith("/cancel") ? { status: 200, body: cancelled() } : undefined;
+    // Horizon's latest ledger closed before maxTime: a replica that lags. Not conclusive.
+    ledgerClosedAt = new Date((stored.maxTime - 1) * 1000).toISOString();
+    requests = [];
+    await assert.rejects(new PiNetwork(API_KEY, appWallet.secret()).cancelPayment(PAYMENT_ID, { txid: stored.txid, maxTime: stored.maxTime }), refusedWith("payment_tx_present", stored.txid));
+    assert.equal(cancelRequests(), 0);
+    ledgerClosedAt = "2099-01-01T00:00:00Z";
+    for (const sent of [{ txid: stored.txid, maxTime: stored.maxTime }, { envelopeXdr: stored.envelopeXdr }]) {
+      requests = [];
+      const answer = await new PiNetwork(API_KEY, appWallet.secret()).cancelPayment(PAYMENT_ID, sent);
+      assert.equal(answer.status.cancelled, true);
+      assert.equal(lookups(stored.txid), 2, "looked up again after the ledger check");
+      assert.equal(cancelRequests(), 1);
+    }
+  });
+
+  it("after a restart and the window, cancels on a failed record of the stored transaction, and not on one Horizon can't vouch for", async (t) => {
+    const stored = await lostSubmit(new PiNetwork(API_KEY, appWallet.secret()));
+    warpClocks(t, pastWindow());
+    const failed = { successful: false, hash: stored.txid, envelope_xdr: stored.envelopeXdr, result_xdr: badSeqResultXdr() };
+    const answer = (record: Reply) => (req: Request): Reply | undefined =>
+      req.path === `/transactions/${stored.txid}` ? record : req.path.endsWith("/cancel") ? { status: 200, body: cancelled() } : undefined;
+    for (const bad of [
+      { status: 503, body: {} },
+      { status: 200, body: { ...failed, result_xdr: undefined } },
+      { status: 200, body: { ...failed, result_xdr: paymentSuccessResultXdr() } },
+      { status: 200, body: { ...failed, hash: "cd".repeat(32) } },
+    ]) {
+      override = answer(bad);
+      requests = [];
+      await assert.rejects(new PiNetwork(API_KEY, appWallet.secret()).cancelPayment(PAYMENT_ID, { txid: stored.txid, maxTime: stored.maxTime }), refusedWith("unknown_error", stored.txid));
+      assert.equal(cancelRequests(), 0, JSON.stringify(bad.body));
+    }
+    override = answer({ status: 200, body: failed });
+    const result = await new PiNetwork(API_KEY, appWallet.secret()).cancelPayment(PAYMENT_ID, { txid: stored.txid, maxTime: stored.maxTime });
+    assert.equal(result.status.cancelled, true);
+  });
+
+  it("with only a stored txid, doesn't cancel on a failed record of a transaction for another payment", async (t) => {
+    warpClocks(t, pastWindow());
+    // A failed transaction this wallet signed, but for another payment (another memo).
+    const other = new StellarSdk.TransactionBuilder(new StellarSdk.Account(appWallet.publicKey(), SEQUENCE), {
+      fee: BASE_FEE,
+      networkPassphrase: "Pi Testnet",
+      timebounds: { minTime: 0, maxTime: Math.floor(SERVER_DATE / 1000) + 180 },
+    })
+      .addOperation(StellarSdk.Operation.payment({ destination: user.publicKey(), asset: StellarSdk.Asset.native(), amount: "1.5" }))
+      .addMemo(StellarSdk.Memo.text("payment-456"))
+      .build();
+    other.sign(appWallet);
+    const txid = other.hash().toString("hex");
+    override = (req) =>
+      req.path === `/transactions/${txid}`
+        ? { status: 200, body: { successful: false, hash: txid, envelope_xdr: other.toXDR(), result_xdr: badSeqResultXdr() } }
+        : req.path.endsWith("/cancel")
+          ? { status: 200, body: cancelled() }
+          : undefined;
+    await assert.rejects(
+      new PiNetwork(API_KEY, appWallet.secret()).cancelPayment(PAYMENT_ID, { txid, maxTime: Number(other.timeBounds?.maxTime) }),
+      refusedWith("unknown_error", txid)
+    );
+    assert.equal(cancelRequests(), 0);
+  });
+
+  it("refuses a stored transaction it can't read, or an envelope that isn't this payment's, without cancelling", async (t) => {
+    const stored = await lostSubmit(new PiNetwork(API_KEY, appWallet.secret()));
+    warpClocks(t, pastWindow());
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+    const cancel = pi.cancelPayment as (paymentId: string, sent?: unknown) => Promise<PaymentDTO>;
+    requests = [];
+    for (const bad of [null, "x", [], {}, { txid: "zz", maxTime: stored.maxTime }, { txid: stored.txid }, { txid: stored.txid, maxTime: 0 }, { txid: stored.txid, maxTime: "1" }, { txid: stored.txid, maxTime: Infinity }]) {
+      await assert.rejects(cancel.call(pi, PAYMENT_ID, bad), refusedWith("invalid_sent_transaction"), JSON.stringify(bad));
+    }
+    assert.equal(requests.length, 0, "refused before any request");
+    // An envelope with a txid or maxTime that isn't its own.
+    for (const bad of [{ envelopeXdr: stored.envelopeXdr, txid: "cd".repeat(32) }, { envelopeXdr: stored.envelopeXdr, maxTime: stored.maxTime + 1 }]) {
+      await assert.rejects(cancel.call(pi, PAYMENT_ID, bad), refusedWith("invalid_sent_transaction"));
+    }
+    // An envelope signed by another wallet.
+    const forged = StellarSdk.TransactionBuilder.cloneFrom(new StellarSdk.Transaction(stored.envelopeXdr, "Pi Testnet")).build();
+    forged.sign(user);
+    await assert.rejects(cancel.call(pi, PAYMENT_ID, { envelopeXdr: forged.toXDR() }), refusedWith("envelope_mismatch"));
+    await assert.rejects(cancel.call(pi, PAYMENT_ID, { envelopeXdr: "" }), refusedWith("envelope_mismatch"));
+    assert.equal(cancelRequests(), 0);
+    assert.equal(lookups(stored.txid), 0);
+  });
+
+  it("leaves the decision to the platform, as before, when the platform links a transaction to the payment", async () => {
+    const stored = await lostSubmit(new PiNetwork(API_KEY, appWallet.secret()));
+    platformPayment = { ...payment(), transaction: { txid: stored.txid, verified: false, _link: "" } };
+    override = (req) =>
+      req.path.endsWith("/cancel") ? { status: 400, body: { error: "payment_tx_present", error_message: "tx" } } : undefined;
+    requests = [];
+    await assert.rejects(
+      new PiNetwork(API_KEY, appWallet.secret()).cancelPayment(PAYMENT_ID, { txid: stored.txid, maxTime: stored.maxTime }),
+      refusedWith("payment_tx_present")
+    );
+    assert.equal(cancelRequests(), 1);
+    assert.equal(lookups(stored.txid), 0);
+  });
+
+  it("refuses when the payment can't be read or its answer can't be trusted, without cancelling", async (t) => {
+    const stored = await lostSubmit(new PiNetwork(API_KEY, appWallet.secret()));
+    warpClocks(t, pastWindow());
+    for (const reply of [{ status: 503, body: {} }, { status: 200, body: { ...payment(), status: {} } }, { status: 200, body: { ...payment(), network: "Other" } }]) {
+      override = (req) =>
+        req.method === "GET" && req.path === `/v2/payments/${PAYMENT_ID}` ? reply : req.path.endsWith("/cancel") ? { status: 200, body: cancelled() } : undefined;
+      requests = [];
+      await assert.rejects(new PiNetwork(API_KEY, appWallet.secret()).cancelPayment(PAYMENT_ID, { txid: stored.txid, maxTime: stored.maxTime }), refusedWith("unknown_error"));
+      assert.equal(cancelRequests(), 0);
+    }
+  });
+
+  it("refuses to cancel when the instance sends a transaction for the payment while the stored one is being checked", async (t) => {
+    const stored = await lostSubmit(new PiNetwork(API_KEY, appWallet.secret()));
+    warpClocks(t, pastWindow());
+    override = (req) =>
+      req.path === `/transactions/${stored.txid}`
+        ? { ...notFound, delayMs: 100 }
+        : req.path.endsWith("/cancel")
+          ? { status: 200, body: cancelled() }
+          : undefined;
+    submitReply = (body) => {
+      const tx = new StellarSdk.Transaction(new URLSearchParams(body).get("tx") ?? "", "Pi Testnet");
+      return { status: 200, body: { hash: tx.hash().toString("hex"), successful: true, ledger: 7, result_xdr: paymentSuccessResultXdr() } };
+    };
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+    requests = [];
+    const cancelling = pi.cancelPayment(PAYMENT_ID, { txid: stored.txid, maxTime: stored.maxTime });
+    const txid = await pi.submitPayment(PAYMENT_ID);
+    await assert.rejects(cancelling, refusedWith("payment_tx_present", txid));
+    assert.equal(cancelRequests(), 0);
+  });
+
+  it("says to check the payment with getPayment when a completion's or a cancel's answer is lost", async (t) => {
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+    override = (req) => (req.method === "POST" && /\/(complete|cancel)$/.test(req.path) ? { status: 502, body: "<html>bad gateway</html>" } : undefined);
+    await assert.rejects(pi.completePayment(PAYMENT_ID, "ab".repeat(32)), (err: unknown) => {
+      assert.ok(err instanceof PiPaymentError && err.code === "unknown_error");
+      assert.match(err.message, /may have been completed.*getPayment/);
+      return true;
+    });
+    await assert.rejects(pi.cancelPayment(PAYMENT_ID), (err: unknown) => {
+      assert.ok(err instanceof PiPaymentError && err.code === "unknown_error");
+      assert.match(err.message, /may have been cancelled.*getPayment/);
+      return true;
+    });
+    // An unknown outcome before the cancel was asked (Horizon can't be read) doesn't say that.
+    const stored = await lostSubmit(new PiNetwork(API_KEY, appWallet.secret()));
+    warpClocks(t, pastWindow());
+    override = (req) => (req.path === `/transactions/${stored.txid}` ? { status: 503, body: {} } : undefined);
+    await assert.rejects(new PiNetwork(API_KEY, appWallet.secret()).cancelPayment(PAYMENT_ID, stored), (err: unknown) => {
+      assert.ok(err instanceof PiPaymentError && err.code === "unknown_error");
+      assert.doesNotMatch(err.message, /may have been cancelled/);
+      return true;
+    });
+  });
+});

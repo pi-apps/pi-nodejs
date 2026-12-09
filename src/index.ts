@@ -2,7 +2,7 @@
 // the ESM build the dependencies load first; see nodeVersion.ts).
 import "./nodeVersion.js";
 import * as StellarSdk from "@stellar/stellar-sdk";
-import { NetworkPassphrase, PaymentArgs, PaymentDTO, TransactionData } from "./types";
+import { NetworkPassphrase, PaymentArgs, PaymentDTO, SentTransaction, TransactionData } from "./types";
 import { createPlatformApiClient, isMainnet, isSubmitTransactionErrorResponse } from "./utils";
 import { config } from "./config";
 import { AxiosInstance, isAxiosError } from "axios";
@@ -59,7 +59,8 @@ const horizonOperationCode = (result: StellarSdk.xdr.OperationResult): string =>
 // field says nothing; a present one must be readable and agree. `success` says what the result must be.
 const xdrAgrees = (
   fields: { envelope_xdr?: unknown; result_xdr?: unknown } | undefined,
-  transaction: StellarSdk.Transaction,
+  // The transaction that was sent, or just its hash and network (a txid the caller stored).
+  transaction: { hash(): Buffer; networkPassphrase: string },
   success: boolean,
   // The transaction result code the answer reports (a rejection): the decoded result must say the same.
   reportedCode?: unknown,
@@ -164,9 +165,30 @@ const INCLUSION_GRACE_MS = 10_000;
 // How long this instance keeps remembering a sent transaction (and a cancel that got no decision) after the
 // transaction's validity window has ended. Never less than the window: the guard stays while the transaction may
 // still be included. After that, the memory is dropped as after a restart, so a long-running server doesn't keep
-// every unsettled payment forever.
+// every unsettled payment forever. A transaction Horizon confirmed is kept until the payment is completed.
 const GUARD_RETENTION_MS = 24 * 60 * 60 * 1000;
 const PRUNE_INTERVAL_MS = 60_000;
+
+// Every Platform API request is aborted after PI_BACKEND_HORIZON_TIMEOUT_MS (20 s; see utils.ts). An aborted complete or
+// cancel may still have been applied by the platform, so its error says to read the payment before retrying.
+const COMPLETE_UNDECIDED_MESSAGE =
+  "The platform's answer to the completion was lost, late (a platform request is aborted after 20 s) or unreadable: the payment may have been completed. Check it with getPayment before calling completePayment again.";
+const CANCEL_UNDECIDED_MESSAGE =
+  "The platform's answer to the cancel was lost, late (a platform request is aborted after 20 s) or unreadable: the payment may have been cancelled. Check it with getPayment before calling cancelPayment again.";
+
+// A sent transaction for cancelPayment to check on Horizon: one this instance remembers, or one the caller stored.
+type SentCheck = {
+  txid: string;
+  maxTimeMs: number; // Infinity: no limit
+  network: NetworkPassphrase;
+  // What the Horizon record must be about: the transaction itself, or just its hash and network.
+  expected: { hash(): Buffer; networkPassphrase: string };
+  transaction?: StellarSdk.Transaction;
+  // With only a stored txid: the payment a failed record's envelope must be for.
+  payment?: PaymentDTO;
+  data: { paymentId: string; txid: string; maxTime?: number; envelopeXdr?: string };
+  onChain?: () => void;
+};
 
 // The cancel refusals the platform documents. Only these are its decision about the cancel; any other 4xx (an
 // authentication failure, a rate limit, a proxy's answer) says nothing about whether an earlier cancel was applied.
@@ -260,9 +282,12 @@ export default class PiNetwork {
   // Payments this instance has signed a transaction for, by payment id, and the calls that are still running.
   // They stop the same payment from being paid twice by a retry or a second concurrent call. They live in memory only:
   // they don't protect across restarts or several server processes.
-  // Entries are dropped GUARD_RETENTION_MS after the transaction's validity window (see pruneExpired).
+  // Entries are dropped GUARD_RETENTION_MS after the transaction's validity window, except those Horizon confirmed
+  // (see pruneExpired).
   private sentTransactions = new Map<string, { txid: string; transaction: StellarSdk.Transaction; validUntilMs: number; validUntilMono: number; maxTimeMs: number; network: NetworkPassphrase; confirmed: boolean }>();
   private cancelsInFlight = new Map<string, number>();
+  // cancelPayment calls still checking a payment's transaction (on Horizon) before asking the platform, per payment.
+  private cancelsChecking = new Map<string, number>();
   // Payments whose cancel request ended without a platform decision (timeout, dropped connection, unreadable
   // answer): the platform may still cancel them, so this instance doesn't pay them until a cancel is settled.
   // payment -> clock tick at which its cancel was left undecided, and the monotonic time of that (for pruning).
@@ -296,15 +321,18 @@ export default class PiNetwork {
 
   // Forgets sent transactions and undecided cancels GUARD_RETENTION_MS after the transaction's validity window, by
   // both clocks, unless a call for the payment is running. At most once per PRUNE_INTERVAL_MS.
+  // A transaction Horizon confirmed is never forgotten: the payment is paid, and only completePayment (or a cancel the
+  // platform confirms) may lift its guard. Forgetting it would let cancelPayment cancel a paid payment unchecked and
+  // submitPayment pay it again.
   private pruneExpired = (): void => {
     const mono = performance.now();
     if (mono - this.lastPruneMono < PRUNE_INTERVAL_MS) return;
     this.lastPruneMono = mono;
     const wall = Date.now();
     const busy = (paymentId: string) =>
-      this.submissionsInFlight.has(paymentId) || this.cancelsInFlight.has(paymentId);
+      this.submissionsInFlight.has(paymentId) || this.cancelsInFlight.has(paymentId) || this.cancelsChecking.has(paymentId);
     for (const [paymentId, sent] of this.sentTransactions) {
-      if (busy(paymentId)) continue;
+      if (busy(paymentId) || sent.confirmed) continue;
       // An unbounded window (Infinity) is never over.
       if (wall >= sent.validUntilMs + GUARD_RETENTION_MS && mono >= sent.validUntilMono + GUARD_RETENTION_MS) {
         this.sentTransactions.delete(paymentId);
@@ -569,7 +597,8 @@ export default class PiNetwork {
 
   public completePayment = async (paymentId: string, txid: string): Promise<PaymentDTO> => {
     // The hash the caller supplied goes on errors where the completion may have gone through.
-    const known = typeof txid === "string" ? { data: { paymentId, txid } } : undefined;
+    // Any unknown outcome after the request was sent says that the completion may have been applied.
+    const known = { messageOverride: COMPLETE_UNDECIDED_MESSAGE, data: typeof txid === "string" ? { paymentId, txid } : undefined };
     try {
       const response = await this.#api.post<PaymentDTO>(`${paymentPath(paymentId)}/complete`, { txid });
       if (!isPaymentAnswer(response.data, paymentId)) throw new PiPaymentError("unknown_error", known);
@@ -637,7 +666,143 @@ export default class PiNetwork {
     }
   };
 
-  public cancelPayment = async (paymentId: string): Promise<PaymentDTO> => {
+  // A transaction the caller stored from an earlier payment error, read for cancelPayment: the txid and maxTime, or
+  // the signed envelope (checked as resubmitPayment checks it). Undefined when the platform links a transaction to the
+  // payment: the platform then decides about the cancel, as without a stored transaction.
+  private storedTransactionCheck = async (paymentId: string, stored: unknown): Promise<SentCheck | undefined> => {
+    const invalid = () => new PiPaymentError("invalid_sent_transaction", { data: { paymentId } });
+    if (typeof stored !== "object" || stored === null || Array.isArray(stored)) throw invalid();
+    const { txid, maxTime, envelopeXdr } = stored as { txid?: unknown; maxTime?: unknown; envelopeXdr?: unknown };
+    const txidOk = (value: unknown): value is string => typeof value === "string" && /^[0-9a-fA-F]{64}$/.test(value);
+    const maxTimeOk = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value) && value > 0;
+    if (envelopeXdr === undefined) {
+      if (!txidOk(txid) || !maxTimeOk(maxTime)) throw invalid();
+    } else if ((txid !== undefined && !txidOk(txid)) || (maxTime !== undefined && !maxTimeOk(maxTime))) {
+      throw invalid();
+    }
+    const payment = await this.getPayment(paymentId);
+    const linkedTxid = payment.transaction?.txid;
+    if (typeof linkedTxid === "string" && linkedTxid !== "") return undefined;
+    // The network says where to look the transaction up: an answer that doesn't say which can't be acted on.
+    if (paymentState(payment) === undefined || (payment.network !== "Pi Network" && payment.network !== "Pi Testnet")) {
+      throw new PiPaymentError("unknown_error", { data: { paymentId } });
+    }
+    const network = payment.network;
+    if (envelopeXdr === undefined) {
+      const hash = (txid as string).toLowerCase();
+      return {
+        txid: hash,
+        maxTimeMs: (maxTime as number) * 1000,
+        network,
+        expected: { hash: () => Buffer.from(hash, "hex"), networkPassphrase: network },
+        payment,
+        data: { paymentId, txid: hash, maxTime: maxTime as number },
+      };
+    }
+    const transaction = this.signedEnvelopeFor(payment, envelopeXdr);
+    const hash = transaction.hash().toString("hex");
+    const envelopeMaxTimeMs = Number(transaction.timeBounds?.maxTime) * 1000;
+    const maxTimeMs = Number.isFinite(envelopeMaxTimeMs) && envelopeMaxTimeMs > 0 ? envelopeMaxTimeMs : Infinity; // 0: no limit
+    // A txid or maxTime given with the envelope must be the envelope's.
+    if ((txid !== undefined && (txid as string).toLowerCase() !== hash) || (maxTime !== undefined && (maxTime as number) * 1000 !== maxTimeMs)) {
+      throw invalid();
+    }
+    return {
+      txid: hash,
+      maxTimeMs,
+      network,
+      expected: transaction,
+      transaction,
+      data: this.sentData(paymentId, { txid: hash, maxTimeMs, transaction }) ?? { paymentId, txid: hash },
+    };
+  };
+
+  // Asks Horizon about a sent transaction whose validity window has ended. Returns when it is not on chain (a failed
+  // record, or not found once Horizon's latest ledger closed after its window and a second lookup still finds
+  // nothing); throws payment_tx_present when it is, or may still be, and unknown_error for any answer that can't be
+  // trusted.
+  private checkSentOnHorizon = async (check: SentCheck): Promise<void> => {
+    const horizon = this.getHorizonClient(check.network);
+    const unknown = () => new PiPaymentError("unknown_error", { data: check.data });
+    const present = () => new PiPaymentError("payment_tx_present", { data: check.data });
+    // What Horizon says about the sent transaction: its record (successful or failed), or not found. Any other
+    // answer, or a record that isn't this transaction's or contradicts itself, is unknown.
+    const lookUp = async (): Promise<"successful" | "failed" | "not_found"> => {
+      let found: unknown;
+      try {
+        found = await withDeadline(
+          horizon.transactions().transaction(check.txid).call(),
+          config.PI_BACKEND_HORIZON_TIMEOUT_MS
+        );
+      } catch (err) {
+        // Horizon's own 404 (a problem document), not a gateway's or a proxy's.
+        const body = (err as { response?: { status?: unknown; title?: unknown } } | null)?.response;
+        if (err instanceof StellarSdk.NotFoundError && body?.status === 404 && typeof body.title === "string") {
+          return "not_found";
+        }
+        throw unknown();
+      }
+      try {
+        const record = found as {
+          hash?: unknown;
+          inner_transaction?: { hash?: unknown };
+          fee_bump_transaction?: unknown;
+          successful?: unknown;
+          envelope_xdr?: unknown;
+          result_xdr?: unknown;
+        };
+        // A fee-bump around the sent transaction is found under the sent (inner) hash, and records its own.
+        const hash =
+          record.hash === check.txid
+            ? record.hash
+            : record.fee_bump_transaction !== undefined
+              ? record.inner_transaction?.hash
+              : undefined;
+        if (hash !== check.txid || typeof record.successful !== "boolean") throw new Error("not this record");
+        // The record's XDR must be the sent transaction's, and agree with its own flag.
+        if (!xdrAgrees(record, check.expected, record.successful)) throw new Error("XDR disagrees");
+        // A record that says "failed" authorizes a cancel, so it must be a complete one.
+        if (!record.successful && (typeof record.result_xdr !== "string" || typeof record.envelope_xdr !== "string")) {
+          throw new Error("incomplete record");
+        }
+        // Only a txid was stored: the failed transaction must still be this wallet's for this payment.
+        if (!record.successful && check.payment !== undefined) {
+          const envelope = StellarSdk.TransactionBuilder.fromXDR(record.envelope_xdr as string, check.network);
+          const inner = "innerTransaction" in envelope ? envelope.innerTransaction : envelope;
+          this.signedEnvelopeFor(check.payment, inner.toXDR());
+        }
+        return record.successful ? "successful" : "failed";
+      } catch {
+        throw unknown();
+      }
+    };
+    let outcome = await lookUp();
+    if (outcome === "not_found") {
+      // Not found is only conclusive once Horizon has ingested ledgers closed after the transaction's window
+      // (a replica that lags behind may not have the ledger yet), and the transaction is still not there after.
+      let closedAtMs: number;
+      try {
+        const latest = await withDeadline(
+          horizon.ledgers().order("desc").limit(1).call(),
+          config.PI_BACKEND_HORIZON_TIMEOUT_MS
+        );
+        closedAtMs = Date.parse(String((latest.records[0] as { closed_at?: unknown } | undefined)?.closed_at));
+      } catch {
+        throw unknown();
+      }
+      if (!Number.isFinite(closedAtMs) || closedAtMs < check.maxTimeMs) throw present();
+      outcome = await lookUp();
+    }
+    if (outcome === "successful") {
+      check.onChain?.();
+      throw present();
+    }
+  };
+
+  // Cancels the payment on the platform. A transaction sent for it that may land, or that landed, must not be
+  // cancelled under: one this instance remembers is checked, and so is one the caller stored from an earlier error
+  // (`sentTransaction`: the error's txid and maxTime, or its envelopeXdr), e.g. after a restart.
+  public cancelPayment = async (paymentId: string, sentTransaction?: SentTransaction): Promise<PaymentDTO> => {
     // The hash held when the call started: another call may clear the guard meanwhile, and it is what the caller
     // needs to settle an unknown outcome.
     this.pruneExpired();
@@ -647,8 +812,12 @@ export default class PiNetwork {
     let asked = false; // the cancel request was sent to the platform
     let decisionsAtAsk = 0;
     let askedAt = 0;
+    let checking = false;
     try {
       const path = paymentPath(paymentId);
+      // While this call runs, the payment's memory isn't pruned.
+      this.cancelsChecking.set(paymentId, (this.cancelsChecking.get(paymentId) ?? 0) + 1);
+      checking = true;
       // A transaction that may still be included must not be cancelled under: while a call is sending it, or its
       // validity window hasn't ended, the platform would be told "cancelled" for a payment that may be paid.
       const sent = this.sentTransactions.get(paymentId);
@@ -659,81 +828,51 @@ export default class PiNetwork {
       ) {
         throw new PiPaymentError("payment_tx_present", { data: this.sentData(paymentId, sent) ?? { paymentId } });
       }
-      // The window has ended, but the transaction may have been included: ask Horizon before cancelling. A
+      // A transaction the caller stored, which this instance may not know (a restart, another process, pruning).
+      const stored = sentTransaction === undefined ? undefined : await this.storedTransactionCheck(paymentId, sentTransaction);
+      // It may still be included until its maxTime (by this clock, plus the grace for a ledger closing late).
+      if (stored !== undefined && !(Date.now() >= stored.maxTimeMs + INCLUSION_GRACE_MS)) {
+        throw new PiPaymentError("payment_tx_present", { data: stored.data });
+      }
+      // The windows have ended, but a transaction may have been included: ask Horizon before cancelling. A
       // transaction that is on chain and successful means the payment was made, so it is completed, not cancelled.
       if (sent !== undefined) {
-        const horizon = this.getHorizonClient(sent.network);
-        const unknown = () => new PiPaymentError("unknown_error", { data: this.sentData(paymentId, sent) });
-        const present = () => new PiPaymentError("payment_tx_present", { data: this.sentData(paymentId, sent) });
-        // What Horizon says about the sent transaction: its record (successful or failed), or not found. Any other
-        // answer, or a record that isn't this transaction's or contradicts itself, is unknown.
-        const lookUp = async (): Promise<"successful" | "failed" | "not_found"> => {
-          let found: unknown;
-          try {
-            found = await withDeadline(
-              horizon.transactions().transaction(sent.txid).call(),
-              config.PI_BACKEND_HORIZON_TIMEOUT_MS
-            );
-          } catch (err) {
-            // Horizon's own 404 (a problem document), not a gateway's or a proxy's.
-            const body = (err as { response?: { status?: unknown; title?: unknown } } | null)?.response;
-            if (err instanceof StellarSdk.NotFoundError && body?.status === 404 && typeof body.title === "string") {
-              return "not_found";
-            }
-            throw unknown();
-          }
-          try {
-            const record = found as {
-              hash?: unknown;
-              inner_transaction?: { hash?: unknown };
-              fee_bump_transaction?: unknown;
-              successful?: unknown;
-              envelope_xdr?: unknown;
-              result_xdr?: unknown;
-            };
-            // A fee-bump around the sent transaction is found under the sent (inner) hash, and records its own.
-            const hash =
-              record.hash === sent.txid
-                ? record.hash
-                : record.fee_bump_transaction !== undefined
-                  ? record.inner_transaction?.hash
-                  : undefined;
-            if (hash !== sent.txid || typeof record.successful !== "boolean") throw new Error("not this record");
-            // The record's XDR must be the sent transaction's, and agree with its own flag.
-            if (!xdrAgrees(record, sent.transaction, record.successful)) throw new Error("XDR disagrees");
-            // A record that says "failed" authorizes a cancel, so it must be a complete one.
-            if (!record.successful && (typeof record.result_xdr !== "string" || typeof record.envelope_xdr !== "string")) {
-              throw new Error("incomplete record");
-            }
-            return record.successful ? "successful" : "failed";
-          } catch {
-            throw unknown();
-          }
-        };
-        let outcome = await lookUp();
-        if (outcome === "not_found") {
-          // Not found is only conclusive once Horizon has ingested ledgers closed after the transaction's window
-          // (a replica that lags behind may not have the ledger yet), and the transaction is still not there after.
-          let closedAtMs: number;
-          try {
-            const latest = await withDeadline(
-              horizon.ledgers().order("desc").limit(1).call(),
-              config.PI_BACKEND_HORIZON_TIMEOUT_MS
-            );
-            closedAtMs = Date.parse(String((latest.records[0] as { closed_at?: unknown } | undefined)?.closed_at));
-          } catch {
-            throw unknown();
-          }
-          if (!Number.isFinite(closedAtMs) || closedAtMs < sent.maxTimeMs) throw present();
-          outcome = await lookUp();
-        }
-        if (outcome === "successful") {
-          sent.confirmed = true; // a later lookup that can't find it (a lagging replica) must not allow a cancel
-          throw present();
-        }
+        await this.checkSentOnHorizon({
+          txid: sent.txid,
+          maxTimeMs: sent.maxTimeMs,
+          network: sent.network,
+          expected: sent.transaction,
+          data: this.sentData(paymentId, sent) ?? { paymentId, txid: sent.txid },
+          // A later lookup that can't find it (a lagging replica) must not allow a cancel.
+          onChain: () => (sent.confirmed = true),
+        });
       }
-      // A concurrent cancel may have found the transaction on chain meanwhile.
-      if (sent?.confirmed) throw new PiPaymentError("payment_tx_present", { data: this.sentData(paymentId, sent) });
+      if (stored !== undefined && stored.txid !== sent?.txid) {
+        const { transaction } = stored;
+        await this.checkSentOnHorizon({
+          ...stored,
+          // This instance now guards the payment as if it had sent the transaction and Horizon had confirmed it.
+          onChain: () => {
+            if (transaction === undefined || this.sentTransactions.has(paymentId)) return;
+            const endMs = stored.maxTimeMs + INCLUSION_GRACE_MS;
+            this.sentTransactions.set(paymentId, {
+              txid: stored.txid,
+              transaction,
+              validUntilMs: endMs,
+              validUntilMono: performance.now() + Math.max(0, endMs - Date.now()),
+              maxTimeMs: stored.maxTimeMs,
+              network: stored.network,
+              confirmed: true,
+            });
+          },
+        });
+      }
+      // A concurrent cancel may have found the transaction on chain meanwhile, or a submission for the payment may
+      // have started, or sent a transaction, while this call was checking.
+      const latest = this.sentTransactions.get(paymentId);
+      if (sent?.confirmed || this.submissionsInFlight.has(paymentId) || (latest !== undefined && (latest !== sent || latest.confirmed))) {
+        throw new PiPaymentError("payment_tx_present", { data: this.sentData(paymentId, latest ?? sent) ?? { paymentId } });
+      }
       // While the platform is asked, a submitPayment for this payment is refused.
       this.cancelsInFlight.set(paymentId, (this.cancelsInFlight.get(paymentId) ?? 0) + 1);
       try {
@@ -742,10 +881,10 @@ export default class PiNetwork {
         askedAt = ++this.cancelClock;
         const response = await this.#api.post<PaymentDTO>(`${path}/cancel`);
         // An answer that can't be trusted: the hash this instance holds goes along, to settle the payment.
-        const sentHeld = this.sentData(paymentId, sent);
-        if (!isPaymentAnswer(response.data, paymentId)) throw new PiPaymentError("unknown_error", { data: sentHeld });
+        const sentHeld = { messageOverride: CANCEL_UNDECIDED_MESSAGE, data: this.sentData(paymentId, sent) };
+        if (!isPaymentAnswer(response.data, paymentId)) throw new PiPaymentError("unknown_error", sentHeld);
         const state = paymentState(response.data);
-        if (state === undefined) throw new PiPaymentError("unknown_error", { data: sentHeld });
+        if (state === undefined) throw new PiPaymentError("unknown_error", sentHeld);
         this.cancelDecided(paymentId, state.cancelled || state.completed, askedAt);
         // The guard is lifted only when the platform confirms the payment is cancelled.
         if (state.cancelled) this.sentTransactions.delete(paymentId);
@@ -793,9 +932,15 @@ export default class PiNetwork {
           },
         });
       }
-      // The hash this instance holds for the payment is what the caller needs to settle an unknown outcome.
-      throw new PiPaymentError("unknown_error", { data: heldData });
+      // The hash this instance holds for the payment is what the caller needs to settle an unknown outcome. Once the
+      // request was sent, the message says that the cancel may have been applied.
+      throw new PiPaymentError("unknown_error", { messageOverride: asked ? CANCEL_UNDECIDED_MESSAGE : undefined, data: heldData });
     } finally {
+      if (checking) {
+        const left = (this.cancelsChecking.get(paymentId) ?? 1) - 1;
+        if (left > 0) this.cancelsChecking.set(paymentId, left);
+        else this.cancelsChecking.delete(paymentId);
+      }
       // Nothing is in flight any more: the counter that ordered overlapping cancels isn't needed.
       if (!this.cancelsInFlight.has(paymentId)) this.cancelDecisions.delete(paymentId);
     }
@@ -910,3 +1055,4 @@ export type {
   ProcessSubmitResult,
 } from "./types/subscription";
 export type { PiSubscriptionErrorCode } from "./PiSubscriptionError";
+export type { SentTransaction } from "./types";

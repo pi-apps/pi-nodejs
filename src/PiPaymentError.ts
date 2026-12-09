@@ -14,6 +14,7 @@ export type PiPaymentSdkErrorCode =
   | "api_key_not_string"
   | "envelope_expired"
   | "envelope_mismatch"
+  | "invalid_sent_transaction"
   | "invalid_wallet_private_seed"
   | "memo_not_string"
   | "metadata_not_object"
@@ -45,6 +46,8 @@ const errorMessages: Record<PiPaymentSdkErrorCode, string> = {
   envelope_expired:
     "The transaction's validity window (maxTime) has passed: it can no longer be included, so it was not resubmitted. Look its txid up on Horizon to see whether an earlier submission landed.",
   envelope_mismatch: "The envelope is not a transaction this app wallet signed for this payment.",
+  invalid_sent_transaction:
+    "The stored transaction must be { txid, maxTime } (a 64-character hex hash and Unix seconds) or { envelopeXdr }, as an earlier payment error gave them.",
   invalid_wallet_private_seed: "Invalid wallet private seed.",
   memo_not_string: "Memo must be a string.",
   metadata_not_object: "Metadata must be an object.",
