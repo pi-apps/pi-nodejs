@@ -2110,7 +2110,7 @@ describe("A2U cancelPayment: confirmed transactions and transactions the caller 
     assert.ok(refusedWith("payment_tx_present", stored.txid)(await cancelling));
     const submitted = await submitting;
     // Refused while the cancel runs (the refusal in sendSigned, after the build, is the second line of defence).
-    assert.ok(refusedWith("cancelled_payment")(submitted), String(submitted));
+    assert.ok(refusedWith("cancel_in_progress")(submitted), String(submitted));
     assert.equal(posts(), 0, "no second payment");
   });
 
@@ -2126,7 +2126,7 @@ describe("A2U cancelPayment: confirmed transactions and transactions the caller 
     await new Promise((resolve) => setTimeout(resolve, 20));
     await assert.rejects(pi.submitPayment(PAYMENT_ID), (err: unknown) => {
       assert.ok(err instanceof PiPaymentError);
-      assert.equal(err.code, "cancelled_payment");
+      assert.equal(err.code, "cancel_in_progress");
       assert.match(err.message, /A cancelPayment for this payment is running/);
       return true;
     });
@@ -2443,7 +2443,7 @@ describe("A2U cancelPayment: confirmed transactions and transactions the caller 
     const pi = new PiNetwork(API_KEY, appWallet.secret());
     requests = [];
     const cancelling = pi.cancelPayment(PAYMENT_ID, { txid: stored.txid, maxTime: stored.maxTime });
-    await assert.rejects(pi.submitPayment(PAYMENT_ID), refusedWith("cancelled_payment"));
+    await assert.rejects(pi.submitPayment(PAYMENT_ID), refusedWith("cancel_in_progress"));
     const answer = await cancelling;
     assert.equal(answer.status.cancelled, true);
     assert.equal(cancelRequests(), 1);

@@ -213,10 +213,6 @@ const NOT_RESENT_MESSAGE =
 // may still be included until its maxTime, or is being submitted right now (then the error has no txid yet).
 const TX_PRESENT_MESSAGE =
   "A transaction for this payment is on chain, may still be included, or is being submitted: complete the payment with its txid once known, or cancel only after its maxTime if it never lands.";
-// A submission refused because a cancelPayment for the payment is running on this instance: it may be checking a
-// stored transaction on Horizon or asking the platform, and paying now could pay twice or pay a cancelled payment.
-const CANCEL_RUNNING_MESSAGE =
-  "A cancelPayment for this payment is running on this instance: wait for its outcome before submitting.";
 const CANCEL_UNDECIDED_MESSAGE =
   "The platform's answer to the cancel was lost, late (a platform request is aborted after 20 s) or unreadable: the payment may have been cancelled. Check it with getPayment before calling cancelPayment again.";
 
@@ -423,7 +419,8 @@ export default class PiNetwork {
 
   private refuseWhileCancelling = (paymentId: string): void => {
     if ((this.cancelsInFlight.get(paymentId) ?? 0) > 0 || (this.cancelsChecking.get(paymentId) ?? 0) > 0) {
-      throw new PiPaymentError("cancelled_payment", { messageOverride: CANCEL_RUNNING_MESSAGE, data: { paymentId } });
+      // Its own code: the cancel may yet find the payment paid, so this is no answer that it was cancelled.
+      throw new PiPaymentError("cancel_in_progress", { data: { paymentId } });
     }
   };
 
