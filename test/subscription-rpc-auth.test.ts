@@ -62,6 +62,13 @@ const resultMetaXdr = () =>
     })
   ).toXDR("base64");
 
+// The hash of the transaction the SDK sent with sendTransaction.
+const sentHash = () => {
+  const send = requests.find((r) => r.method === "sendTransaction");
+  assert.ok(send, "no transaction was sent");
+  return new StellarSdk.Transaction(send.params.transaction as string, "Pi Testnet").hash().toString("hex");
+};
+
 type Request = { method: string; url: string; authorization: string | undefined; params: Record<string, unknown> };
 
 let server: http.Server;
@@ -86,9 +93,17 @@ const reply = (request: Request): Record<string, unknown> => {
         },
       };
     case "sendTransaction":
-      return { result: { status: "PENDING", hash: "0".repeat(64), latestLedger: 100 } };
+      return { result: { status: "PENDING", hash: sentHash(), latestLedger: 100 } };
     case "getTransaction":
-      return { result: { status: "SUCCESS", latestLedger: 101, ledger: 101, resultMetaXdr: resultMetaXdr() } };
+      return {
+        result: {
+          status: "SUCCESS",
+          txHash: sentHash(),
+          latestLedger: 101,
+          ledger: 101,
+          resultMetaXdr: resultMetaXdr(),
+        },
+      };
     default:
       return { error: { code: -32601, message: `method not found: ${request.method}` } };
   }
