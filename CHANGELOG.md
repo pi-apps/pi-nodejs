@@ -59,7 +59,6 @@ Published under the npm `next` tag (`npm install pi-backend@next`). The default 
 - The payment methods throw a `PiPaymentError` with a `code` for platform answers they can't read (a proxy's HTML or `null` body, or a 200 answer without the expected fields). `submitPayment` refuses a platform answer for another payment than the one asked for.
 - Horizon requests made for A2U payments are aborted when they time out, so their connections are closed instead of being left reading a response that never ends.
 - `submitPayment` verifies that Horizon confirmed the signed transaction. When submission fails after signing, `PiPaymentError` preserves the signed transaction hash for recovery.
-- Removing URL credentials from a `PiSubscriptionError`'s `detail` no longer runs past the end of a URL without credentials to a later `@` (for example in JSON text), which removed unrelated text.
 - The package's config file is found when the package is loaded as an ES module.
 - Dependencies are no longer bundled into the build, so the Stellar SDK's own `require()` calls keep working.
 - The type declarations resolve in TypeScript's `node10`, `node16`, `nodenext` and `bundler` modes, with or without `skipLibCheck`. The bare `types` and `utils` imports are now relative, and relative imports carry `.js` extensions. CommonJS consumers using conditional exports get their own declarations in `dist/cjs/`, avoiding TS1479 when TypeScript requires a CommonJS declaration.
