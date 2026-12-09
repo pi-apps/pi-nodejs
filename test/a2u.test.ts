@@ -2348,14 +2348,14 @@ describe("A2U cancelPayment when Horizon's history may not reach the transaction
 
 describe("A2U platform answers: naming what is wrong, and completions without transaction.verified", () => {
   it("names the missing or invalid field of an untrusted platform answer, without any of its values", async () => {
-    const secretLooking = "SB7SECRETLOOKINGVALUEXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX";
+    const plantedValue = "planted-value-that-must-not-be-echoed";
     const flags = payment().status;
     const cases: Array<[string, unknown]> = [
-      ["status.cancelled", { ...payment(), memo: secretLooking, status: { ...flags, cancelled: undefined } }],
-      ["status.developer_completed", { ...payment(), status: { ...flags, developer_completed: secretLooking } }],
-      ["status", { ...payment(), status: secretLooking }],
+      ["status.cancelled", { ...payment(), memo: plantedValue, status: { ...flags, cancelled: undefined } }],
+      ["status.developer_completed", { ...payment(), status: { ...flags, developer_completed: plantedValue } }],
+      ["status", { ...payment(), status: plantedValue }],
       ["transaction", { ...payment(), transaction: undefined }],
-      ["transaction.txid", { ...payment(), transaction: { verified: false, _link: secretLooking } }],
+      ["transaction.txid", { ...payment(), transaction: { verified: false, _link: plantedValue } }],
       ["transaction.verified", { ...payment(), transaction: null, status: { ...flags, transaction_verified: true } }],
     ];
     for (const [field, body] of cases) {
@@ -2363,7 +2363,7 @@ describe("A2U platform answers: naming what is wrong, and completions without tr
       await assert.rejects(new PiNetwork(API_KEY, appWallet.secret()).submitPayment(PAYMENT_ID), (err: unknown) => {
         assert.ok(err instanceof PiPaymentError && err.code === "unknown_error", field);
         assert.ok(err.message.includes(field === "transaction.verified" ? "status.transaction_verified" : field), `${field}: ${err.message}`);
-        assert.ok(!err.message.includes(secretLooking) && !JSON.stringify(err).includes(secretLooking), field);
+        assert.ok(!err.message.includes(plantedValue) && !JSON.stringify(err).includes(plantedValue), field);
         return true;
       });
     }
