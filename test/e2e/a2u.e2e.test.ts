@@ -40,7 +40,7 @@ import type { PaymentArgs, PaymentDTO } from "../../src/types/index.js";
  *   - The platform completes a payment only for a landed, successful transaction whose memo/destination/amount match.
  */
 
-const API_KEY = "api-key-SECRET-0123456789";
+const API_KEY = "e2e-key-aaaaaaaaaaaaaaaa";
 const appWallet = StellarSdk.Keypair.random();
 const user = StellarSdk.Keypair.random();
 const stranger = StellarSdk.Keypair.random();
