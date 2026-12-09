@@ -429,7 +429,7 @@ describe("credentials in rpcUrl: redirects and plain http", () => {
     }
   });
 
-  it("refuses credentials in an http rpcUrl unless the host is this machine, without a request", async () => {
+  it("refuses credentials in an http rpcUrl unless the host is this machine, without a request", async (t) => {
     for (const host of ["rpc.example.com", "10.0.0.1", "127.0.0.1.example.com", "[::2]"]) {
       await assert.rejects(
         SmartContract.Subscription.process(merchant.secret(), 7, 0, 20, options(`http://${USER}:${encodeURIComponent(PASSWORD)}@${host}/`)),
@@ -451,8 +451,18 @@ describe("credentials in rpcUrl: redirects and plain http", () => {
       assert.deepEqual(result, RESULT, host);
     }
     // [::1], against the same stub listening on the IPv6 loopback address.
+    // Skipped where the host has no IPv6 loopback, so it can't block a publish there.
     const server6 = http.createServer(handle);
-    await new Promise<void>((resolve) => server6.listen(0, "::1", resolve));
+    const listening = await new Promise<boolean>((resolve) => {
+      server6.once("error", () => resolve(false));
+      server6.listen(0, "::1", () => resolve(true));
+    });
+    if (!listening) {
+      t.diagnostic("no IPv6 loopback on this host: the [::1] case was skipped");
+      return;
+    }
+    // Only this case's requests count below.
+    requests = [];
     try {
       const port6 = (server6.address() as AddressInfo).port;
       const result = await SmartContract.Subscription.process(merchant.secret(), 7, 0, 20, {
