@@ -47,7 +47,7 @@ const errorMessages: Record<PiPaymentSdkErrorCode, string> = {
   cancel_in_progress:
     "A cancelPayment for this payment is running on this instance: nothing was sent. Wait for its outcome (it can still find the payment paid) before submitting.",
   envelope_expired:
-    "The transaction's validity window (maxTime) has passed and Horizon shows it wasn't included: it paid nothing and can no longer be included. The payment may be submitted again.",
+    "This transaction made no payment and can no longer be included: its validity window (maxTime) has passed and Horizon has no successful record of it. Before paying again, make sure no other transaction for this payment (from another process or instance) may still land.",
   envelope_mismatch: "The envelope is not a transaction this app wallet signed for this payment.",
   invalid_sent_transaction:
     "The stored transaction must be { txid, maxTime } (a 64-character hex hash and Unix seconds) or { envelopeXdr }, as an earlier payment error gave them.",
@@ -102,9 +102,9 @@ const errorMessages: Record<PiPaymentSdkErrorCode, string> = {
 
 // Messages for Pi Platform codes the SDK also raises itself (for example when it reads a closed payment before
 // paying it), so an error without the platform's own text isn't "Unknown error".
-const platformCodeMessages: Record<string, string> = {
-  cancelled_payment: "The payment is cancelled on the Pi Platform: nothing was sent.",
-  already_completed: "The payment is already completed on the Pi Platform: nothing was sent.",
+export const platformCodeMessages: Readonly<Record<string, string>> = {
+  cancelled_payment: "The payment is cancelled on the Pi Platform.",
+  already_completed: "The payment is already completed on the Pi Platform.",
   payment_not_found: "The Pi Platform has no payment with this identifier for this app.",
   ongoing_payment_found: "The user has an incomplete payment with this app: complete or cancel it before creating another.",
 };
