@@ -648,15 +648,16 @@ export default class PiNetwork {
   //   payment_already_has_linked_txid for another linked transaction; then an undecided cancel's refusal; then
   //   another transaction this instance holds; else envelope_expired (failed: it made no payment; linked to this
   //   very transaction: don't complete with it unless found). This instance's own unconfirmed guard for it is
-  //   dropped when it failed or the payment is cancelled; otherwise it stays (a lagging replica can miss a landed
-  //   transaction).
-  // - Completed and verified with it when the call started: its txid, without asking Horizon or the platform again.
-  // - Landed: if the payment was open for it, this instance guards the payment before reading the platform again
-  //   (the guard is never forgotten: completePayment with its txid lifts it); the platform's view
-  //   decides. Another transaction held by this instance: both may have paid. Platform unreadable, or completed
-  //   without a transaction: unknown_error, can't be read. Cancelled, or linked to another transaction:
-  //   landed_unlinked (it paid outside the payment), and no guard is left. Otherwise (linked to it, or to nothing, or completed with it):
-  //   its txid, to complete the payment with.
+  //   dropped when it failed, the payment is cancelled, or completed and verified with it; otherwise it stays (a
+  //   lagging replica can miss a landed transaction).
+  // - Completed and verified with it when the call started: its txid, without asking Horizon or the platform again
+  //   (no guard; another transaction this instance holds: both may have paid).
+  // - Landed: this instance records it for good (a confirmed guard) before reading the platform again; the
+  //   platform's view decides. Another transaction held by this instance: both may have paid (that one is kept for
+  //   good). Platform unreadable, or completed without it: unknown_error, can't be read (the guard stays).
+  //   Cancelled, or linked to another transaction: landed_unlinked (it paid outside the payment), and no guard is
+  //   left. Otherwise (linked to it, or to nothing, or completed with it): its txid, to complete the payment with
+  //   (completed and verified: no guard is left).
   private settleExpired = async (
     paymentId: string,
     payment: PaymentDTO,
@@ -677,9 +678,6 @@ export default class PiNetwork {
     const initial = "problem" in read ? undefined : read;
     const linksThis = initial?.txid != null && initial.txid.toLowerCase() === txid.toLowerCase();
     const completedWithIt = initial !== undefined && initial.completed && initial.verified && initial.txVerified === true && linksThis;
-    // Open for this transaction: not cancelled or completed, and linked to it or to nothing. Only then can a
-    // completion with it come to lift a guard.
-    const openForIt = initial !== undefined && !initial.cancelled && !initial.completed && (initial.txid === null || linksThis);
     let onChain = (known !== undefined && known.txid === txid && known.confirmed) || completedWithIt;
     let failed = false;
     if (!onChain) {
@@ -769,22 +767,21 @@ export default class PiNetwork {
     }
     // Landed. Another transaction this instance holds for the payment may have paid too.
     if (held !== undefined && held.txid !== txid) {
-      // The payment is paid (by this one, maybe by both): the held entry is kept for good, like a landed one.
-      held.confirmed = true;
+      // The payment is paid (by this one, maybe by both): the held entry is kept for good, like a landed one. Not when
+      // the platform completed and verified the payment with this one: that settles it, and the held one is lifted
+      // by that completion (or kept by Horizon confirming it).
+      if (!completedWithIt) held.confirmed = true;
       throw new PiPaymentError("payment_already_has_linked_txid", {
         messageOverride: `This instance holds another transaction for the payment (the txid on this error), and this envelope's transaction (${txid}) landed as well: both may have paid. Look both up before completing.`,
         data: this.sentData(paymentId, held),
       });
     }
-    // It landed: this instance guards the payment now, before the platform is read, so a completePayment that
-    // confirms the payment meanwhile lifts the guard (and isn't undone afterwards). A guard already confirmed stays
-    // confirmed. Only when the payment was open for it: if the platform had closed it (cancelled, completed, even
-    // with it) or linked another transaction, no completion with this one can come to lift a guard.
+    // It landed: this instance records it for good now, before the platform is read, so a completePayment that
+    // confirms the payment meanwhile lifts the guard (and isn't undone afterwards), and an unreadable platform
+    // leaves it recorded. A guard already confirmed stays confirmed. Not when the platform completed and verified the
+    // payment with it (settled); landed_unlinked below drops it.
     const wasConfirmed = held?.confirmed === true;
-    // Also when this instance already holds it, or the platform shows the payment completed with it (not yet
-    // verified): completePayment with it lifts the guard then.
-    const completedWithItUnverified = initial !== undefined && initial.completed && linksThis;
-    if (!wasConfirmed && (openForIt || held?.txid === txid || completedWithItUnverified)) {
+    if (!wasConfirmed && !completedWithIt) {
       this.sentTransactions.set(paymentId, {
         txid,
         transaction,
@@ -942,8 +939,21 @@ export default class PiNetwork {
       ) {
         // Horizon confirmed the inclusion: the payment is paid, and a later lookup that can't find it (a lagging
         // replica) must never lead to cancelling it.
+        // Also when the guard was lifted meanwhile (a completion with another transaction): it is recorded again,
+        // since it paid.
         const entry = this.sentTransactions.get(paymentId);
         if (entry) entry.confirmed = true;
+        else {
+          this.sentTransactions.set(paymentId, {
+            txid: submittedTxid,
+            transaction,
+            validUntilMs: unbounded ? Infinity : validUntilMs,
+            validUntilMono,
+            maxTimeMs: submittedMaxTimeMs,
+            network,
+            confirmed: true,
+          });
+        }
         return submittedTxid;
       }
 

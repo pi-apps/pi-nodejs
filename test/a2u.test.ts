@@ -2232,6 +2232,27 @@ describe("A2U envelopeXdr on errors and resubmitPayment", () => {
     }
   };
 
+  const laterLostSubmitOn = async (pi: PiNetwork) => {
+    override = (req) =>
+      req.method === "GET" && req.path === `/accounts/${appWallet.publicKey()}`
+        ? (() => {
+            const replace = override;
+            override = null;
+            try {
+              const reply = route(req);
+              return { ...reply, body: { ...(reply.body as object), sequence: String(BigInt(SEQUENCE) + 5n) } };
+            } finally {
+              override = replace;
+            }
+          })()
+        : undefined;
+    try {
+      return await lostSubmit(pi);
+    } finally {
+      override = null;
+    }
+  };
+
   it("past the window, an older envelope that landed while this instance holds another transaction says both may have paid", async (t) => {
     const older = await lostSubmit(new PiNetwork(API_KEY, appWallet.secret()));
     const pi = new PiNetwork(API_KEY, appWallet.secret());
@@ -2353,7 +2374,8 @@ describe("A2U envelopeXdr on errors and resubmitPayment", () => {
       await assert.rejects(pi.resubmitPayment(PAYMENT_ID, err.envelopeXdr as string), landedUnlinked(err, linkedTxid));
       assert.equal((pi as unknown as { sentTransactions: Map<string, unknown> }).sentTransactions.has(PAYMENT_ID), false);
     }
-    // Completed with another transaction, then the platform's view can't be read: can't be read, and no guard.
+    // Completed with another transaction, then the platform's view can't be read: can't be read, and the landed
+    // transaction stays recorded (a confirmed guard).
     platformPayment = closedWith(linkedTxid, "completed");
     let reads = 0;
     override = (req) =>
@@ -2363,8 +2385,8 @@ describe("A2U envelopeXdr on errors and resubmitPayment", () => {
           ? { status: 503, body: {} }
           : undefined;
     const pi = new PiNetwork(API_KEY, appWallet.secret());
-    await assert.rejects(pi.resubmitPayment(PAYMENT_ID, err.envelopeXdr as string), (e: unknown) => e instanceof PiPaymentError && /can't be read/.test(e.message));
-    assert.equal((pi as unknown as { sentTransactions: Map<string, unknown> }).sentTransactions.has(PAYMENT_ID), false);
+    await assert.rejects(pi.resubmitPayment(PAYMENT_ID, err.envelopeXdr as string), (e: unknown) => e instanceof PiPaymentError && /can't be read.*guards the payment/.test(e.message));
+    assert.equal((pi as unknown as { sentTransactions: Map<string, { confirmed: boolean }> }).sentTransactions.get(PAYMENT_ID)?.confirmed, true);
   });
 
   it("past the window, a payment completed and verified with this envelope resolves without trusting a Horizon that doesn't find it; a not-found cancelled one drops the own guard", async (t) => {
@@ -2407,7 +2429,7 @@ describe("A2U envelopeXdr on errors and resubmitPayment", () => {
     const fresh = new PiNetwork(API_KEY, appWallet.secret());
     assert.equal(await fresh.resubmitPayment(PAYMENT_ID, err.envelopeXdr as string), err.txid);
     assert.equal(sent(fresh), false);
-    // Closed otherwise (cancelled) and landed, then the re-read fails: can't be read, no guard, no claim of one.
+    // Cancelled and landed, then the re-read fails: can't be read, and the landed transaction stays recorded.
     platformPayment = closedWith(null, "cancelled");
     reads = 0;
     override = (req) =>
@@ -2419,11 +2441,10 @@ describe("A2U envelopeXdr on errors and resubmitPayment", () => {
     const other = new PiNetwork(API_KEY, appWallet.secret());
     await assert.rejects(other.resubmitPayment(PAYMENT_ID, err.envelopeXdr as string), (e: unknown) => {
       assert.ok(e instanceof PiPaymentError);
-      assert.match(e.message, /can't be read/);
-      assert.doesNotMatch(e.message, /guards the payment/);
+      assert.match(e.message, /can't be read.*guards the payment/);
       return true;
     });
-    assert.equal(sent(other), false);
+    assert.equal(sent(other), true);
   });
 
   it("past the window, a not-landed envelope: an undecided cancel's refusal even when the platform links it; a cancel during the lookup is seen", async (t) => {
@@ -2529,6 +2550,39 @@ describe("A2U envelopeXdr on errors and resubmitPayment", () => {
           : undefined;
     await assert.rejects(pi.cancelPayment(PAYMENT_ID), (e: unknown) => e instanceof PiPaymentError);
     assert.equal((pi as unknown as { sentTransactions: Map<string, unknown> }).sentTransactions.has(PAYMENT_ID), false);
+  });
+
+  it("a submission that lands after a completion with another transaction lifted its guard is recorded again (it paid)", async () => {
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+    const ok = submitReply;
+    submitReply = (body) => ({ ...ok(body), delayMs: 300 });
+    const submitting = pi.submitPayment(PAYMENT_ID);
+    const sent = () => (pi as unknown as { sentTransactions: Map<string, { txid: string; confirmed: boolean }> }).sentTransactions.get(PAYMENT_ID);
+    while (sent() === undefined) await new Promise((r) => setTimeout(r, 5));
+    const otherTxid = "f".repeat(64);
+    override = (req) =>
+      req.path.endsWith("/complete")
+        ? {
+            status: 200,
+            body: { ...payment(), status: { ...payment().status, developer_completed: true, transaction_verified: true }, transaction: { txid: otherTxid, verified: true, _link: "" } },
+          }
+        : undefined;
+    await pi.completePayment(PAYMENT_ID, otherTxid);
+    assert.equal(sent(), undefined, "an unconfirmed guard is lifted by the verified completion");
+    const txid = await submitting;
+    assert.equal(sent()?.txid, txid);
+    assert.equal(sent()?.confirmed, true);
+  });
+
+  it("past the window, a payment completed and verified with this envelope leaves another held transaction unconfirmed (that completion lifts it)", async (t) => {
+    const older = await lostSubmit(new PiNetwork(API_KEY, appWallet.secret()));
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+    await laterLostSubmitOn(pi);
+    success();
+    warpClocks(t, pastWindow());
+    platformPayment = closedWith(older.txid as string, "completed");
+    await assert.rejects(pi.resubmitPayment(PAYMENT_ID, older.envelopeXdr as string), (e: unknown) => e instanceof PiPaymentError && /both may have paid/.test(e.message));
+    assert.equal((pi as unknown as { sentTransactions: Map<string, { confirmed: boolean }> }).sentTransactions.get(PAYMENT_ID)?.confirmed, false);
   });
 
   it("keeps a confirmed guard for another transaction than the one the payment was completed with (it paid as well); lifts an unconfirmed one", async () => {
