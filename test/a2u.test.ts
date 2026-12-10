@@ -1894,23 +1894,29 @@ describe("A2U envelopeXdr on errors and resubmitPayment", () => {
     ledgerClosedAt = new Date(((err.maxTime as number) - 1) * 1000).toISOString();
     await assert.rejects(resubmit(), unsettled);
     ledgerClosedAt = "2099-01-01T00:00:00Z";
-    // Horizon can't be read.
+    // Horizon can't be read, or its history range can't be checked, or is pruned: the same resubmit advice, never
+    // cancelPayment's.
     override = (req) => (req.path === `/transactions/${err.txid}` ? { status: 503, body: {} } : undefined);
-    await assert.rejects(resubmit(), (e: unknown) => e instanceof PiPaymentError && e.code === "unknown_error" && e.txid === err.txid);
+    await assert.rejects(resubmit(), unsettled);
     override = null;
+    historyElder = undefined;
+    await assert.rejects(resubmit(), unsettled);
+    historyElder = LATEST_LEDGER;
+    await assert.rejects(resubmit(), (e: unknown) => unsettled(e) && /no longer keeps history/.test((e as Error).message) && !/cancel/.test((e as Error).message));
     assert.equal(posted().length, 0);
   });
 
-  it("past the window, says envelope_expired only when Horizon shows the transaction was never included; the payment may then be paid", async (t) => {
-    const err = await lostSubmit(new PiNetwork(API_KEY, appWallet.secret()));
+  it("past the window, says envelope_expired only when Horizon has no successful record; the instance that sent it may then pay", async (t) => {
+    // The instance that sent it holds an unconfirmed guard for it: envelope_expired drops that guard.
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+    const err = await lostSubmit(pi);
     requests = [];
     success();
     warpClocks(t, pastWindow());
-    const pi = new PiNetwork(API_KEY, appWallet.secret());
     await assert.rejects(pi.resubmitPayment(PAYMENT_ID, err.envelopeXdr as string), (e: unknown) => {
       assert.ok(e instanceof PiPaymentError);
       assert.equal(e.code, "envelope_expired");
-      assert.match(e.message, /Horizon shows it wasn't included: it paid nothing/);
+      assert.match(e.message, /This transaction made no payment and can no longer be included/);
       assert.equal(e.txid, err.txid);
       assert.equal(e.maxTime, err.maxTime);
       return true;
@@ -1920,6 +1926,19 @@ describe("A2U envelopeXdr on errors and resubmitPayment", () => {
     // Nothing was paid: the same instance may pay the payment.
     assert.match(await pi.submitPayment(PAYMENT_ID), /^[0-9a-f]{64}$/);
     assert.equal(posted().length, 1);
+  });
+
+  it("past the window, returns the txid of a transaction this instance knows is on chain without asking Horizon", async (t) => {
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+    const txid = await pi.submitPayment(PAYMENT_ID);
+    const envelope = postedEnvelope();
+    warpClocks(t, pastWindow());
+    // A lagging replica would say "not found": it isn't asked.
+    override = (req) => (req.path.startsWith("/transactions/") && req.method === "GET" ? notFound : undefined);
+    requests = [];
+    assert.equal(await pi.resubmitPayment(PAYMENT_ID, envelope), txid);
+    assert.equal(requests.filter((r) => r.path === `/transactions/${txid}`).length, 0);
+    assert.equal(posted().length, 0);
   });
 
   it("past the window, returns the txid of an envelope that landed earlier and guards the payment, so a submit doesn't pay again", async (t) => {
@@ -2695,13 +2714,18 @@ describe("A2U platform answers: naming what is wrong, and completions without tr
     const pi = new PiNetwork(API_KEY, appWallet.secret());
     const flags = payment().status;
     for (const [status, code, text] of [
-      [{ ...flags, cancelled: true }, "cancelled_payment", /cancelled on the Pi Platform: nothing was sent/],
-      [{ ...flags, developer_completed: true }, "already_completed", /already completed on the Pi Platform: nothing was sent/],
+      [{ ...flags, cancelled: true }, "cancelled_payment", /^The payment is cancelled on the Pi Platform\.$/],
+      [{ ...flags, developer_completed: true }, "already_completed", /^The payment is already completed on the Pi Platform\.$/],
     ] as const) {
       platformPayment = { ...payment(), status };
       await assert.rejects(pi.submitPayment(PAYMENT_ID), (err: unknown) => err instanceof PiPaymentError && err.code === code && text.test(err.message));
     }
-    await assert.rejects(pi.getPayment(".."), (err: unknown) => err instanceof PiPaymentError && err.code === "payment_not_found" && /no payment with this identifier/.test(err.message));
+    await assert.rejects(pi.getPayment(".."), (err: unknown) => err instanceof PiPaymentError && err.code === "payment_not_found" && /Not a valid payment identifier: the Pi Platform wasn't asked/.test(err.message));
+    // A platform answer without error_message gets the code's own message too.
+    platformPayment = payment();
+    override = (req) => (req.path.endsWith("/cancel") ? { status: 400, body: { error: "already_completed" } } : undefined);
+    await assert.rejects(pi.cancelPayment(PAYMENT_ID), (err: unknown) => err instanceof PiPaymentError && err.code === "already_completed" && err.message === "The payment is already completed on the Pi Platform.");
+    override = null;
     assert.equal(requests.filter((r) => r.method === "POST" && r.path === "/transactions").length, 0);
   });
 
