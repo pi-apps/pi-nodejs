@@ -2786,7 +2786,13 @@ describe("A2U envelopeXdr on errors and resubmitPayment", () => {
     const pi = new PiNetwork(API_KEY, appWallet.secret());
     const held = await laterSubmitOn(pi); // confirmed
     platformPayment = closedWith(null, "cancelled");
-    const paid = (e: unknown) => e instanceof PiPaymentError && e.code === "payment_already_has_linked_txid" && e.txid === held && /Horizon confirmed on chain/.test(e.message);
+    const paid = (e: unknown) =>
+      e instanceof PiPaymentError &&
+      e.code === "payment_already_has_linked_txid" &&
+      e.txid === held &&
+      /Horizon confirmed on chain/.test(e.message) &&
+      e.cause?.code === "cancelled_payment" &&
+      /Also, for this envelope/.test(e.stack ?? "");
     await assert.rejects(pi.resubmitPayment(PAYMENT_ID, older.envelopeXdr as string), paid);
     warpClocks(t, pastWindow());
     override = (req) => (req.path === `/transactions/${older.txid}` ? { status: 404, body: { type: "not_found", title: "Resource Missing", status: 404 } } : undefined);
@@ -2856,7 +2862,8 @@ describe("A2U envelopeXdr on errors and resubmitPayment", () => {
     const err = await lostSubmit(pi);
     (pi as unknown as { sentTransactions: Map<string, { confirmed: boolean }> }).sentTransactions.get(PAYMENT_ID)!.confirmed = true;
     success();
-    const landedSaid = (e: unknown) => e instanceof PiPaymentError && e.code === "unknown_error" && e.txid === err.txid && /known on this instance to have landed/.test(e.message);
+    const landedSaid = (e: unknown) =>
+      e instanceof PiPaymentError && e.code === "unknown_error" && e.txid === err.txid && /known on this instance to have landed/.test(e.message) && e.cause instanceof PiPaymentError;
     const linked = closedWith("f".repeat(64), "linked");
     override = (req) =>
       req.method === "GET" && req.path === `/v2/payments/${PAYMENT_ID}`
@@ -2866,6 +2873,37 @@ describe("A2U envelopeXdr on errors and resubmitPayment", () => {
     override = (req) =>
       req.method === "GET" && req.path === `/v2/payments/${PAYMENT_ID}` ? { status: 404, body: { error: "payment_not_found", error_message: "gone" } } : undefined;
     await assert.rejects(pi.resubmitPayment(PAYMENT_ID, err.envelopeXdr as string), landedSaid);
+  });
+
+  it("a held confirmed transaction is said first with the envelope's own outcome as its cause: a failed record past the window, another envelope in it", async (t) => {
+    const older = await lostSubmit(new PiNetwork(API_KEY, appWallet.secret()));
+    success();
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+    const held = await laterSubmitOn(pi); // confirmed
+    const paidWith = (code: string) => (e: unknown) =>
+      e instanceof PiPaymentError && e.code === "payment_already_has_linked_txid" && e.txid === held && /Horizon confirmed on chain/.test(e.message) && e.cause?.code === code;
+    // Within its window, while another (confirmed) transaction is held: the payment is paid, not just "linked".
+    await assert.rejects(pi.resubmitPayment(PAYMENT_ID, older.envelopeXdr as string), paidWith("payment_already_has_linked_txid"));
+    warpClocks(t, pastWindow());
+    override = (req) =>
+      req.path === `/transactions/${older.txid}`
+        ? { status: 200, body: { hash: older.txid, successful: false, envelope_xdr: older.envelopeXdr, result_xdr: badSeqResultXdr() } }
+        : undefined;
+    await assert.rejects(
+      pi.resubmitPayment(PAYMENT_ID, older.envelopeXdr as string),
+      (e: unknown) => paidWith("payment_already_has_linked_txid")(e) && /failed on chain/.test((e as PiPaymentError).cause?.message ?? "")
+    );
+  });
+
+  it("a Horizon client that can't be built fails a resubmission with a PiPaymentError, nothing sent", async (t) => {
+    const err = await lostSubmit(new PiNetwork(API_KEY, appWallet.secret()));
+    success();
+    StellarSdk.Config.setAllowHttp(false); // the stub's http URL is then refused
+    t.after(() => StellarSdk.Config.setAllowHttp(true));
+    await assert.rejects(
+      new PiNetwork(API_KEY, appWallet.secret()).resubmitPayment(PAYMENT_ID, err.envelopeXdr as string),
+      (e: unknown) => e instanceof PiPaymentError && e.code === "unknown_error" && e.txid === err.txid
+    );
   });
 
   it("a definite rejection lifts only an unconfirmed guard", async () => {

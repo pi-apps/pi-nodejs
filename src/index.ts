@@ -489,12 +489,18 @@ export default class PiNetwork {
     return now === undefined ? undefined : [now, ...(now.others ?? [])].find((e) => e.confirmed);
   };
 
-  private paidByHeld = (paymentId: string, paid: SentEntry): PiPaymentError =>
-    new PiPaymentError("payment_already_has_linked_txid", {
-      messageOverride:
-        "This instance holds a transaction for the payment that Horizon confirmed on chain (the txid on this error): the payment is paid. Nothing was sent; settle that transaction.",
+  // Errors that already say what a held transaction means (passed through by resubmitPaymentChecked).
+  private saysHeld = new WeakSet<PiPaymentError>();
+
+  private paidByHeld = (paymentId: string, paid: SentEntry, also = "", cause?: PiPaymentError): PiPaymentError => {
+    const out = new PiPaymentError("payment_already_has_linked_txid", {
+      messageOverride: `This instance holds a transaction for the payment that Horizon confirmed on chain (the txid on this error): the payment is paid. Nothing was sent; settle that transaction.${also}`,
       data: this.sentData(paymentId, paid),
     });
+    if (cause !== undefined) out.cause = cause;
+    this.saysHeld.add(out);
+    return out;
+  };
 
   // Whether this instance knows the transaction landed: confirmed on top, or among the others it holds.
   private knownLanded = (paymentId: string, txid: string): boolean => {
@@ -623,11 +629,14 @@ export default class PiNetwork {
     txid: string,
     other: { txid: string; maxTimeMs: number; transaction?: StellarSdk.Transaction },
     replaced = false
-  ): PiPaymentError =>
-    new PiPaymentError("payment_already_has_linked_txid", {
+  ): PiPaymentError => {
+    const out = new PiPaymentError("payment_already_has_linked_txid", {
       messageOverride: `This instance holds another transaction for the payment (the txid on this error), and this envelope's transaction (${txid}) landed as well: both may have paid.${replaced ? " This instance now guards the payment with this envelope's transaction first (the other one is kept: it may still land)." : ""} Look both up: the payment can be completed with one of them only (it may already be, with this one); reconcile any other that landed as an extra payment.`,
       data: this.sentData(paymentId, other),
     });
+    this.saysHeld.add(out);
+    return out;
+  };
 
   // The envelope of the resubmission running for a payment.
   private resubmittingEnvelope = new Map<string, string>();
@@ -758,17 +767,14 @@ export default class PiNetwork {
       // The envelope's txid, also when the call failed before computing it: by the network of a transaction held.
       const own = seen.txid ?? this.heldTxidOf(paymentId, envelopeXdr);
       const paid = own !== undefined ? this.heldConfirmedOther(paymentId, own) : this.heldConfirmed(paymentId);
-      const names = (e: unknown) => e instanceof PiPaymentError && typeof e.txid === "string" && paid !== undefined && e.txid.toLowerCase() === paid.txid.toLowerCase();
-      if (paid !== undefined && !names(err)) {
+      // Passed through only when it already says what the held transaction means (paid, or both may have paid).
+      if (paid !== undefined && !(err instanceof PiPaymentError && this.saysHeld.has(err))) {
         // The envelope's own outcome is kept: its text (with the txid filled in) and the error itself (err.cause).
         const was =
           err instanceof PiPaymentError
             ? ` (Also, for this envelope${own !== undefined ? ` (${own})` : ""}: ${own !== undefined ? err.message.split("(txid)").join(`(${own})`) : err.message})`
             : "";
-        const out = this.paidByHeld(paymentId, paid);
-        out.message = `${out.message}${was}`;
-        if (err instanceof PiPaymentError) out.cause = err;
-        throw out;
+        throw this.paidByHeld(paymentId, paid, was, err instanceof PiPaymentError ? err : undefined);
       }
       // Any other failure for an envelope known to have landed (a refused or untrusted read, a platform code) keeps
       // its txid and says it landed; one that names it, a held transaction, or landed_unlinked is already precise.
@@ -781,10 +787,12 @@ export default class PiNetwork {
         err.code !== "landed_unlinked" &&
         !(typeof err.txid === "string" && heldTxids.includes(err.txid.toLowerCase()))
       ) {
-        throw new PiPaymentError("unknown_error", {
+        const out = new PiPaymentError("unknown_error", {
           messageOverride: `This envelope's transaction (txid) is known on this instance to have landed on chain, but the payment couldn't be settled now (${err.message}). Nothing was sent; call resubmitPayment again later.`,
           data: { paymentId, txid: own },
         });
+        out.cause = err; // the original code and data (e.g. a txid the platform links)
+        throw out;
       }
       throw err;
     }
@@ -824,9 +832,9 @@ export default class PiNetwork {
       }
       if (refusal !== undefined) {
         if (expired === undefined) {
-          // A transaction this instance holds that Horizon confirmed is said first: the payment is paid.
-          const paid = this.heldConfirmedOther(paymentId, txid);
-          throw paid !== undefined ? this.paidByHeld(paymentId, paid) : refusal;
+          // (A transaction this instance holds that Horizon confirmed is said first by resubmitPaymentChecked, with
+          // this refusal as its cause.)
+          throw refusal;
         }
       } else if (expired === undefined) {
         // This instance sent another transaction for the payment: it may still land, so this one must not be sent.
@@ -843,7 +851,13 @@ export default class PiNetwork {
     if (expired !== undefined) {
       return this.aloneOrRefused(paymentId, await this.settleExpired(paymentId, payment, transaction, expired.txid, expired.maxTimeMs, refusal));
     }
-    return this.aloneOrRefused(paymentId, await this.sendSigned(paymentId, transaction, payment.network, this.getHorizonClient(payment.network), true));
+    let horizon: ReturnType<PiNetwork["getHorizonClient"]>;
+    try {
+      horizon = this.getHorizonClient(payment.network);
+    } catch {
+      throw new PiPaymentError("unknown_error", { messageOverride: NOT_RESENT_MESSAGE, data: { paymentId, txid: seen.txid } });
+    }
+    return this.aloneOrRefused(paymentId, await this.sendSigned(paymentId, transaction, payment.network, horizon, true));
   };
 
   // A resubmitted envelope whose window has passed can't be sent, but it may have landed earlier: Horizon is asked,
@@ -970,8 +984,8 @@ export default class PiNetwork {
         dropOwnGuard();
         return txid;
       }
-      const paid = this.heldConfirmedOther(paymentId, txid);
-      if (paid !== undefined) throw this.paidByHeld(paymentId, paid);
+      // (A transaction this instance holds that Horizon confirmed is said first by resubmitPaymentChecked, with the
+      // outcome below as its cause.)
       if (status?.cancelled) throw new PiPaymentError("cancelled_payment", { data: { paymentId } });
       // Completed with it (not verified) while Horizon has its failed record: the two disagree, as above.
       if (status?.completed && linksThisNow && failed) {
@@ -991,7 +1005,15 @@ export default class PiNetwork {
       // Read again: the platform read above may have let another call lift it meanwhile.
       const heldNow = this.sentTransactions.get(paymentId);
       if (heldNow !== undefined && heldNow.txid !== txid) {
-        throw new PiPaymentError("payment_already_has_linked_txid", { data: this.sentData(paymentId, heldNow) });
+        throw new PiPaymentError("payment_already_has_linked_txid", {
+          ...(failed
+            ? {
+                messageOverride:
+                  "This envelope's transaction failed on chain (Horizon has its failed record: it paid nothing), and this instance holds another transaction for the payment (the txid on this error): settle that one.",
+              }
+            : {}),
+          data: this.sentData(paymentId, heldNow),
+        });
       }
       if (failed) throw new PiPaymentError("envelope_expired", { messageOverride: EXPIRED_FAILED_MESSAGE, data });
       // Not found: a guard this instance holds stays (a lagging replica can miss a landed transaction).
