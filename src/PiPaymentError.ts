@@ -109,6 +109,14 @@ export const platformCodeMessages: Readonly<Record<string, string>> = {
   ongoing_payment_found: "The user has an incomplete payment with this app: complete or cancel it before creating another.",
 };
 
+// The SDK's own text for a code, if it has one.
+export const defaultMessage = (code: string): string | undefined =>
+  Object.prototype.hasOwnProperty.call(errorMessages, code)
+    ? errorMessages[code as PiPaymentSdkErrorCode]
+    : Object.prototype.hasOwnProperty.call(platformCodeMessages, code)
+      ? platformCodeMessages[code]
+      : undefined;
+
 export interface PiPaymentErrorAdditionalData {
   data?: {
     payment?: PaymentDTO;

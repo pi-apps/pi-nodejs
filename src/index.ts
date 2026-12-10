@@ -6,7 +6,7 @@ import { NetworkPassphrase, PaymentArgs, PaymentDTO, SentTransaction, Transactio
 import { createPlatformApiClient, isMainnet, isSubmitTransactionErrorResponse } from "./utils.js";
 import { config } from "./config.js";
 import { AxiosInstance, isAxiosError } from "axios";
-import { platformCodeMessages, PiPaymentError, PiPaymentErrorCode } from "./PiPaymentError.js";
+import { defaultMessage, PiPaymentError, PiPaymentErrorCode } from "./PiPaymentError.js";
 import { PiPaymentApiCancelError, PiPaymentApiCompleteError, PiPaymentApiCreateError } from "./types/errors.js";
 import { SmartContract } from "./subscription.js";
 import { PiSubscriptionError } from "./PiSubscriptionError.js";
@@ -213,6 +213,17 @@ const NOT_RESENT_MESSAGE =
 // may still be included until its maxTime, or is being submitted right now (then the error has no txid yet).
 const TX_PRESENT_MESSAGE =
   "A transaction for this payment is on chain, may still be included, or is being submitted: complete the payment with its txid once known, or cancel only after its maxTime if it never lands.";
+// Errors for a lookup Horizon can't answer because it no longer keeps the transaction's ledgers (marked, not matched
+// by their wording).
+const prunedLookups = new WeakSet<Error>();
+const markPruned = (err: PiPaymentError): PiPaymentError => {
+  prunedLookups.add(err);
+  return err;
+};
+// A resubmission past the envelope's window that Horizon can't settle because its history doesn't reach the window:
+// asking that Horizon again won't help.
+const EXPIRED_PRUNED_MESSAGE =
+  "The transaction's validity window has passed, and this Horizon no longer keeps history back to it, so it can't show whether it was included. Nothing was sent. Don't submit the payment again: look the txid up on a Horizon with full history (or another source).";
 // A payment id the SDK refuses before any request ("", ".", "..", or one a URL can't carry).
 const INVALID_ID_MESSAGE = "Not a valid payment identifier: the Pi Platform wasn't asked.";
 // A resubmission past the envelope's window whose outcome Horizon can't settle yet.
@@ -235,13 +246,25 @@ type SentCheck = {
   onChain?: () => void;
 };
 
-// The message of a Pi Platform error answer: its own error_message, else one naming its code (and, for a failed
-// verification, the platform's reason), so a code the SDK has no text for isn't reported as "Unknown error".
-const platformMessage = (data: { error: string; error_message?: unknown; verification_error?: unknown }): string => {
-  if (typeof data.error_message === "string" && data.error_message !== "") return data.error_message;
+// The message of a Pi Platform error answer. A 4xx is the platform's refusal: its own error_message, else the SDK's
+// text for the code, else one naming the code (and a failed verification's reason). Any other status (a 5xx) may
+// have been applied: a complete or cancel says so (undecided), and nothing says "refused".
+const platformMessage = (
+  data: { error: string; error_message?: unknown; verification_error?: unknown },
+  status: number | undefined,
+  undecided?: string
+): string => {
   const code = data.error.slice(0, 100);
+  const own = typeof data.error_message === "string" && data.error_message !== "" ? data.error_message : undefined;
+  if (status === undefined || status < 400 || status >= 500) {
+    return undecided ?? own ?? `The Pi Platform answered ${code} with HTTP ${status ?? "(no status)"}.`;
+  }
+  if (own !== undefined) return own;
   const reason = typeof data.verification_error === "string" && data.verification_error !== "" ? ` (${data.verification_error.slice(0, 100)})` : "";
-  if (reason === "" && Object.prototype.hasOwnProperty.call(platformCodeMessages, code)) return platformCodeMessages[code];
+  if (reason === "") {
+    const text = defaultMessage(code);
+    if (text !== undefined) return text;
+  }
   return `The Pi Platform refused the request: ${code}${reason}.`;
 };
 
@@ -329,7 +352,7 @@ export default class PiNetwork {
 
       if (isAxiosError<PiPaymentApiCreateError>(err) && typeof err.response?.data?.error === "string") {
         throw new PiPaymentError(err.response?.data.error, {
-          messageOverride: platformMessage(err.response.data),
+          messageOverride: platformMessage(err.response.data, err.response.status),
           data:
             err.response.data.error === "ongoing_payment_found" ? { payment: err.response.data.payment } : undefined,
         });
@@ -542,8 +565,7 @@ export default class PiNetwork {
     // lagging replica could contradict.
     const known = this.sentTransactions.get(paymentId);
     if (known !== undefined && known.txid === txid && known.confirmed) return txid;
-    const unsettled = (detail?: string) =>
-      new PiPaymentError("unknown_error", { messageOverride: detail ? `${EXPIRED_UNSETTLED_MESSAGE} (${detail})` : EXPIRED_UNSETTLED_MESSAGE, data });
+    const unsettled = () => new PiPaymentError("unknown_error", { messageOverride: EXPIRED_UNSETTLED_MESSAGE, data });
     // A ledger that closes a little late can still include it.
     if (Date.now() < maxTimeMs + INCLUSION_GRACE_MS) throw unsettled();
     let onChain = false;
@@ -560,11 +582,13 @@ export default class PiNetwork {
       if (!onChain) {
         // Every outcome Horizon can't settle reads as one: nothing was sent, ask again later. (The lookup's own
         // messages are worded for cancelPayment.)
-        const pruned = err instanceof PiPaymentError && /no longer keeps history/.test(err.message);
-        throw unsettled(pruned ? "Horizon no longer keeps history back to its window: look the txid up on a Horizon with full history" : undefined);
+        if (err instanceof Error && prunedLookups.has(err)) {
+          throw new PiPaymentError("unknown_error", { messageOverride: EXPIRED_PRUNED_MESSAGE, data });
+        }
+        throw unsettled();
       }
       const earlier = this.sentTransactions.get(paymentId);
-      if (earlier !== undefined && earlier.txid !== txid && earlier.confirmed) {
+      if (earlier !== undefined && earlier.txid !== txid) {
         throw new PiPaymentError("payment_already_has_linked_txid", { data: this.sentData(paymentId, earlier) });
       }
       const endMs = maxTimeMs + INCLUSION_GRACE_MS;
@@ -777,7 +801,7 @@ export default class PiNetwork {
       if (err instanceof PiPaymentError) throw err;
       if (isAxiosError<PiPaymentApiCompleteError>(err) && typeof err.response?.data?.error === "string") {
         throw new PiPaymentError(err.response.data.error, {
-          messageOverride: platformMessage(err.response.data),
+          messageOverride: platformMessage(err.response.data, err.response.status, COMPLETE_UNDECIDED_MESSAGE),
           data: {
             ...known?.data,
             ...(err.response.data.error === "verification_failed"
@@ -806,7 +830,7 @@ export default class PiNetwork {
         typeof err.response?.data?.error === "string"
       ) {
         throw new PiPaymentError(err.response.data.error, {
-          messageOverride: platformMessage(err.response.data),
+          messageOverride: platformMessage(err.response.data, err.response.status),
         });
       }
       throw new PiPaymentError("unknown_error");
@@ -1005,10 +1029,10 @@ export default class PiNetwork {
       // ...and only if Horizon still keeps history back to the first ledger the transaction could have landed in:
       // a Horizon that has pruned it answers "not found" for a transaction that landed.
       const prunedHistory = (detail: string) =>
-        new PiPaymentError("unknown_error", {
+        markPruned(new PiPaymentError("unknown_error", {
           messageOverride: `Horizon no longer keeps history for this transaction's validity window (${detail}), so not finding it proves nothing. Look the txid up on a Horizon with full history (or another source) before cancelling.`,
           data: check.data,
-        });
+        }));
       // When the range can't be read, nothing shows it reaches the window: no cancel either, but this is worth retrying.
       const historyUnchecked = (detail: string) =>
         new PiPaymentError("unknown_error", {
@@ -1168,7 +1192,7 @@ export default class PiNetwork {
       if (err instanceof PiPaymentError) throw err;
       if (isAxiosError<PiPaymentApiCancelError>(err) && typeof err.response?.data?.error === "string") {
         throw new PiPaymentError(err.response.data.error, {
-          messageOverride: platformMessage(err.response.data),
+          messageOverride: platformMessage(err.response.data, err.response.status, asked ? CANCEL_UNDECIDED_MESSAGE : undefined),
           // The hash this instance holds for the payment goes along, to settle it.
           data: {
             paymentId,
@@ -1215,7 +1239,7 @@ export default class PiNetwork {
         typeof err.response?.data?.error === "string"
       ) {
         throw new PiPaymentError(err.response.data.error as PiPaymentErrorCode, {
-          messageOverride: platformMessage(err.response.data),
+          messageOverride: platformMessage(err.response.data, err.response.status),
         });
       }
       throw new PiPaymentError("unknown_error");
