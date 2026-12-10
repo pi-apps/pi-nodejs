@@ -13,6 +13,12 @@ export interface TransactionData {
 }
 
 export type NetworkPassphrase = "Pi Network" | "Pi Testnet";
+
+// A transaction sent for a payment, as an app stored it from an earlier PiPaymentError: its txid and maxTime, or its
+// signed envelope (envelopeXdr). cancelPayment checks it on Horizon before cancelling, e.g. after a restart.
+export type SentTransaction =
+  | { txid: string; maxTime: number; envelopeXdr?: undefined }
+  | { envelopeXdr: string; txid?: string; maxTime?: number };
 export type Direction = "user_to_app" | "app_to_user";
 
 export interface PaymentDTO {

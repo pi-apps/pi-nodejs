@@ -44,7 +44,8 @@ export type PiSubscriptionErrorCode =
 
 const errorMessages: Record<PiSubscriptionErrorCode, string> = {
   account_not_found: "The merchant account does not exist on this network.",
-  fee_too_high: "The fee is higher than a transaction can carry.",
+  fee_too_high:
+    "The fee exceeds a limit: what a transaction can carry, maxFee, or the footprint guard's bound (see detail).",
   invalid_contract_address: "Contract address must be a contract address (C...).",
   invalid_limit: "Limit must be an integer in 0..4294967295.",
   invalid_merchant_secret: "Merchant secret must be a valid secret seed (S...).",
@@ -66,15 +67,26 @@ const errorMessages: Record<PiSubscriptionErrorCode, string> = {
 
 export interface PiSubscriptionErrorAdditionalData {
   data?: {
-    // The sent transaction's id (hash), when there is one. With transaction_not_confirmed the transaction may
-    // still land: look it up by this id before calling process again.
+    // The attempted transaction's hash, when available. With transaction_not_confirmed, look it up to check
+    // whether the transaction landed.
     txid?: string;
     // The contract error behind simulation_failed, when the contract raised one.
     contractErrorCode?: number;
     contractErrorName?: string;
-    // The raw error text from the RPC server.
+    // Error text from the RPC server, with URL user information removed.
     detail?: string;
+    // Set when process() retried: the first transaction, which was included and failed.
+    firstAttempt?: PiSubscriptionFirstAttempt;
   };
+}
+
+// The first transaction of a process() call that was retried. It was included in a ledger and failed. The merchant
+// paid its fee and the account's sequence number advanced.
+export interface PiSubscriptionFirstAttempt {
+  txid: string;
+  detail: string;
+  // Set when the footprint guard didn't prepare the first transaction (see footprintGuardError below).
+  footprintGuardError?: string;
 }
 
 export interface IPiSubscriptionError {
@@ -83,7 +95,19 @@ export interface IPiSubscriptionError {
   contractErrorCode?: number;
   contractErrorName?: string;
   detail?: string;
+  firstAttempt?: PiSubscriptionFirstAttempt;
+  footprintGuardError?: string;
 }
+
+// The user information of a URL in error text (scheme://user:password@host), to be removed. Find the URL delimiter
+// before checking the scheme to avoid rescanning long diagnostic tokens.
+// - Credentials as a URL carries them (percent-encoded: no `"'<>,;`, no whitespace) are removed up to their `@`.
+// - Credentials holding one of `"'<>,;` raw are removed only when the `@` after them is followed by a host, an optional
+//   port and the end of an authority (`/`, `?`, `#`, `\`, whitespace or the end of the text). Otherwise the match
+//   would run past the end of a URL without credentials ("https://host","by":"ops@example.com") and remove text up
+//   to an unrelated `@`.
+const URL_CREDENTIALS =
+  /:\/\/(?<=[a-z][a-z\d+.-]*:\/\/)(?:[^\s/?#\\"'<>,;]*|[^\s/?#\\]*(?=@(?:\[[^\]\s/?#\\@]*\]|[^\s/?#\\@:"'<>,;]*)(?::\d*)?(?:[\s/?#\\]|$)))@/gi;
 
 export class PiSubscriptionError extends Error implements IPiSubscriptionError {
   public code: string;
@@ -91,6 +115,11 @@ export class PiSubscriptionError extends Error implements IPiSubscriptionError {
   public contractErrorCode?: number;
   public contractErrorName?: string;
   public detail?: string;
+  public firstAttempt?: PiSubscriptionFirstAttempt;
+  // Set by process() when the footprint guard didn't prepare the transaction sent last (the retry once it was sent,
+  // otherwise the first), which was then sent as simulated: the guard's error code and detail, or
+  // "fallback: <reason>" when it fell back without an error. firstAttempt carries the first transaction's.
+  public footprintGuardError?: string;
 
   constructor(code: PiSubscriptionErrorCode, data?: PiSubscriptionErrorAdditionalData) {
     const contractError = data?.data?.contractErrorName
@@ -101,7 +130,10 @@ export class PiSubscriptionError extends Error implements IPiSubscriptionError {
     this.txid = data?.data?.txid;
     this.contractErrorCode = data?.data?.contractErrorCode;
     this.contractErrorName = data?.data?.contractErrorName;
-    this.detail = data?.data?.detail;
+    // Diagnostic text can come from either an RPC exception or a response field.
+    const detail = data?.data?.detail;
+    this.detail = typeof detail === "string" ? detail.replace(URL_CREDENTIALS, "://") : detail;
+    this.firstAttempt = data?.data?.firstAttempt;
   }
 }
 
