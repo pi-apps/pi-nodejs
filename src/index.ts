@@ -269,7 +269,8 @@ const platformMessage = (
   const code = data.error.slice(0, 100);
   const own = typeof data.error_message === "string" && data.error_message !== "" ? data.error_message : undefined;
   if (status === undefined || status < 400 || status >= 500) {
-    return undecided ?? own ?? `The Pi Platform answered ${code} with HTTP ${status ?? "(no status)"}.`;
+    if (undecided !== undefined) return own !== undefined ? `${undecided} (Pi Platform: ${own.slice(0, 200)})` : undecided;
+    return own ?? `The Pi Platform answered ${code} with HTTP ${status ?? "(no status)"}.`;
   }
   if (own !== undefined) return own;
   const reason = typeof data.verification_error === "string" && data.verification_error !== "" ? ` (${data.verification_error.slice(0, 100)})` : "";
@@ -591,15 +592,20 @@ export default class PiNetwork {
       }
       const txid = transaction.hash().toString("hex");
       // This instance sent another transaction for the payment: it may still land, so this one must not be sent.
-      const earlier = this.sentTransactions.get(paymentId);
-      if (earlier !== undefined && earlier.txid !== txid) {
-        throw new PiPaymentError("payment_already_has_linked_txid", { data: this.sentData(paymentId, earlier) });
-      }
       // A transaction whose window has passed can't be included any more: sending it again is pointless. (A clock
       // ahead of the network's only refuses earlier; one behind gets Horizon's tx_too_late.)
       const maxTimeMs = Number(transaction.timeBounds?.maxTime) * 1000;
       if (Number.isFinite(maxTimeMs) && maxTimeMs > 0 && Date.now() >= maxTimeMs) expired = { txid, maxTimeMs };
-      if (closedRefusal !== undefined && expired === undefined) throw closedRefusal;
+      // The platform's refusal comes first (an expired envelope is still looked up, and settleExpired checks what
+      // this instance holds).
+      if (closedRefusal !== undefined) {
+        if (expired === undefined) throw closedRefusal;
+      } else {
+        const earlier = this.sentTransactions.get(paymentId);
+        if (earlier !== undefined && earlier.txid !== txid) {
+          throw new PiPaymentError("payment_already_has_linked_txid", { data: this.sentData(paymentId, earlier) });
+        }
+      }
     } catch (err) {
       if (err instanceof PiPaymentError) throw err;
       throw new PiPaymentError("unknown_error", { messageOverride: NOT_RESENT_MESSAGE });
@@ -673,40 +679,49 @@ export default class PiNetwork {
       // platform's decision lifts it (as after any lost answer).
       throw new PiPaymentError("envelope_expired", { data });
     }
-    // On chain. What the platform links to the payment: as read before (it closed it), or read again now (it may
-    // have changed during the lookup). Unreadable: the guard is kept (the safe side).
+    // On chain. What the platform says about the payment: as read before (it closed it), or read again now (it may
+    // have changed during the lookup). An answer that can't be read decides nothing: the guard is kept.
     let view: PaymentState | undefined;
-    let linked: string | null = null;
     try {
       const now = closedRefusal !== undefined ? payment : await withDeadline(this.getPayment(paymentId), config.PI_BACKEND_HORIZON_TIMEOUT_MS);
       const state = readPaymentState(now);
-      if ("problem" in state) {
-        const txidOf = (now as { transaction?: { txid?: unknown } | null }).transaction?.txid;
-        linked = typeof txidOf === "string" && txidOf !== "" ? txidOf : null;
-      } else {
-        view = state;
-        linked = state.txid;
-      }
+      if (!("problem" in state)) view = state;
     } catch {
       // keep the guard
     }
-    const same = linked !== null && linked.toLowerCase() === txid.toLowerCase();
-    if (view?.cancelled || (linked !== null && !same)) {
-      dropOwnGuard();
-      throw new PiPaymentError("landed_unlinked", { data: { ...data, ...(linked !== null && !same ? { linkedTxid: linked } : {}) } });
-    }
-    // Completed with this transaction: done, nothing left to guard.
-    if (view?.completed && same) {
-      dropOwnGuard();
-      return txid;
-    }
-    // The platform closed the payment but its answer can't be read: say so, nothing to complete yet.
-    if (closedRefusal !== undefined) {
-      throw new PiPaymentError("unknown_error", {
+    const cantRead = () =>
+      new PiPaymentError("unknown_error", {
         messageOverride:
           "This envelope's transaction landed on chain, but the platform's answer about the payment can't be read. Check the payment with getPayment before completing or paying it.",
         data,
       });
+    if (view === undefined) {
+      // The platform closed the payment, but how can't be read: nothing to complete yet.
+      if (closedRefusal !== undefined) throw cantRead();
+    } else {
+      const linked = view.txid;
+      const same = linked !== null && linked.toLowerCase() === txid.toLowerCase();
+      // Cancelled, or linked to another transaction: this one paid outside the payment.
+      if (view.cancelled || (linked !== null && !same)) {
+        dropOwnGuard();
+        throw new PiPaymentError("landed_unlinked", {
+          ...(same
+            ? {
+                messageOverride:
+                  "The platform cancelled the payment, although this envelope's transaction (txid), which it links to the payment, landed on chain: it paid. Don't pay the payment again, reconcile this transaction.",
+              }
+            : {}),
+          data: { ...data, ...(linked !== null ? { linkedTxid: linked } : {}) },
+        });
+      }
+      // Completed with this transaction: done, nothing left to guard.
+      if (view.completed && same) {
+        dropOwnGuard();
+        return txid;
+      }
+      // Completed without a transaction: an answer that can't be trusted.
+      if (view.completed && closedRefusal !== undefined) throw cantRead();
+      // Otherwise linked to this transaction (not completed yet), or to none: complete the payment with it.
     }
     if (held !== undefined && held.txid !== txid) {
       throw new PiPaymentError("payment_already_has_linked_txid", {
@@ -1306,8 +1321,10 @@ export default class PiNetwork {
         this.cancelDecided(paymentId, code === "already_completed" || code === "cancelled_payment", askedAt);
       }
       // Not marked if another cancel for the payment got a decision since this one was sent.
-      else if (asked && (this.cancelDecisions.get(paymentId) ?? 0) === decisionsAtAsk && !(err instanceof PiPaymentError && err.code !== "unknown_error")) {
+      let marked = false;
+      if (!decided && asked && (this.cancelDecisions.get(paymentId) ?? 0) === decisionsAtAsk && !(err instanceof PiPaymentError && err.code !== "unknown_error")) {
         this.cancelsUnsettled.set(paymentId, { tick: ++this.cancelClock, atMono: performance.now() });
+        marked = true;
       }
       if (err instanceof PiPaymentError) throw err;
       if (isAxiosError<PiPaymentApiCancelError>(err) && typeof err.response?.data?.error === "string") {
@@ -1319,7 +1336,11 @@ export default class PiNetwork {
                 undefined,
                 asked
                   ? (err.response.status ?? 0) >= 400 && (err.response.status ?? 0) < 500
-                    ? `The platform answered ${err.response.data.error.slice(0, 100)} (HTTP ${err.response.status}), which isn't its decision on the cancel: this request most likely didn't cancel the payment, but this instance can't be sure, so it refuses to pay the payment until a cancelPayment gets the platform's decision (or 24 h pass).`
+                    ? `The platform answered ${err.response.data.error.slice(0, 100)} (HTTP ${err.response.status}), which isn't its decision on the cancel: this request most likely didn't cancel the payment.${
+                        marked
+                          ? " This instance can't be sure, so it refuses to pay the payment until a cancelPayment gets the platform's decision (or 24 h pass)."
+                          : " Check the payment with getPayment."
+                      }`
                     : CANCEL_UNDECIDED_MESSAGE
                   : undefined
               ),

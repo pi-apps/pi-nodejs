@@ -314,8 +314,9 @@ try {
   // unknown_error with the txid: Horizon can't tell yet (just after maxTime, or behind). Call resubmitPayment later,
   //   unless the message says this Horizon no longer keeps history back to the window: then asking it again won't
   //   help, so look the txid up on a Horizon with full history.
-  // payment_already_has_linked_txid: the platform closed the payment with another transaction, and this one landed
-  //   too (both paid). Don't complete with it.
+  // payment_already_has_linked_txid: the platform links a transaction (err.txid) to the payment and this envelope
+  //   wasn't found on chain: complete with err.txid if it is this one, else settle that one. With a message saying
+  //   both may have paid: this instance holds another transaction (err.txid) and this envelope landed too.
   // Horizon's result code (e.g. tx_bad_seq): this copy wasn't included, but an earlier one may have been. Look it up.
 }
 ```

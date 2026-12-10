@@ -2091,6 +2091,64 @@ describe("A2U envelopeXdr on errors and resubmitPayment", () => {
     assert.equal(posted().length, 0);
   });
 
+  it("past the window, a landed envelope the platform links to the payment resolves; cancelled while linked to it is landed_unlinked; an unreadable answer keeps the guard", async (t) => {
+    const err = await lostSubmit(new PiNetwork(API_KEY, appWallet.secret()));
+    requests = [];
+    success();
+    warpClocks(t, pastWindow());
+    let reread: unknown;
+    override = (req) =>
+      req.path === `/transactions/${err.txid}`
+        ? ((platformPayment = (reread as typeof platformPayment) ?? platformPayment), { status: 200, body: landedRecord(err) })
+        : undefined;
+    // Linked to this transaction before the call (not completed yet): resolves, complete with it.
+    platformPayment = closedWith(err.txid as string, "linked");
+    assert.equal(await new PiNetwork(API_KEY, appWallet.secret()).resubmitPayment(PAYMENT_ID, err.envelopeXdr as string), err.txid);
+    // Cancelled while linked to this transaction: it paid, the platform's link is named.
+    platformPayment = closedWith(err.txid as string, "cancelled");
+    await assert.rejects(new PiNetwork(API_KEY, appWallet.secret()).resubmitPayment(PAYMENT_ID, err.envelopeXdr as string), (e: unknown) => {
+      assert.ok(e instanceof PiPaymentError);
+      assert.equal(e.code, "landed_unlinked");
+      assert.equal(e.linkedTxid, err.txid);
+      assert.match(e.message, /cancelled the payment, although this envelope's transaction .* which it links to the payment, landed/);
+      return true;
+    });
+    // An answer that can't be read, even one naming another transaction, decides nothing: the guard is kept.
+    platformPayment = payment();
+    reread = { ...closedWith("f".repeat(64), "linked"), status: { ...payment().status, developer_completed: "yes" } };
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+    assert.equal(await pi.resubmitPayment(PAYMENT_ID, err.envelopeXdr as string), err.txid);
+    reread = undefined;
+    platformPayment = payment();
+    await assert.rejects(pi.cancelPayment(PAYMENT_ID), (e: unknown) => e instanceof PiPaymentError && e.code === "payment_tx_present");
+    assert.equal(posted().length, 0);
+  });
+
+  it("refuses a resubmission for a closed payment with the platform's refusal, even when this instance holds another transaction", async () => {
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+    const err = await lostSubmit(pi);
+    // An envelope for the payment other than the one held: built by another instance on a later sequence number.
+    override = (req) =>
+      req.method === "GET" && req.path === `/accounts/${appWallet.publicKey()}`
+        ? (() => {
+            const replace = override;
+            override = null;
+            try {
+              const reply = route(req);
+              return { ...reply, body: { ...(reply.body as object), sequence: String(BigInt(SEQUENCE) + 5n) } };
+            } finally {
+              override = replace;
+            }
+          })()
+        : undefined;
+    const other = await lostSubmit(new PiNetwork(API_KEY, appWallet.secret()));
+    override = null;
+    assert.notEqual(other.txid, err.txid);
+    success();
+    platformPayment = closedWith(null, "cancelled");
+    await assert.rejects(pi.resubmitPayment(PAYMENT_ID, other.envelopeXdr as string), (e: unknown) => e instanceof PiPaymentError && e.code === "cancelled_payment");
+  });
+
   it("past the window, a payment closed before the call keeps the platform's refusal when the envelope didn't land", async (t) => {
     const err = await lostSubmit(new PiNetwork(API_KEY, appWallet.secret()));
     requests = [];
@@ -2951,7 +3009,7 @@ describe("A2U platform answers: naming what is wrong, and completions without tr
     override = (req) => (req.path.endsWith("/complete") ? { status: 500, body: { error: "unknown_error" } } : undefined);
     await assert.rejects(pi.completePayment(PAYMENT_ID, txid), (err: unknown) => err instanceof PiPaymentError && err.status === 500 && /may have been completed.*getPayment/.test(err.message) && !/refused/.test(err.message));
     override = (req) => (req.path.endsWith("/cancel") ? { status: 502, body: { error: "unknown_error", error_message: "bad gateway" } } : undefined);
-    await assert.rejects(pi.cancelPayment(PAYMENT_ID), (err: unknown) => err instanceof PiPaymentError && /may have been cancelled.*getPayment/.test(err.message) && !/refused/.test(err.message));
+    await assert.rejects(pi.cancelPayment(PAYMENT_ID), (err: unknown) => err instanceof PiPaymentError && err.status === 502 && /may have been cancelled.*getPayment.*\(Pi Platform: bad gateway\)$/.test(err.message) && !/refused/.test(err.message));
     // A 4xx that isn't the platform's decision about the cancel (a rate limit) leaves it undecided, and says so; the
     // payment is then held back with a message saying why.
     override = (req) => (req.path.endsWith("/cancel") ? { status: 429, body: { error: "rate_limited" } } : undefined);
