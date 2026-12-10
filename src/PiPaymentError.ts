@@ -134,7 +134,8 @@ export interface PiPaymentErrorAdditionalData {
     verificationError?: string;
     // landed_unlinked: the transaction the platform links to the payment, if any.
     linkedTxid?: string;
-    // An error the Pi Platform answered: its HTTP status (a 4xx is its decision; a 5xx may have been applied).
+    // An error the Pi Platform answered: its HTTP status. A 5xx, a gateway's 408/499, and for a cancel a 4xx that
+    // isn't one of its refusals (401, 429) aren't decisions: the request may have been applied (the message says).
     status?: number;
   };
   messageOverride?: string;

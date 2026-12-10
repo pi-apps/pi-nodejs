@@ -2179,7 +2179,7 @@ describe("A2U envelopeXdr on errors and resubmitPayment", () => {
     );
   });
 
-  it("past the window, a completion the platform hasn't verified keeps the guard", async (t) => {
+  it("past the window, a completion the platform hasn't verified keeps the guard (for the retention period)", async (t) => {
     const err = await lostSubmit(new PiNetwork(API_KEY, appWallet.secret()));
     success();
     warpClocks(t, pastWindow());
@@ -2190,16 +2190,22 @@ describe("A2U envelopeXdr on errors and resubmitPayment", () => {
         : undefined;
     const pi = new PiNetwork(API_KEY, appWallet.secret());
     assert.equal(await pi.resubmitPayment(PAYMENT_ID, err.envelopeXdr as string), err.txid);
-    override = (req) => (req.path.endsWith("/cancel") ? { status: 400, body: { error: "already_completed" } } : undefined);
+    // Kept as an unconfirmed guard (pruned after the retention period): a cancel looks it up and finds it landed.
+    override = (req) =>
+      req.path.endsWith("/cancel")
+        ? { status: 400, body: { error: "already_completed" } }
+        : req.path === `/transactions/${err.txid}`
+          ? { status: 200, body: landedRecord(err) }
+          : undefined;
     requests = [];
     await assert.rejects(pi.cancelPayment(PAYMENT_ID), (e: unknown) => e instanceof PiPaymentError && e.code === "payment_tx_present");
     assert.equal(requests.filter((r) => r.path.endsWith("/cancel")).length, 0, "guarded: the platform isn't asked");
+    const entry = (pi as unknown as { sentTransactions: Map<string, { confirmed: boolean }> }).sentTransactions.get(PAYMENT_ID);
+    assert.ok(entry !== undefined);
   });
 
-  it("refuses a resubmission for a closed payment with the platform's refusal, even when this instance holds another transaction", async () => {
-    const pi = new PiNetwork(API_KEY, appWallet.secret());
-    const err = await lostSubmit(pi);
-    // An envelope for the payment other than the one held: built by another instance on a later sequence number.
+  // Another instance's lost submit on a later sequence number: an envelope for the payment other than the first.
+  const laterLostSubmit = async () => {
     override = (req) =>
       req.method === "GET" && req.path === `/accounts/${appWallet.publicKey()}`
         ? (() => {
@@ -2213,8 +2219,91 @@ describe("A2U envelopeXdr on errors and resubmitPayment", () => {
             }
           })()
         : undefined;
-    const other = await lostSubmit(new PiNetwork(API_KEY, appWallet.secret()));
+    try {
+      return await lostSubmit(new PiNetwork(API_KEY, appWallet.secret()));
+    } finally {
+      override = null;
+    }
+  };
+
+  it("past the window, an older envelope that landed while this instance holds another transaction says both may have paid", async (t) => {
+    const older = await lostSubmit(new PiNetwork(API_KEY, appWallet.secret()));
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+    override = (req) =>
+      req.method === "GET" && req.path === `/accounts/${appWallet.publicKey()}`
+        ? (() => {
+            const replace = override;
+            override = null;
+            try {
+              const reply = route(req);
+              return { ...reply, body: { ...(reply.body as object), sequence: String(BigInt(SEQUENCE) + 5n) } };
+            } finally {
+              override = replace;
+            }
+          })()
+        : undefined;
+    const held = await lostSubmit(pi);
+    assert.notEqual(held.txid, older.txid);
+    requests = [];
+    success();
+    warpClocks(t, pastWindow());
+    override = (req) => (req.path === `/transactions/${older.txid}` ? { status: 200, body: landedRecord(older) } : undefined);
+    await assert.rejects(pi.resubmitPayment(PAYMENT_ID, older.envelopeXdr as string), (e: unknown) => {
+      assert.ok(e instanceof PiPaymentError);
+      assert.equal(e.code, "payment_already_has_linked_txid");
+      assert.equal(e.txid, held.txid);
+      assert.ok(e.message.includes(older.txid as string) && /both may have paid/.test(e.message));
+      return true;
+    });
+    // Not landed: the held transaction is named (settle that one).
     override = null;
+    await assert.rejects(pi.resubmitPayment(PAYMENT_ID, older.envelopeXdr as string), (e: unknown) => e instanceof PiPaymentError && e.code === "payment_already_has_linked_txid" && e.txid === held.txid && e.message === "This payment already has a linked txid.");
+    assert.equal(posted().length, 0);
+  });
+
+  it("past the window, an envelope the platform links but Horizon doesn't have says not to complete with it; untrusted answers decide nothing", async (t) => {
+    const err = await lostSubmit(new PiNetwork(API_KEY, appWallet.secret()));
+    requests = [];
+    success();
+    warpClocks(t, pastWindow());
+    platformPayment = closedWith(err.txid as string, "linked");
+    await assert.rejects(
+      new PiNetwork(API_KEY, appWallet.secret()).resubmitPayment(PAYMENT_ID, err.envelopeXdr as string),
+      (e: unknown) => e instanceof PiPaymentError && e.code === "envelope_expired" && /links this transaction to the payment: don't complete the payment with it unless you find it on chain/.test(e.message)
+    );
+    // A linked answer that can't be trusted (a status flag missing): its refusal, without checking the envelope or asking Horizon.
+    const { cancelled: _omit, ...partial } = payment().status;
+    void _omit;
+    platformPayment = { ...closedWith("f".repeat(64), "linked"), status: partial as PaymentDTO["status"] };
+    requests = [];
+    await assert.rejects(
+      new PiNetwork(API_KEY, appWallet.secret()).resubmitPayment(PAYMENT_ID, err.envelopeXdr as string),
+      (e: unknown) => e instanceof PiPaymentError && e.code === "payment_already_has_linked_txid" && e.txid === "f".repeat(64)
+    );
+    assert.equal(requests.filter((r) => r.path.startsWith("/transactions/")).length, 0);
+    // After a landed envelope, an answer without its transaction field can't say the payment is open.
+    platformPayment = payment();
+    override = (req) =>
+      req.path === `/transactions/${err.txid}`
+        ? ((platformPayment = (() => {
+            const { transaction: _t, ...rest } = payment();
+            void _t;
+            return rest as PaymentDTO;
+          })()),
+          { status: 200, body: landedRecord(err) })
+        : undefined;
+    await assert.rejects(
+      new PiNetwork(API_KEY, appWallet.secret()).resubmitPayment(PAYMENT_ID, err.envelopeXdr as string),
+      (e: unknown) => e instanceof PiPaymentError && e.code === "unknown_error" && /can't be read/.test(e.message)
+    );
+    assert.equal(posted().length, 0);
+  });
+
+  it("refuses a resubmission for a closed payment with the platform's refusal, even when this instance holds another transaction", async () => {
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+    const err = await lostSubmit(pi);
+    // An envelope for the payment other than the one held: built by another instance on a later sequence number.
+    const other = await laterLostSubmit();
     assert.notEqual(other.txid, err.txid);
     success();
     platformPayment = closedWith(null, "cancelled");
@@ -3106,6 +3195,9 @@ describe("A2U platform answers: naming what is wrong, and completions without tr
       pi.createPayment({ amount: 1, memo: "m", metadata: {}, uid: "u" }),
       (err: unknown) => err instanceof PiPaymentError && err.code === "internal_error" && /may exist.*getIncompleteServerPayments/.test(err.message)
     );
+    // A gateway's 408 may come after the request was forwarded: not a refusal.
+    override = (req) => (req.path.endsWith("/complete") ? { status: 408, body: { error: "timeout" } } : undefined);
+    await assert.rejects(pi.completePayment(PAYMENT_ID, txid), (err: unknown) => err instanceof PiPaymentError && err.status === 408 && /may have been completed/.test(err.message) && !/refused/.test(err.message));
     // A code the SDK has its own text for keeps it.
     override = (req) => (req.path.endsWith("/complete") ? { status: 400, body: { error: "payment_already_has_linked_txid" } } : undefined);
     await assert.rejects(pi.completePayment(PAYMENT_ID, txid), (err: unknown) => err instanceof PiPaymentError && err.message === "This payment already has a linked txid.");

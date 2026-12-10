@@ -270,7 +270,7 @@ const platformMessage = (
 ): string => {
   const code = data.error.slice(0, 100);
   const own = typeof data.error_message === "string" && data.error_message !== "" ? data.error_message : undefined;
-  if (status === undefined || status < 400 || status >= 500) {
+  if (status === undefined || status < 400 || status >= 500 || FORWARDED_TIMEOUT_STATUSES.has(status)) {
     if (undecided !== undefined) return own !== undefined ? `${undecided} (Pi Platform: ${own.slice(0, 200)})` : undecided;
     return own ?? `The Pi Platform answered ${code} with HTTP ${status ?? "(no status)"}.`;
   }
@@ -532,7 +532,11 @@ export default class PiNetwork {
     // the caller needs, whatever else is wrong with the answer.
     const linkedTxid = payment.transaction?.txid;
     if (typeof linkedTxid === "string" && linkedTxid !== "") {
-      return { error: new PiPaymentError("payment_already_has_linked_txid", { data: { paymentId, txid: linkedTxid } }), kind: "closed" };
+      const untrusted = paymentAnswerProblem(payment, paymentId) !== undefined;
+      return {
+        error: new PiPaymentError("payment_already_has_linked_txid", { data: { paymentId, txid: linkedTxid } }),
+        kind: untrusted ? "untrusted" : "closed",
+      };
     }
     const problem = paymentAnswerProblem(payment, paymentId);
     if (problem !== undefined) return { error: new PiPaymentError("unknown_error", { messageOverride: answerProblem(problem) }), kind: "untrusted" };
@@ -606,8 +610,9 @@ export default class PiNetwork {
       if (Number.isFinite(maxTimeMs) && maxTimeMs > 0 && Date.now() >= maxTimeMs) expired = { txid, maxTimeMs };
       if (refusal !== undefined) {
         if (expired === undefined) throw refusal;
-      } else {
+      } else if (expired === undefined) {
         // This instance sent another transaction for the payment: it may still land, so this one must not be sent.
+        // (An expired one isn't sent: it is looked up, and settleExpired says if both may have paid.)
         const earlier = this.sentTransactions.get(paymentId);
         if (earlier !== undefined && earlier.txid !== txid) {
           throw new PiPaymentError("payment_already_has_linked_txid", { data: this.sentData(paymentId, earlier) });
@@ -684,17 +689,34 @@ export default class PiNetwork {
       if (this.sentTransactions.get(paymentId)?.txid === txid) this.sentTransactions.delete(paymentId);
     };
     if (!onChain) {
+      // Not landed. What else holds the payment comes first: the platform's refusal, then another transaction this
+      // instance holds (settle that one).
+      const heldOther = () => {
+        if (held !== undefined && held.txid !== txid) {
+          throw new PiPaymentError("payment_already_has_linked_txid", { data: this.sentData(paymentId, held) });
+        }
+      };
       if (failed) {
         // It made no payment, for sure (its sequence number is used up).
         if (held !== undefined && held.txid === txid && !held.confirmed) dropOwnGuard();
         const linksThis = refusal?.code === "payment_already_has_linked_txid" && refusal.txid?.toLowerCase() === txid.toLowerCase();
         if (refusal !== undefined && !linksThis) throw refusal;
+        heldOther();
         throw new PiPaymentError("envelope_expired", { messageOverride: EXPIRED_FAILED_MESSAGE, data });
       }
       // Not found: this envelope paid nothing the platform doesn't know of, so its refusal stands. Without one,
       // a guard this instance holds stays: only the platform's decision lifts it (as after any lost answer).
-      if (refusal !== undefined) throw refusal;
-      throw new PiPaymentError("envelope_expired", { data });
+      const linksThisOne = refusal?.code === "payment_already_has_linked_txid" && refusal.txid?.toLowerCase() === txid.toLowerCase();
+      if (refusal !== undefined && !linksThisOne) throw refusal;
+      heldOther();
+      throw new PiPaymentError("envelope_expired", {
+        ...(linksThisOne
+          ? {
+              messageOverride: `${defaultMessage("envelope_expired")} The platform links this transaction to the payment: don't complete the payment with it unless you find it on chain.`,
+            }
+          : {}),
+        data,
+      });
     }
     // Landed. Another transaction this instance holds for the payment may have paid too.
     if (held !== undefined && held.txid !== txid) {
@@ -703,7 +725,9 @@ export default class PiNetwork {
         data: this.sentData(paymentId, held),
       });
     }
-    const guard = () =>
+    // confirmed: completePayment lifts it (the payment is to be completed with this transaction). Otherwise it is
+    // kept for the retention period (24 h), as an unconfirmed one: nothing on the platform would lift it.
+    const guard = (confirmed: boolean) =>
       this.sentTransactions.set(paymentId, {
         txid,
         transaction,
@@ -711,13 +735,14 @@ export default class PiNetwork {
         validUntilMono: performance.now(),
         maxTimeMs,
         network: payment.network,
-        confirmed: true,
+        confirmed,
       });
     // What the platform says about the payment now (it may have changed during the lookup).
     let view: PaymentState | undefined;
     try {
-      const state = readPaymentState(await withDeadline(this.getPayment(paymentId), config.PI_BACKEND_HORIZON_TIMEOUT_MS));
-      if (!("problem" in state)) view = state;
+      const now = await withDeadline(this.getPayment(paymentId), config.PI_BACKEND_HORIZON_TIMEOUT_MS);
+      const state = readPaymentState(now);
+      if (!("problem" in state) && paymentAnswerProblem(now, paymentId) === undefined) view = state;
     } catch {
       // can't be read
     }
@@ -728,7 +753,7 @@ export default class PiNetwork {
         data,
       });
     if (view === undefined) {
-      guard();
+      guard(false);
       throw cantRead();
     }
     const linked = view.txid;
@@ -748,21 +773,22 @@ export default class PiNetwork {
     }
     // Linked to another transaction: this one paid outside the payment, which stays guarded.
     if (linked !== null && !same) {
-      guard();
+      guard(false);
       throw new PiPaymentError("landed_unlinked", { data: { ...data, linkedTxid: linked } });
     }
     if (view.completed) {
       if (!same) {
-        guard();
+        guard(false);
         throw cantRead();
       }
-      // Completed with it: done. The guard is lifted only as completePayment lifts it (verified with this txid).
+      // Completed with it: done. Verified as completePayment requires, nothing is left to guard; otherwise the guard
+      // is kept for the retention period.
       if (view.verified && view.txVerified === true) dropOwnGuard();
-      else guard();
+      else guard(false);
       return txid;
     }
     // Linked to it (not completed yet), or to nothing: complete the payment with it.
-    guard();
+    guard(true);
     return txid;
   };
 
@@ -1339,7 +1365,8 @@ export default class PiNetwork {
         typeof err.response?.data?.error === "string" &&
         CANCEL_DECISION_CODES.has(err.response.data.error) &&
         (err.response.status ?? 0) >= 400 &&
-        (err.response.status ?? 0) < 500;
+        (err.response.status ?? 0) < 500 &&
+        !FORWARDED_TIMEOUT_STATUSES.has(err.response.status ?? 0);
       if (decided) {
         const code = (err.response?.data as { error?: string }).error;
         this.cancelDecided(paymentId, code === "already_completed" || code === "cancelled_payment", askedAt);
