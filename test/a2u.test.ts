@@ -2611,6 +2611,23 @@ describe("A2U envelopeXdr on errors and resubmitPayment", () => {
     assert.deepEqual(map.get(PAYMENT_ID)?.others?.map((e) => e.txid), [otherTxid]);
   });
 
+  it("past the window, an envelope recorded as landed below another held transaction isn't looked up again (a lagging replica can't call it not landed)", async (t) => {
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+    const err = await lostSubmit(pi);
+    type Entry = { txid: string; confirmed: boolean; others?: Entry[] };
+    const map = (pi as unknown as { sentTransactions: Map<string, Entry> }).sentTransactions;
+    const own = map.get(PAYMENT_ID) as Entry;
+    const topTxid = "f".repeat(64);
+    map.set(PAYMENT_ID, { ...own, txid: topTxid, confirmed: true, others: [{ ...own, confirmed: true, others: undefined }] });
+    success();
+    warpClocks(t, pastWindow());
+    platformPayment = closedWith(null, "cancelled");
+    requests = [];
+    override = (req) => (req.path === `/transactions/${err.txid}` ? { status: 404, body: { type: "not_found", title: "Resource Missing", status: 404 } } : undefined);
+    await assert.rejects(pi.resubmitPayment(PAYMENT_ID, err.envelopeXdr as string), (e: unknown) => e instanceof PiPaymentError && e.code === "payment_already_has_linked_txid" && e.txid === topTxid && /both may have paid/.test(e.message));
+    assert.equal(requests.filter((r) => r.path === `/transactions/${err.txid}`).length, 0);
+  });
+
   it("pruning drops an unconfirmed transaction kept below a confirmed one once its window and the retention period are over", async (t) => {
     const pi = new PiNetwork(API_KEY, appWallet.secret());
     await lostSubmit(pi);

@@ -767,7 +767,10 @@ export default class PiNetwork {
     const initial = "problem" in read ? undefined : read;
     const linksThis = initial?.txid != null && initial.txid.toLowerCase() === txid.toLowerCase();
     const completedWithIt = initial !== undefined && initial.completed && initial.verified && initial.txVerified === true && linksThis;
-    let onChain = (known !== undefined && known.txid === txid && known.confirmed) || completedWithIt;
+    // Known to have landed: confirmed on top, or among the others this instance holds.
+    const knownLanded =
+      known !== undefined && [known, ...(known.others ?? [])].some((e) => e.confirmed && e.txid.toLowerCase() === txid.toLowerCase());
+    let onChain = knownLanded || completedWithIt;
     let failed = false;
     if (!onChain) {
       // A ledger that closes a little late can still include it.
