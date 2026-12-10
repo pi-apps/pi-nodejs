@@ -2678,6 +2678,35 @@ describe("A2U envelopeXdr on errors and resubmitPayment", () => {
     assert.throws(() => aloneOrRefused(PAYMENT_ID, topTxid), (e: unknown) => e instanceof PiPaymentError && e.txid === landedTxid);
   });
 
+  it("a resubmission with no envelope doesn't share a running submitPayment's outcome", async () => {
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+    const ok = submitReply;
+    submitReply = (body) => ({ ...ok(body), delayMs: 150 });
+    const submitting = pi.submitPayment(PAYMENT_ID);
+    const resubmitting = pi.resubmitPayment(PAYMENT_ID, undefined as unknown as string);
+    await submitting;
+    await assert.rejects(resubmitting, (e: unknown) => e instanceof PiPaymentError);
+  });
+
+  it("past the window, a not-landed envelope names only a transaction still held after the platform read", async (t) => {
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+    const err = await lostSubmit(pi);
+    type Entry = { txid: string; confirmed: boolean; others?: Entry[] };
+    const map = (pi as unknown as { sentTransactions: Map<string, Entry> }).sentTransactions;
+    const own = map.get(PAYMENT_ID) as Entry;
+    map.set(PAYMENT_ID, { ...own, txid: "f".repeat(64) }); // another unconfirmed one
+    success();
+    warpClocks(t, pastWindow());
+    let reads = 0;
+    override = (req) =>
+      req.path === `/transactions/${err.txid}`
+        ? { status: 404, body: { type: "not_found", title: "Resource Missing", status: 404 } }
+        : req.method === "GET" && req.path === `/v2/payments/${PAYMENT_ID}` && ++reads > 1
+          ? (map.delete(PAYMENT_ID), undefined) // lifted by another call during the re-read
+          : undefined;
+    await assert.rejects(pi.resubmitPayment(PAYMENT_ID, err.envelopeXdr as string), (e: unknown) => e instanceof PiPaymentError && e.code === "envelope_expired");
+  });
+
   it("pruning drops an unconfirmed transaction kept below a confirmed one once its window and the retention period are over", async (t) => {
     const pi = new PiNetwork(API_KEY, appWallet.secret());
     await lostSubmit(pi);

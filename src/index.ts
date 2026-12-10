@@ -540,7 +540,7 @@ export default class PiNetwork {
   public resubmitPayment = async (paymentId: string, envelopeXdr: string): Promise<string> => {
     for (
       let running = typeof paymentId === "string" ? this.submissionsInFlight.get(paymentId) : undefined;
-      running !== undefined && this.resubmittingEnvelope.get(paymentId) !== envelopeXdr;
+      running !== undefined && (typeof envelopeXdr !== "string" || this.resubmittingEnvelope.get(paymentId) !== envelopeXdr);
       running = this.submissionsInFlight.get(paymentId)
     ) {
       await running.catch(() => undefined);
@@ -848,7 +848,8 @@ export default class PiNetwork {
           });
         }
         // Another transaction this instance holds may have paid too: said, not hidden behind a success.
-        if (held !== undefined && held.txid !== txid) throw bothMayHavePaid(held);
+        const heldNow = this.sentTransactions.get(paymentId);
+        if (heldNow !== undefined && heldNow.txid !== txid) throw bothMayHavePaid(heldNow);
         dropOwnGuard();
         return txid;
       }
@@ -860,8 +861,10 @@ export default class PiNetwork {
       if (this.cancelsUnsettled.has(paymentId)) {
         throw new PiPaymentError("unknown_error", { messageOverride: CANCEL_UNSETTLED_BLOCKS_MESSAGE, data: { paymentId } });
       }
-      if (held !== undefined && held.txid !== txid) {
-        throw new PiPaymentError("payment_already_has_linked_txid", { data: this.sentData(paymentId, held) });
+      // Read again: the platform read above may have let another call lift it meanwhile.
+      const heldNow = this.sentTransactions.get(paymentId);
+      if (heldNow !== undefined && heldNow.txid !== txid) {
+        throw new PiPaymentError("payment_already_has_linked_txid", { data: this.sentData(paymentId, heldNow) });
       }
       if (failed) throw new PiPaymentError("envelope_expired", { messageOverride: EXPIRED_FAILED_MESSAGE, data });
       // Not found: a guard this instance holds stays (a lagging replica can miss a landed transaction).
