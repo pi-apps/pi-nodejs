@@ -1914,8 +1914,9 @@ describe("A2U envelopeXdr on errors and resubmitPayment", () => {
     assert.equal(posted().length, 0);
   });
 
-  it("past the window, says envelope_expired only when Horizon has no successful record; the instance that sent it may then pay", async (t) => {
-    // The instance that sent it holds an unconfirmed guard for it: envelope_expired drops that guard.
+  it("past the window, says envelope_expired only when Horizon has no successful record; the instance that sent it keeps its guard", async (t) => {
+    // The instance that sent it holds an unconfirmed guard for it: a lagging replica can miss a landed transaction,
+    // so envelope_expired doesn't lift it.
     const pi = new PiNetwork(API_KEY, appWallet.secret());
     const err = await lostSubmit(pi);
     requests = [];
@@ -1924,15 +1925,17 @@ describe("A2U envelopeXdr on errors and resubmitPayment", () => {
     await assert.rejects(pi.resubmitPayment(PAYMENT_ID, err.envelopeXdr as string), (e: unknown) => {
       assert.ok(e instanceof PiPaymentError);
       assert.equal(e.code, "envelope_expired");
-      assert.match(e.message, /This transaction made no payment and can no longer be included/);
+      assert.match(e.message, /can no longer be included\. A lagging Horizon replica can miss a transaction: look the txid up yourself/);
       assert.equal(e.txid, err.txid);
       assert.equal(e.maxTime, err.maxTime);
       return true;
     });
     assert.equal(requests.filter((r) => r.path === `/transactions/${err.txid}`).length, 2, "looked up again after the ledger check");
     assert.equal(posted().length, 0);
-    // Nothing was paid: the same instance may pay the payment.
-    assert.match(await pi.submitPayment(PAYMENT_ID), /^[0-9a-f]{64}$/);
+    // The same instance still refuses to pay it; another (the caller looked the txid up) may.
+    await assert.rejects(pi.submitPayment(PAYMENT_ID), (e: unknown) => e instanceof PiPaymentError && e.txid === err.txid);
+    assert.equal(posted().length, 0);
+    assert.match(await new PiNetwork(API_KEY, appWallet.secret()).submitPayment(PAYMENT_ID), /^[0-9a-f]{64}$/);
     assert.equal(posted().length, 1);
   });
 
@@ -2020,7 +2023,7 @@ describe("A2U envelopeXdr on errors and resubmitPayment", () => {
     assert.equal(posted().length, 0);
   });
 
-  it("past the window, drops its own guard for a payment closed meanwhile, and reports one closed with another transaction", async (t) => {
+  it("past the window, reports a payment cancelled meanwhile as paid anyway, and one completed with another transaction with both txids", async (t) => {
     const pi = new PiNetwork(API_KEY, appWallet.secret());
     const err = await lostSubmit(pi); // this instance holds an unconfirmed guard for err.txid
     requests = [];
@@ -2042,7 +2045,8 @@ describe("A2U envelopeXdr on errors and resubmitPayment", () => {
         : { ...payment().status, developer_completed: true, transaction_verified: true },
       transaction: { txid, verified: true, _link: "" },
     });
-    // Cancelled by another process: no guard is kept, the platform answers the next cancel.
+    // Cancelled by another process: the error says this transaction paid anyway; no guard is kept, so the platform
+    // answers the next cancel.
     let closing = closedWith(err.txid as string, true);
     override = (req) =>
       req.path === `/transactions/${err.txid}`
@@ -2050,7 +2054,13 @@ describe("A2U envelopeXdr on errors and resubmitPayment", () => {
         : req.path.endsWith("/cancel")
           ? { status: 400, body: { error: "cancelled_payment" } }
           : undefined;
-    assert.equal(await pi.resubmitPayment(PAYMENT_ID, err.envelopeXdr as string), err.txid);
+    await assert.rejects(pi.resubmitPayment(PAYMENT_ID, err.envelopeXdr as string), (e: unknown) => {
+      assert.ok(e instanceof PiPaymentError);
+      assert.equal(e.code, "cancelled_payment");
+      assert.equal(e.txid, err.txid);
+      assert.match(e.message, /cancelled the payment, but this envelope's transaction .* landed on chain: it paid/);
+      return true;
+    });
     requests = [];
     await assert.rejects(pi.cancelPayment(PAYMENT_ID), (e: unknown) => e instanceof PiPaymentError && e.code === "cancelled_payment");
     assert.equal(requests.filter((r) => r.path.endsWith("/cancel")).length, 1, "the platform is asked: no guard");
@@ -2062,8 +2072,8 @@ describe("A2U envelopeXdr on errors and resubmitPayment", () => {
     await assert.rejects(other.resubmitPayment(PAYMENT_ID, err.envelopeXdr as string), (e: unknown) => {
       assert.ok(e instanceof PiPaymentError);
       assert.equal(e.code, "payment_already_has_linked_txid");
-      assert.equal(e.txid, err.txid);
-      assert.ok(e.message.includes(otherTxid) && /both paid/.test(e.message));
+      assert.equal(e.txid, otherTxid, "the txid is the platform's linked transaction");
+      assert.ok(e.message.includes(err.txid as string) && /both paid/.test(e.message));
       return true;
     });
     assert.equal(posted().length, 0);

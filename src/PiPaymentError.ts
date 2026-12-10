@@ -47,7 +47,7 @@ const errorMessages: Record<PiPaymentSdkErrorCode, string> = {
   cancel_in_progress:
     "A cancelPayment for this payment is running on this instance: nothing was sent. Wait for its outcome (it can still find the payment paid) before submitting.",
   envelope_expired:
-    "This transaction made no payment and can no longer be included: its validity window (maxTime) has passed and Horizon has no successful record of it. Before paying again, make sure no other transaction for this payment (from another process or instance) may still land.",
+    "Horizon has no successful record of this transaction, and its validity window (maxTime) has passed, so it can no longer be included. A lagging Horizon replica can miss a transaction: look the txid up yourself before paying again, and make sure no other transaction for this payment (from another process or instance) may still land.",
   envelope_mismatch: "The envelope is not a transaction this app wallet signed for this payment.",
   invalid_sent_transaction:
     "The stored transaction must be { txid, maxTime } (a 64-character hex hash and Unix seconds) or { envelopeXdr }, as an earlier payment error gave them.",
