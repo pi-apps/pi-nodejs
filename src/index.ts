@@ -760,9 +760,14 @@ export default class PiNetwork {
       const paid = own !== undefined ? this.heldConfirmedOther(paymentId, own) : this.heldConfirmed(paymentId);
       const names = (e: unknown) => e instanceof PiPaymentError && typeof e.txid === "string" && paid !== undefined && e.txid.toLowerCase() === paid.txid.toLowerCase();
       if (paid !== undefined && !names(err)) {
-        const was = err instanceof PiPaymentError ? ` (Also: ${err.message})` : "";
+        // The envelope's own outcome is kept: its text (with the txid filled in) and the error itself (err.cause).
+        const was =
+          err instanceof PiPaymentError
+            ? ` (Also, for this envelope${own !== undefined ? ` (${own})` : ""}: ${own !== undefined ? err.message.split("(txid)").join(`(${own})`) : err.message})`
+            : "";
         const out = this.paidByHeld(paymentId, paid);
         out.message = `${out.message}${was}`;
+        if (err instanceof PiPaymentError) out.cause = err;
         throw out;
       }
       // Any other failure for an envelope known to have landed (a refused or untrusted read, a platform code) keeps
@@ -846,8 +851,8 @@ export default class PiNetwork {
   // ever sent. The outcomes:
   // - Horizon can't tell yet (within 10 s of maxTime, ledgers not past it, an answer that can't be trusted, pruned
   //   history): unknown_error with the txid (naming the platform's refusal, if any).
-  // - Not landed (a failed record, or not found): by the payment's status (read again after the lookup, else as
-  //   read when the call started): completed and verified with it, its txid (Horizon lags); else cancelled_payment, already_completed, or
+  // - Not landed (a failed record, or not found): by the payment's status, read again after the lookup (unreadable:
+  //   unknown_error, nothing decided): completed and verified with it, its txid (Horizon lags); else cancelled_payment, already_completed, or
   //   payment_already_has_linked_txid for another linked transaction; then an undecided cancel's refusal; then
   //   another transaction this instance holds; else envelope_expired (failed: it made no payment; linked to this
   //   very transaction: don't complete with it unless found); a failed record while the platform shows the payment
@@ -857,8 +862,7 @@ export default class PiNetwork {
   // - Completed and verified with it when the call started: its txid, without asking Horizon or the platform again
   //   (no guard; another transaction this instance holds: both may have paid).
   // - Landed: this instance records it for good (a confirmed guard) before reading the platform again; the
-  //   platform's view decides. Another transaction held by this instance: both may have paid (that one is kept for
-  //   good). Platform unreadable, or completed without a transaction: unknown_error, can't be read (the guard
+  //   platform's view decides. Another transaction held by this instance: both may have paid (that one is kept: for good if confirmed, until pruned if not). Platform unreadable, or completed without a transaction: unknown_error, can't be read (the guard
   //   stays). Cancelled, or linked (or completed) with another transaction: landed_unlinked (it paid outside the payment), and no guard is
   //   left. Otherwise (linked to it, or to nothing, or completed with it): its txid, to complete the payment with
   //   (completed and verified: no guard is left).
