@@ -2232,6 +2232,27 @@ describe("A2U envelopeXdr on errors and resubmitPayment", () => {
     }
   };
 
+  const laterSubmitOn = async (pi: PiNetwork) => {
+    override = (req) =>
+      req.method === "GET" && req.path === `/accounts/${appWallet.publicKey()}`
+        ? (() => {
+            const replace = override;
+            override = null;
+            try {
+              const reply = route(req);
+              return { ...reply, body: { ...(reply.body as object), sequence: String(BigInt(SEQUENCE) + 5n) } };
+            } finally {
+              override = replace;
+            }
+          })()
+        : undefined;
+    try {
+      return await pi.submitPayment(PAYMENT_ID);
+    } finally {
+      override = null;
+    }
+  };
+
   const laterLostSubmitOn = async (pi: PiNetwork) => {
     override = (req) =>
       req.method === "GET" && req.path === `/accounts/${appWallet.publicKey()}`
@@ -2748,6 +2769,49 @@ describe("A2U envelopeXdr on errors and resubmitPayment", () => {
     platformPayment = closedWith(null, "cancelled");
     await assert.rejects(pi.resubmitPayment(PAYMENT_ID, err.envelopeXdr as string), (e: unknown) => e instanceof PiPaymentError && e.code === "landed_unlinked" && e.message.includes(otherTxid));
     assert.equal(map.get(PAYMENT_ID)?.txid, otherTxid);
+  });
+
+  it("a transaction this instance holds that Horizon confirmed is said before the platform's refusal, in and past the window", async (t) => {
+    const older = await lostSubmit(new PiNetwork(API_KEY, appWallet.secret()));
+    success();
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+    const held = await laterSubmitOn(pi); // confirmed
+    platformPayment = closedWith(null, "cancelled");
+    const paid = (e: unknown) => e instanceof PiPaymentError && e.code === "payment_already_has_linked_txid" && e.txid === held && /Horizon confirmed on chain/.test(e.message);
+    await assert.rejects(pi.resubmitPayment(PAYMENT_ID, older.envelopeXdr as string), paid);
+    warpClocks(t, pastWindow());
+    override = (req) => (req.path === `/transactions/${older.txid}` ? { status: 404, body: { type: "not_found", title: "Resource Missing", status: 404 } } : undefined);
+    await assert.rejects(pi.resubmitPayment(PAYMENT_ID, older.envelopeXdr as string), paid);
+  });
+
+  it("past the window, a not-landed envelope whose payment can't be read again decides nothing (unknown_error)", async (t) => {
+    const err = await lostSubmit(new PiNetwork(API_KEY, appWallet.secret()));
+    success();
+    warpClocks(t, pastWindow());
+    let reads = 0;
+    override = (req) =>
+      req.path === `/transactions/${err.txid}`
+        ? { status: 404, body: { type: "not_found", title: "Resource Missing", status: 404 } }
+        : req.method === "GET" && req.path === `/v2/payments/${PAYMENT_ID}` && ++reads > 1
+          ? { status: 503, body: {} }
+          : undefined;
+    await assert.rejects(
+      new PiNetwork(API_KEY, appWallet.secret()).resubmitPayment(PAYMENT_ID, err.envelopeXdr as string),
+      (e: unknown) => e instanceof PiPaymentError && e.code === "unknown_error" && /can't be read now/.test(e.message)
+    );
+  });
+
+  it("a submitPayment doesn't share a running resubmission's outcome: it waits, then runs its own checks", async () => {
+    const err = await lostSubmit(new PiNetwork(API_KEY, appWallet.secret()));
+    success();
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+    const ok = submitReply;
+    submitReply = (body) => ({ ...ok(body), delayMs: 150 });
+    const resubmitting = pi.resubmitPayment(PAYMENT_ID, err.envelopeXdr as string);
+    await new Promise((r) => setTimeout(r, 20));
+    const submitting = pi.submitPayment(PAYMENT_ID);
+    assert.equal(await resubmitting, err.txid);
+    await assert.rejects(submitting, (e: unknown) => e instanceof PiPaymentError && e.code === "payment_already_has_linked_txid" && e.txid === err.txid);
   });
 
   it("pruning drops an unconfirmed transaction kept below a confirmed one once its window and the retention period are over", async (t) => {
