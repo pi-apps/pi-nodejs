@@ -1066,13 +1066,19 @@ export default class PiNetwork {
       // Read again: the platform read above may have let another call lift it meanwhile.
       const heldNow = this.sentTransactions.get(paymentId);
       if (heldNow !== undefined && heldNow.txid !== txid) {
+        const heldBelow = (heldNow.others ?? []).some((e) => e.txid.toLowerCase() === txid.toLowerCase());
         throw new PiPaymentError("payment_already_has_linked_txid", {
           ...(failed
             ? {
                 messageOverride:
                   "This envelope's transaction failed on chain (Horizon has its failed record: it paid nothing), and this instance holds another transaction for the payment (the txid on this error): settle that one.",
               }
-            : {}),
+            : heldBelow
+              ? {
+                  messageOverride:
+                    "Horizon didn't find this envelope's transaction past its window, but a lagging replica can miss a landed one, so this instance keeps holding it, below another transaction it holds for the payment (the txid on this error). It is released when Horizon shows it failed (resubmitPayment again), when the payment is completed and that one is settled, or after 24 h; meanwhile cancelPayment is refused.",
+                }
+              : {}),
           data: this.sentData(paymentId, heldNow),
         });
       }
@@ -1728,7 +1734,14 @@ export default class PiNetwork {
         (sent !== undefined &&
           (sent.confirmed || Date.now() < sent.validUntilMs || performance.now() < sent.validUntilMono))
       ) {
-        throw new PiPaymentError("payment_tx_present", { messageOverride: TX_PRESENT_MESSAGE, data: this.sentData(paymentId, sent) ?? { paymentId } });
+        const unsettledBelow = sent?.others?.[0];
+        throw new PiPaymentError("payment_tx_present", {
+          messageOverride:
+            unsettledBelow === undefined
+              ? TX_PRESENT_MESSAGE
+              : `${TX_PRESENT_MESSAGE} This instance also holds another transaction for the payment whose outcome isn't settled (${unsettledBelow.txid}).`,
+          data: this.sentData(paymentId, sent) ?? { paymentId },
+        });
       }
       // Another transaction held below this one (an envelope Horizon couldn't settle yet, or one replaced) may have
       // landed and isn't checked here: refused, naming it, until resubmitPayment settles it (or 24 h pass).
@@ -1736,7 +1749,7 @@ export default class PiNetwork {
       if (below !== undefined) {
         throw new PiPaymentError("payment_tx_present", {
           messageOverride:
-            "This instance also holds another transaction for the payment (the txid on this error) whose outcome isn't settled: it may have paid. Call resubmitPayment with its envelope (envelopeXdr) to settle it before cancelling.",
+            "This instance also holds another transaction for the payment (the txid on this error) whose outcome isn't settled: it may have paid. Call resubmitPayment with its envelope (envelopeXdr): only Horizon showing it failed, or landed, settles it; if Horizon doesn't find it, it stays held (a lagging replica can miss a landed transaction) until 24 h pass.",
           data: this.sentData(paymentId, below) ?? { paymentId },
         });
       }
