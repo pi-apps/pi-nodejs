@@ -2996,6 +2996,42 @@ describe("A2U envelopeXdr on errors and resubmitPayment", () => {
     await assert.rejects(new PiNetwork(API_KEY, appWallet.secret()).cancelPayment(PAYMENT_ID), (e: unknown) => e instanceof PiPaymentError && e.code === "cancelled_payment" && e.payment === undefined);
   });
 
+  it("cancelPayment is refused while another transaction is held below the top one (not checked by the cancel)", async (t) => {
+    const older = await lostSubmit(new PiNetwork(API_KEY, appWallet.secret()));
+    success();
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+    const held = await laterLostSubmitOn(pi); // unconfirmed A on top
+    warpClocks(t, pastWindow());
+    const missing = { status: 404, body: { type: "not_found", title: "Resource Missing", status: 404 } };
+    override = (req) =>
+      req.path === `/transactions/${older.txid}`
+        ? { status: 503, body: {} } // B: Horizon can't tell, so B is held below A
+        : req.path === `/transactions/${held.txid}`
+          ? missing
+          : req.method === "POST" && req.path.endsWith("/cancel")
+            ? { status: 200, body: closedWith(null, "cancelled") }
+            : undefined;
+    await assert.rejects(pi.resubmitPayment(PAYMENT_ID, older.envelopeXdr as string), (e: unknown) => e instanceof PiPaymentError);
+    requests = [];
+    await assert.rejects(pi.cancelPayment(PAYMENT_ID), (e: unknown) => e instanceof PiPaymentError && e.code === "payment_tx_present");
+    assert.equal(requests.filter((r) => r.method === "POST" && r.path.endsWith("/cancel")).length, 0, "no cancel sent");
+  });
+
+  it("an undecided cancel answer's payment isn't attached as err.payment; an ongoing_payment_found only from a decided, checked answer", async () => {
+    const linked = "ab".repeat(32);
+    const good = { ...payment(), transaction: { txid: linked, verified: false, _link: "" } };
+    override = (req) => (req.path.endsWith("/cancel") ? { status: 503, body: { error: "already_completed", payment: good } } : undefined);
+    await assert.rejects(new PiNetwork(API_KEY, appWallet.secret()).cancelPayment(PAYMENT_ID), (e: unknown) => e instanceof PiPaymentError && e.payment === undefined && e.linkedTxid === linked);
+    const create = { amount: 1, memo: "m", metadata: {}, uid: "u" };
+    override = (req) => (req.method === "POST" && req.path === "/v2/payments" ? { status: 502, body: { error: "ongoing_payment_found", payment: good } } : undefined);
+    await assert.rejects(new PiNetwork(API_KEY, appWallet.secret()).createPayment(create), (e: unknown) => e instanceof PiPaymentError && e.code === "ongoing_payment_found" && e.payment === undefined && e.linkedTxid === linked);
+    override = (req) =>
+      req.method === "POST" && req.path === "/v2/payments" ? { status: 400, body: { error: "ongoing_payment_found", payment: { ...good, status: "garbage" } } } : undefined;
+    await assert.rejects(new PiNetwork(API_KEY, appWallet.secret()).createPayment(create), (e: unknown) => e instanceof PiPaymentError && e.payment === undefined);
+    override = (req) => (req.method === "POST" && req.path === "/v2/payments" ? { status: 400, body: { error: "ongoing_payment_found", payment: good } } : undefined);
+    await assert.rejects(new PiNetwork(API_KEY, appWallet.secret()).createPayment(create), (e: unknown) => e instanceof PiPaymentError && e.payment?.identifier === PAYMENT_ID);
+  });
+
   it("a definite rejection lifts only an unconfirmed guard", async () => {
     const pi = new PiNetwork(API_KEY, appWallet.secret());
     const map = (pi as unknown as { sentTransactions: Map<string, { confirmed: boolean }> }).sentTransactions;
