@@ -2555,6 +2555,52 @@ describe("A2U envelopeXdr on errors and resubmitPayment", () => {
     );
   });
 
+  it("past the window, with a confirmed transaction held: an older envelope that landed, or one completed with it that Horizon misses, says both may have paid and keeps the held one", async (t) => {
+    const older = await lostSubmit(new PiNetwork(API_KEY, appWallet.secret()));
+    success();
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+    override = (req) =>
+      req.method === "GET" && req.path === `/accounts/${appWallet.publicKey()}`
+        ? (() => {
+            const replace = override;
+            override = null;
+            try {
+              const reply = route(req);
+              return { ...reply, body: { ...(reply.body as object), sequence: String(BigInt(SEQUENCE) + 5n) } };
+            } finally {
+              override = replace;
+            }
+          })()
+        : undefined;
+    const held = await pi.submitPayment(PAYMENT_ID); // confirmed
+    override = null;
+    warpClocks(t, pastWindow());
+    const entry = () => (pi as unknown as { sentTransactions: Map<string, { txid: string; confirmed: boolean }> }).sentTransactions.get(PAYMENT_ID);
+    const both = (e: unknown) => e instanceof PiPaymentError && e.code === "payment_already_has_linked_txid" && e.txid === held && /both may have paid/.test(e.message);
+    override = (req) => (req.path === `/transactions/${older.txid}` ? { status: 200, body: landedRecord(older) } : undefined);
+    await assert.rejects(pi.resubmitPayment(PAYMENT_ID, older.envelopeXdr as string), both);
+    assert.deepEqual([entry()?.txid, entry()?.confirmed], [held, true]);
+    // Not found, the payment completed and verified with it during the lookup.
+    platformPayment = payment();
+    override = (req) =>
+      req.path === `/transactions/${older.txid}`
+        ? ((platformPayment = closedWith(older.txid as string, "completed")), { status: 404, body: { type: "not_found", title: "Resource Missing", status: 404 } })
+        : undefined;
+    await assert.rejects(pi.resubmitPayment(PAYMENT_ID, older.envelopeXdr as string), both);
+    assert.deepEqual([entry()?.txid, entry()?.confirmed], [held, true]);
+  });
+
+  it("a transaction cancelPayment finds on chain is recorded again if another call lifted its guard meanwhile", async (t) => {
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+    const err = await lostSubmit(pi);
+    success();
+    warpClocks(t, pastWindow());
+    const map = (pi as unknown as { sentTransactions: Map<string, { txid: string; confirmed: boolean }> }).sentTransactions;
+    override = (req) => (req.path === `/transactions/${err.txid}` ? (map.delete(PAYMENT_ID), { status: 200, body: landedRecord(err) }) : undefined);
+    await assert.rejects(pi.cancelPayment(PAYMENT_ID), (e: unknown) => e instanceof PiPaymentError && e.code === "payment_tx_present");
+    assert.deepEqual([map.get(PAYMENT_ID)?.txid, map.get(PAYMENT_ID)?.confirmed], [err.txid, true]);
+  });
+
   it("a cancel answer doesn't lift a guard another call confirmed meanwhile", async (t) => {
     const pi = new PiNetwork(API_KEY, appWallet.secret());
     const err = await lostSubmit(pi);

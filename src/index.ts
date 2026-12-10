@@ -709,6 +709,11 @@ export default class PiNetwork {
       }
     }
     const held = this.sentTransactions.get(paymentId);
+    const bothMayHavePaid = (other: { txid: string; maxTimeMs: number; transaction?: StellarSdk.Transaction }) =>
+      new PiPaymentError("payment_already_has_linked_txid", {
+        messageOverride: `This instance holds another transaction for the payment (the txid on this error), and this envelope's transaction (${txid}) landed as well: both may have paid. Look both up before completing.`,
+        data: this.sentData(paymentId, other),
+      });
     const dropOwnGuard = () => {
       if (this.sentTransactions.get(paymentId)?.txid === txid) this.sentTransactions.delete(paymentId);
     };
@@ -742,6 +747,8 @@ export default class PiNetwork {
             data: { paymentId, txid },
           });
         }
+        // Another transaction this instance holds may have paid too: said, not hidden behind a success.
+        if (held !== undefined && held.txid !== txid) throw bothMayHavePaid(held);
         dropOwnGuard();
         return txid;
       }
@@ -783,11 +790,9 @@ export default class PiNetwork {
       // The payment is paid (by this one, maybe by both): this one is recorded for good in place of the held one
       // (which may never have landed; any guard refuses another payment). Not when the platform completed and
       // verified the payment with this one: that settles it, and the held one is lifted by that completion.
-      if (!completedWithIt) record();
-      throw new PiPaymentError("payment_already_has_linked_txid", {
-        messageOverride: `This instance holds another transaction for the payment (the txid on this error), and this envelope's transaction (${txid}) landed as well: both may have paid. Look both up before completing.`,
-        data: this.sentData(paymentId, held),
-      });
+      // A confirmed one is kept (it landed too, and stays recorded).
+      if (!completedWithIt && !held.confirmed) record();
+      throw bothMayHavePaid(held);
     }
     // It landed: this instance records it for good now, before the platform is read, so a completePayment that
     // confirms the payment meanwhile lifts the guard (and isn't undone afterwards), and an unreadable platform
@@ -1403,8 +1408,13 @@ export default class PiNetwork {
           network: sent.network,
           expected: sent.transaction ?? { hash: () => Buffer.from(sent.txid, "hex"), networkPassphrase: sent.network },
           data: this.sentData(paymentId, sent) ?? { paymentId, txid: sent.txid },
-          // A later lookup that can't find it (a lagging replica) must not allow a cancel.
-          onChain: () => (sent.confirmed = true),
+          // A later lookup that can't find it (a lagging replica) must not allow a cancel. Recorded again if another
+          // call lifted its guard meanwhile (or replaced it with an unconfirmed one): it landed.
+          onChain: () => {
+            sent.confirmed = true;
+            const now = this.sentTransactions.get(paymentId);
+            if (now === undefined || !now.confirmed) this.sentTransactions.set(paymentId, sent);
+          },
         });
       }
       if (stored !== undefined && stored.txid !== sent?.txid) {
