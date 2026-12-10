@@ -924,9 +924,26 @@ export default class PiNetwork {
     // Known to have landed: confirmed on top, or among the others this instance holds.
     let onChain = this.knownLanded(paymentId, txid) || completedWithIt;
     let failed = false;
+    // Horizon can't tell yet whether it landed: with nothing held for the payment, this instance holds it as sent
+    // (unconfirmed), so a submitPayment or cancelPayment here is refused as after a lost reply; lifted as any
+    // unconfirmed guard (a later resubmission that settles it, a cancellation answer, 24 h).
+    const holdUnsettled = () => {
+      if (this.sentTransactions.has(paymentId) || !Number.isFinite(maxTimeMs)) return;
+      const endMs = maxTimeMs + INCLUSION_GRACE_MS;
+      this.sentTransactions.set(paymentId, {
+        txid,
+        transaction,
+        validUntilMs: endMs,
+        validUntilMono: performance.now() + Math.max(0, endMs - Date.now()),
+        maxTimeMs,
+        network: payment.network,
+        confirmed: false,
+      });
+    };
     if (!onChain) {
       // A ledger that closes a little late can still include it.
       if (Date.now() < maxTimeMs + INCLUSION_GRACE_MS) {
+        holdUnsettled();
         throw new PiPaymentError("unknown_error", { messageOverride: withRefusal(EXPIRED_UNSETTLED_MESSAGE), data });
       }
       try {
@@ -944,6 +961,7 @@ export default class PiNetwork {
           // Every outcome Horizon can't settle reads as one: nothing was sent, ask again later. (The lookup's own
           // messages are worded for cancelPayment.)
           const pruned = err instanceof Error && prunedLookups.has(err);
+          holdUnsettled();
           throw new PiPaymentError("unknown_error", {
             messageOverride: withRefusal(pruned ? EXPIRED_PRUNED_MESSAGE : EXPIRED_UNSETTLED_MESSAGE),
             data,
@@ -1823,8 +1841,11 @@ export default class PiNetwork {
             // The hash held when the call started (with its maxTime), else the one the platform names on the payment.
             ...heldData,
             // (Named by the platform only in its decision: another answer's txid is reported as linkedTxid.)
-            txid: heldTxid ?? (decided ? namedTxid(err.response.data, paymentId) : undefined),
-            ...(heldTxid === undefined && !decided && namedTxid(err.response.data, paymentId) !== undefined
+            // (A decision's embedded payment must also pass the answer checks to name the payment's txid.)
+            txid: heldTxid ?? (decided && paymentAnswerProblem((err.response.data as { payment?: unknown }).payment, paymentId) === undefined ? namedTxid(err.response.data, paymentId) : undefined),
+            ...(heldTxid === undefined &&
+            !(decided && paymentAnswerProblem((err.response.data as { payment?: unknown }).payment, paymentId) === undefined) &&
+            namedTxid(err.response.data, paymentId) !== undefined
               ? { linkedTxid: namedTxid(err.response.data, paymentId) }
               : {}),
             ...(err.response.data.error === "forbidden" ||
