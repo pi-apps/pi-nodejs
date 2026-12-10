@@ -374,8 +374,6 @@ export default class PiNetwork {
   // Entries are dropped GUARD_RETENTION_MS after the transaction's validity window, except those Horizon confirmed
   // (see pruneExpired).
   // `transaction` is absent only for a transaction cancelPayment found on chain from a stored txid (always confirmed).
-  // Completions the platform confirmed, per payment: a lookup that was running meanwhile doesn't re-guard the payment.
-  private completions = new Map<string, number>();
   private sentTransactions = new Map<string, { txid: string; transaction?: StellarSdk.Transaction; validUntilMs: number; validUntilMono: number; maxTimeMs: number; network: NetworkPassphrase; confirmed: boolean }>();
   private cancelsInFlight = new Map<string, number>();
   // cancelPayment calls still checking a payment's transaction (on Horizon) before asking the platform, per payment.
@@ -579,7 +577,6 @@ export default class PiNetwork {
     // A ledger that closes a little late can still include it.
     if (Date.now() < maxTimeMs + INCLUSION_GRACE_MS) throw unsettled();
     let onChain = false;
-    const completionsBefore = this.completions.get(paymentId) ?? 0;
     try {
       await this.checkSentOnHorizon({
         txid,
@@ -598,8 +595,14 @@ export default class PiNetwork {
         }
         throw unsettled();
       }
-      // The payment was completed while Horizon was asked: nothing is left to guard.
-      if ((this.completions.get(paymentId) ?? 0) !== completionsBefore) return txid;
+      // A payment the platform already completed (by this instance meanwhile, or by another process) needs no guard:
+      // one would never be lifted. The platform is asked again; if it can't be read, the guard is kept (the safe side).
+      try {
+        const now = readPaymentState(await withDeadline(this.getPayment(paymentId), config.PI_BACKEND_HORIZON_TIMEOUT_MS));
+        if (!("problem" in now) && now.completed) return txid;
+      } catch {
+        // keep the guard
+      }
       const earlier = this.sentTransactions.get(paymentId);
       if (earlier !== undefined && earlier.txid !== txid) {
         throw new PiPaymentError("payment_already_has_linked_txid", { data: this.sentData(paymentId, earlier) });
@@ -808,10 +811,7 @@ export default class PiNetwork {
       if (state.completed && state.verified && state.txVerified === true && state.txid?.toLowerCase() === this.sentTransactions.get(paymentId)?.txid.toLowerCase()) {
         this.sentTransactions.delete(paymentId);
       }
-      if (state.completed) {
-        this.cancelDecided(paymentId, true); // a completed payment can't be cancelled
-        this.completions.set(paymentId, (this.completions.get(paymentId) ?? 0) + 1);
-      }
+      if (state.completed) this.cancelDecided(paymentId, true); // a completed payment can't be cancelled
       return response.data;
     } catch (err) {
       if (err instanceof PiPaymentError) throw err;
@@ -1210,7 +1210,15 @@ export default class PiNetwork {
         throw new PiPaymentError(err.response.data.error, {
           messageOverride: decided
             ? platformMessage(err.response.data, err.response.status)
-            : platformMessage(err.response.data, undefined, asked ? CANCEL_UNDECIDED_MESSAGE : undefined),
+            : platformMessage(
+                err.response.data,
+                undefined,
+                asked
+                  ? (err.response.status ?? 0) >= 400 && (err.response.status ?? 0) < 500
+                    ? `The platform answered ${err.response.data.error.slice(0, 100)} (HTTP ${err.response.status}), which isn't its decision on the cancel: the payment may still be cancelled. Check it with getPayment before calling cancelPayment again.`
+                    : CANCEL_UNDECIDED_MESSAGE
+                  : undefined
+              ),
           // The hash this instance holds for the payment goes along, to settle it.
           data: {
             paymentId,

@@ -1959,7 +1959,7 @@ describe("A2U envelopeXdr on errors and resubmitPayment", () => {
       req.path === `/transactions/${err.txid}`
         ? { status: 200, body: record, delayMs: 200 }
         : req.path.endsWith("/complete")
-          ? { status: 200, body: completed }
+          ? ((platformPayment = completed), { status: 200, body: completed })
           : undefined;
     const pi = new PiNetwork(API_KEY, appWallet.secret());
     const resubmitting = pi.resubmitPayment(PAYMENT_ID, err.envelopeXdr as string);
@@ -1972,6 +1972,51 @@ describe("A2U envelopeXdr on errors and resubmitPayment", () => {
     requests = [];
     await assert.rejects(pi.cancelPayment(PAYMENT_ID), (e: unknown) => e instanceof PiPaymentError && e.code === "already_completed");
     assert.equal(requests.filter((r) => r.path.endsWith("/cancel")).length, 1);
+    assert.equal(posted().length, 0);
+  });
+
+  it("past the window, doesn't guard a payment another process completed while Horizon was asked; keeps the guard when the platform can't be read", async (t) => {
+    const err = await lostSubmit(new PiNetwork(API_KEY, appWallet.secret()));
+    requests = [];
+    success();
+    warpClocks(t, pastWindow());
+    const record = {
+      successful: true,
+      hash: err.txid,
+      source_account: appWallet.publicKey(),
+      memo_type: "text",
+      memo: PAYMENT_ID,
+      envelope_xdr: err.envelopeXdr,
+      result_xdr: paymentSuccessResultXdr(),
+    };
+    const completed = {
+      ...payment(),
+      status: { ...payment().status, developer_completed: true, transaction_verified: true },
+      transaction: { txid: err.txid as string, verified: true, _link: "" },
+    };
+    override = (req) =>
+      req.path === `/transactions/${err.txid}`
+        ? ((platformPayment = completed), { status: 200, body: record })
+        : req.path.endsWith("/cancel")
+            ? { status: 400, body: { error: "already_completed", payment: completed } }
+            : undefined;
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+    assert.equal(await pi.resubmitPayment(PAYMENT_ID, err.envelopeXdr as string), err.txid);
+    requests = [];
+    await assert.rejects(pi.cancelPayment(PAYMENT_ID), (e: unknown) => e instanceof PiPaymentError && e.code === "already_completed");
+    assert.equal(requests.filter((r) => r.path.endsWith("/cancel")).length, 1, "no guard: the platform is asked");
+    // The platform can't be read after the lookup: the guard is kept (the safe side).
+    platformPayment = payment();
+    const other = new PiNetwork(API_KEY, appWallet.secret());
+    let reads = 0;
+    override = (req) =>
+      req.path === `/transactions/${err.txid}`
+        ? { status: 200, body: record }
+        : req.path === `/v2/payments/${PAYMENT_ID}` && req.method === "GET" && ++reads > 1
+          ? { status: 503, body: {} }
+          : undefined;
+    assert.equal(await other.resubmitPayment(PAYMENT_ID, err.envelopeXdr as string), err.txid);
+    await assert.rejects(other.cancelPayment(PAYMENT_ID), (e: unknown) => e instanceof PiPaymentError && e.code === "payment_tx_present");
     assert.equal(posted().length, 0);
   });
 
@@ -2803,7 +2848,7 @@ describe("A2U platform answers: naming what is wrong, and completions without tr
     // A 4xx that isn't the platform's decision about the cancel (a rate limit) leaves it undecided, and says so; the
     // payment is then held back with a message saying why.
     override = (req) => (req.path.endsWith("/cancel") ? { status: 429, body: { error: "rate_limited" } } : undefined);
-    await assert.rejects(pi.cancelPayment(PAYMENT_ID), (err: unknown) => err instanceof PiPaymentError && err.code === "rate_limited" && /may have been cancelled.*getPayment/.test(err.message) && !/refused/.test(err.message));
+    await assert.rejects(pi.cancelPayment(PAYMENT_ID), (err: unknown) => err instanceof PiPaymentError && err.code === "rate_limited" && /answered rate_limited \(HTTP 429\), which isn't its decision on the cancel.*getPayment/.test(err.message) && !/refused|lost/.test(err.message));
     override = null;
     await assert.rejects(pi.submitPayment(PAYMENT_ID), (err: unknown) => err instanceof PiPaymentError && err.code === "unknown_error" && /An earlier cancelPayment for this payment got no decision.*nothing was sent/.test(err.message));
     // A 5xx to a creation: the payment may exist.
