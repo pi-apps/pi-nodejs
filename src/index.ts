@@ -201,7 +201,7 @@ type SentEntry = {
   maxTimeMs: number;
   network: NetworkPassphrase;
   confirmed: boolean;
-  alsoLanded?: SentEntry[];
+  others?: SentEntry[];
 };
 const PRUNE_INTERVAL_MS = 60_000;
 
@@ -421,29 +421,43 @@ export default class PiNetwork {
   // Entries are dropped GUARD_RETENTION_MS after the transaction's validity window, except those Horizon confirmed
   // (see pruneExpired).
   // `transaction` is absent only for a transaction cancelPayment found on chain from a stored txid (always confirmed).
-  // `alsoLanded` keeps other transactions for the payment Horizon confirmed while this one was held confirmed:
-  // lifting this guard puts the next of them in its place, so none is forgotten.
+  // `others` keeps the other transactions this instance holds for the payment: ones Horizon confirmed while this
+  // one was held confirmed, and an unconfirmed one a landed transaction took the place of (it may still land).
+  // Lifting this guard puts the next of them in its place (a confirmed one first), so none is forgotten; an
+  // unconfirmed one is dropped once its window and the retention period are over.
   private sentTransactions = new Map<string, SentEntry>();
 
   // Records a transaction Horizon confirmed for the payment: in place of no guard or an unconfirmed one, else
   // alongside the confirmed one held (once).
   private recordLanded = (paymentId: string, entry: SentEntry): void => {
     const now = this.sentTransactions.get(paymentId);
-    if (now === undefined || !now.confirmed) {
-      this.sentTransactions.set(paymentId, { ...entry, confirmed: true });
+    const same = (e: SentEntry) => e.txid.toLowerCase() === entry.txid.toLowerCase();
+    if (now === undefined) {
+      this.sentTransactions.set(paymentId, { ...entry, confirmed: true, others: undefined });
       return;
     }
-    const same = (e: SentEntry) => e.txid.toLowerCase() === entry.txid.toLowerCase();
-    if (!same(now) && !(now.alsoLanded ?? []).some(same)) now.alsoLanded = [...(now.alsoLanded ?? []), { ...entry, confirmed: true }];
+    if (same(now)) {
+      now.confirmed = true;
+      return;
+    }
+    const rest = (now.others ?? []).filter((e) => !same(e));
+    if (!now.confirmed) {
+      // The landed one goes on top; the unconfirmed one is kept below it (it may still land).
+      this.sentTransactions.set(paymentId, { ...entry, confirmed: true, others: [{ ...now, others: undefined }, ...rest] });
+      return;
+    }
+    now.others = [...rest, { ...entry, confirmed: true, others: undefined }];
   };
 
   // Lifts this guard (when it is still the one held): the next transaction known to have landed, if any, takes its
   // place.
   private liftGuard = (paymentId: string, entry: SentEntry): void => {
     if (this.sentTransactions.get(paymentId) !== entry) return;
-    const [next, ...rest] = entry.alsoLanded ?? [];
+    const others = entry.others ?? [];
+    const next = others.find((e) => e.confirmed) ?? others[0];
+    const rest = others.filter((e) => e !== next);
     if (next === undefined) this.sentTransactions.delete(paymentId);
-    else this.sentTransactions.set(paymentId, { ...next, alsoLanded: rest.length > 0 ? rest : undefined });
+    else this.sentTransactions.set(paymentId, { ...next, others: rest.length > 0 ? rest : undefined });
   };
   private cancelsInFlight = new Map<string, number>();
   // cancelPayment calls still checking a payment's transaction (on Horizon) before asking the platform, per payment.
@@ -492,12 +506,16 @@ export default class PiNetwork {
     const wall = Date.now();
     const busy = (paymentId: string) =>
       this.submissionsInFlight.has(paymentId) || this.cancelsInFlight.has(paymentId) || this.cancelsChecking.has(paymentId);
+    // An unbounded window (Infinity) is never over.
+    const over = (e: SentEntry) =>
+      !e.confirmed && wall >= e.validUntilMs + GUARD_RETENTION_MS && mono >= e.validUntilMono + GUARD_RETENTION_MS;
     for (const [paymentId, sent] of this.sentTransactions) {
-      if (busy(paymentId) || sent.confirmed) continue;
-      // An unbounded window (Infinity) is never over.
-      if (wall >= sent.validUntilMs + GUARD_RETENTION_MS && mono >= sent.validUntilMono + GUARD_RETENTION_MS) {
-        this.sentTransactions.delete(paymentId);
+      if (busy(paymentId)) continue;
+      if (sent.others !== undefined) {
+        const kept = sent.others.filter((e) => !over(e));
+        sent.others = kept.length > 0 ? kept : undefined;
       }
+      if (over(sent)) this.liftGuard(paymentId, sent);
     }
     for (const [paymentId, mark] of this.cancelsUnsettled) {
       if (!busy(paymentId) && mono >= mark.atMono + GUARD_RETENTION_MS) this.cancelsUnsettled.delete(paymentId);
@@ -526,6 +544,27 @@ export default class PiNetwork {
       return this.resubmitPaymentOnce(id, envelopeXdr).finally(() => this.resubmittingEnvelope.delete(id));
     });
   };
+  // A resubmission's success, unless this instance holds another transaction for the payment (on top, or below this
+  // one): then both may have paid, and that is said instead of a plain success.
+  private aloneOrRefused = (paymentId: string, txid: string): string => {
+    const now = this.sentTransactions.get(paymentId);
+    if (now === undefined) return txid;
+    const other = now.txid.toLowerCase() !== txid.toLowerCase() ? now : now.others?.[0];
+    if (other !== undefined) throw this.bothMayHavePaid(paymentId, txid, other);
+    return txid;
+  };
+
+  private bothMayHavePaid = (
+    paymentId: string,
+    txid: string,
+    other: { txid: string; maxTimeMs: number; transaction?: StellarSdk.Transaction },
+    replaced = false
+  ): PiPaymentError =>
+    new PiPaymentError("payment_already_has_linked_txid", {
+      messageOverride: `This instance holds another transaction for the payment (the txid on this error), and this envelope's transaction (${txid}) landed as well: both may have paid.${replaced ? " This instance now guards the payment with this envelope's transaction first (the other one is kept: it may still land)." : ""} Look both up before completing.`,
+      data: this.sentData(paymentId, other),
+    });
+
   // The envelope of the resubmission running for a payment.
   private resubmittingEnvelope = new Map<string, string>();
 
@@ -682,9 +721,9 @@ export default class PiNetwork {
       throw new PiPaymentError("unknown_error", { messageOverride: NOT_RESENT_MESSAGE });
     }
     if (expired !== undefined) {
-      return this.settleExpired(paymentId, payment, transaction, expired.txid, expired.maxTimeMs, refusal);
+      return this.aloneOrRefused(paymentId, await this.settleExpired(paymentId, payment, transaction, expired.txid, expired.maxTimeMs, refusal));
     }
-    return this.sendSigned(paymentId, transaction, payment.network, this.getHorizonClient(payment.network), true);
+    return this.aloneOrRefused(paymentId, await this.sendSigned(paymentId, transaction, payment.network, this.getHorizonClient(payment.network), true));
   };
 
   // A resubmitted envelope whose window has passed can't be sent, but it may have landed earlier: Horizon is asked,
@@ -758,11 +797,7 @@ export default class PiNetwork {
       }
     }
     const held = this.sentTransactions.get(paymentId);
-    const bothMayHavePaid = (other: { txid: string; maxTimeMs: number; transaction?: StellarSdk.Transaction; confirmed?: boolean }, replaced = false) =>
-      new PiPaymentError("payment_already_has_linked_txid", {
-        messageOverride: `This instance holds another transaction for the payment (the txid on this error), and this envelope's transaction (${txid}) landed as well: both may have paid.${replaced ? " This instance now guards the payment with this envelope's transaction instead (the other one may still land)." : ""} Look both up before completing.`,
-        data: this.sentData(paymentId, other),
-      });
+    const bothMayHavePaid = (other: SentEntry, replaced = false) => this.bothMayHavePaid(paymentId, txid, other, replaced);
     const dropOwnGuard = () => {
       const own = this.sentTransactions.get(paymentId);
       if (own?.txid === txid) this.liftGuard(paymentId, own);
@@ -837,9 +872,9 @@ export default class PiNetwork {
       });
     // Another transaction this instance holds for the payment may have paid too.
     if (held !== undefined && held.txid !== txid) {
-      // The payment is paid (by this one, maybe by both): this one is recorded for good in place of the held one
-      // (which may never have landed; any guard refuses another payment). Not when the platform completed and
-      // verified the payment with this one: that settles it, and the held one is lifted by that completion.
+      // The payment is paid (by this one, maybe by both): this one is recorded for good, the held one kept with it.
+      // Not when the platform completed and verified the payment with this one: the held one stays as it is (24 h
+      // if unconfirmed, for good if confirmed).
       // A confirmed held one stays in place (it landed too), with this one kept alongside; an unconfirmed one is
       // replaced (any guard refuses another payment).
       if (!completedWithIt) {
@@ -981,6 +1016,7 @@ export default class PiNetwork {
       maxTimeMs: submittedMaxTimeMs,
       network,
       confirmed: same ? earlier.confirmed : false,
+      others: same ? earlier.others : undefined,
     });
     const held = this.sentData(paymentId, { txid: submittedTxid, maxTimeMs: submittedMaxTimeMs, transaction });
     try {
