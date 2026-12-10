@@ -567,7 +567,7 @@ export default class PiNetwork {
     replaced = false
   ): PiPaymentError =>
     new PiPaymentError("payment_already_has_linked_txid", {
-      messageOverride: `This instance holds another transaction for the payment (the txid on this error), and this envelope's transaction (${txid}) landed as well: both may have paid.${replaced ? " This instance now guards the payment with this envelope's transaction first (the other one is kept: it may still land)." : ""} Look both up before completing.`,
+      messageOverride: `This instance holds another transaction for the payment (the txid on this error), and this envelope's transaction (${txid}) landed as well: both may have paid.${replaced ? " This instance now guards the payment with this envelope's transaction first (the other one is kept: it may still land)." : ""} Look both up: the payment can be completed with one of them only (it may already be, with this one); reconcile any other that landed as an extra payment.`,
       data: this.sentData(paymentId, other),
     });
 
