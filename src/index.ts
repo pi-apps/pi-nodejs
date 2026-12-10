@@ -468,6 +468,27 @@ export default class PiNetwork {
     return [now, ...(now.others ?? [])].find((e) => e.confirmed && e.txid.toLowerCase() !== txid.toLowerCase());
   };
 
+  // The txid of an envelope this instance holds for the payment (parsed for the network it was held for).
+  private heldTxidOf = (paymentId: string, envelopeXdr: unknown): string | undefined => {
+    const now = this.sentTransactions.get(paymentId);
+    if (now === undefined || typeof envelopeXdr !== "string") return undefined;
+    for (const e of [now, ...(now.others ?? [])]) {
+      try {
+        const hash = new StellarSdk.Transaction(envelopeXdr, e.network).hash().toString("hex");
+        if (hash === e.txid.toLowerCase()) return hash;
+      } catch {
+        // Not a transaction for that network.
+      }
+    }
+    return undefined;
+  };
+
+  // A transaction this instance holds for the payment that Horizon confirmed (a confirmed one first).
+  private heldConfirmed = (paymentId: string): SentEntry | undefined => {
+    const now = this.sentTransactions.get(paymentId);
+    return now === undefined ? undefined : [now, ...(now.others ?? [])].find((e) => e.confirmed);
+  };
+
   private paidByHeld = (paymentId: string, paid: SentEntry): PiPaymentError =>
     new PiPaymentError("payment_already_has_linked_txid", {
       messageOverride:
@@ -584,7 +605,7 @@ export default class PiNetwork {
     }
     return this.runSubmission(paymentId, (id) => {
       this.resubmittingEnvelope.set(id, envelopeXdr);
-      return this.resubmitPaymentOnce(id, envelopeXdr).finally(() => this.resubmittingEnvelope.delete(id));
+      return this.resubmitPaymentChecked(id, envelopeXdr);
     });
   };
   // A resubmission's success, unless this instance holds another transaction for the payment (on top, or below this
@@ -624,6 +645,8 @@ export default class PiNetwork {
     this.pruneExpired();
     const call = once(paymentId).finally(() => {
       this.submissionsInFlight.delete(paymentId);
+      // In the same step: no call can see the resubmission ended but its promise still running.
+      this.resubmittingEnvelope.delete(paymentId);
     });
     this.submissionsInFlight.set(paymentId, call);
     return call;
@@ -724,7 +747,35 @@ export default class PiNetwork {
     return this.sendSigned(paymentId, transaction, payment.network, piHorizon, false);
   };
 
-  private resubmitPaymentOnce = async (paymentId: string, envelopeXdr: unknown): Promise<string> => {
+  // Every resubmitPayment failure, last: a transaction this instance holds that Horizon confirmed (other than this
+  // envelope's) is said first, whatever went wrong (the payment is paid); an envelope this instance knows landed
+  // gets a failure that says so, not that its outcome is unknown.
+  private resubmitPaymentChecked = async (paymentId: string, envelopeXdr: unknown): Promise<string> => {
+    const seen: { txid?: string } = {};
+    try {
+      return await this.resubmitPaymentOnce(paymentId, envelopeXdr, seen);
+    } catch (err) {
+      // The envelope's txid, also when the call failed before computing it: by the network of a transaction held.
+      const own = seen.txid ?? this.heldTxidOf(paymentId, envelopeXdr);
+      const paid = own !== undefined ? this.heldConfirmedOther(paymentId, own) : this.heldConfirmed(paymentId);
+      const names = (e: unknown) => e instanceof PiPaymentError && typeof e.txid === "string" && paid !== undefined && e.txid.toLowerCase() === paid.txid.toLowerCase();
+      if (paid !== undefined && !names(err) && !(err instanceof PiPaymentError && err.code === "landed_unlinked")) {
+        const was = err instanceof PiPaymentError ? ` (Also: ${err.message})` : "";
+        const out = this.paidByHeld(paymentId, paid);
+        out.message = `${out.message}${was}`;
+        throw out;
+      }
+      if (own !== undefined && this.knownLanded(paymentId, own) && err instanceof PiPaymentError && err.code === "unknown_error" && err.txid === undefined) {
+        throw new PiPaymentError("unknown_error", {
+          messageOverride: `This envelope's transaction (txid) is known on this instance to have landed on chain, but the payment couldn't be settled now (${err.message}). Nothing was sent; call resubmitPayment again later.`,
+          data: { paymentId, txid: own },
+        });
+      }
+      throw err;
+    }
+  };
+
+  private resubmitPaymentOnce = async (paymentId: string, envelopeXdr: unknown, seen: { txid?: string } = {}): Promise<string> => {
     let transaction: StellarSdk.Transaction;
     let payment: PaymentDTO;
     let expired: { txid: string; maxTimeMs: number } | undefined;
@@ -745,6 +796,7 @@ export default class PiNetwork {
         throw refusal ?? err;
       }
       const txid = transaction.hash().toString("hex");
+      seen.txid = txid;
       // A transaction whose window has passed can't be included any more: sending it again is pointless. (A clock
       // ahead of the network's only refuses earlier; one behind gets Horizon's tx_too_late.)
       const maxTimeMs = Number(transaction.timeBounds?.maxTime) * 1000;

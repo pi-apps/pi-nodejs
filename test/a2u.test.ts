@@ -2814,6 +2814,51 @@ describe("A2U envelopeXdr on errors and resubmitPayment", () => {
     await assert.rejects(submitting, (e: unknown) => e instanceof PiPaymentError && e.code === "payment_already_has_linked_txid" && e.txid === err.txid);
   });
 
+  it("a transaction this instance holds that Horizon confirmed is said first on every resubmitPayment failure (a wrong envelope, the grace after maxTime)", async (t) => {
+    const older = await lostSubmit(new PiNetwork(API_KEY, appWallet.secret()));
+    success();
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+    const held = await laterSubmitOn(pi); // confirmed
+    platformPayment = closedWith(null, "cancelled");
+    const paid = (e: unknown) => e instanceof PiPaymentError && e.code === "payment_already_has_linked_txid" && e.txid === held && /Horizon confirmed on chain/.test(e.message);
+    await assert.rejects(pi.resubmitPayment(PAYMENT_ID, "AAAA"), paid);
+    const maxTime = Number(new StellarSdk.Transaction(older.envelopeXdr as string, StellarSdk.Networks.TESTNET).timeBounds?.maxTime) * 1000;
+    warpClocks(t, maxTime + 3000 - Date.now()); // within the 10 s grace
+    await assert.rejects(pi.resubmitPayment(PAYMENT_ID, older.envelopeXdr as string), paid);
+  });
+
+  it("an envelope known to have landed whose payment can't be read: unknown_error with its txid, saying it landed", async () => {
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+    const err = await lostSubmit(pi);
+    (pi as unknown as { sentTransactions: Map<string, { confirmed: boolean }> }).sentTransactions.get(PAYMENT_ID)!.confirmed = true;
+    success();
+    override = (req) => (req.method === "GET" && req.path === `/v2/payments/${PAYMENT_ID}` ? { status: 200, body: "not json {" } : undefined);
+    await assert.rejects(pi.resubmitPayment(PAYMENT_ID, err.envelopeXdr as string), (e: unknown) => {
+      assert.ok(e instanceof PiPaymentError);
+      assert.equal(e.code, "unknown_error");
+      assert.equal(e.txid, err.txid);
+      assert.match(e.message, /known on this instance to have landed/);
+      return true;
+    });
+  });
+
+  it("a submitPayment right after a resubmission settles doesn't share its outcome", async () => {
+    const err = await lostSubmit(new PiNetwork(API_KEY, appWallet.secret()));
+    success();
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+    // A submitPayment called the moment the resubmission's envelope is forgotten.
+    const envelopes = (pi as unknown as { resubmittingEnvelope: Map<string, string> }).resubmittingEnvelope;
+    const forget = envelopes.delete.bind(envelopes);
+    let after: Promise<string> | undefined;
+    envelopes.delete = (key: string) => {
+      const out = forget(key);
+      after ??= pi.submitPayment(PAYMENT_ID);
+      return out;
+    };
+    assert.equal(await pi.resubmitPayment(PAYMENT_ID, err.envelopeXdr as string), err.txid);
+    await assert.rejects(after as Promise<string>, (e: unknown) => e instanceof PiPaymentError && e.code === "payment_already_has_linked_txid" && e.txid === err.txid);
+  });
+
   it("pruning drops an unconfirmed transaction kept below a confirmed one once its window and the retention period are over", async (t) => {
     const pi = new PiNetwork(API_KEY, appWallet.secret());
     await lostSubmit(pi);
