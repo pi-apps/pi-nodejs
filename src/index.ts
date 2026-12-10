@@ -759,13 +759,23 @@ export default class PiNetwork {
       const own = seen.txid ?? this.heldTxidOf(paymentId, envelopeXdr);
       const paid = own !== undefined ? this.heldConfirmedOther(paymentId, own) : this.heldConfirmed(paymentId);
       const names = (e: unknown) => e instanceof PiPaymentError && typeof e.txid === "string" && paid !== undefined && e.txid.toLowerCase() === paid.txid.toLowerCase();
-      if (paid !== undefined && !names(err) && !(err instanceof PiPaymentError && err.code === "landed_unlinked")) {
+      if (paid !== undefined && !names(err)) {
         const was = err instanceof PiPaymentError ? ` (Also: ${err.message})` : "";
         const out = this.paidByHeld(paymentId, paid);
         out.message = `${out.message}${was}`;
         throw out;
       }
-      if (own !== undefined && this.knownLanded(paymentId, own) && err instanceof PiPaymentError && err.code === "unknown_error" && err.txid === undefined) {
+      // Any other failure for an envelope known to have landed (a refused or untrusted read, a platform code) keeps
+      // its txid and says it landed; one that names it, a held transaction, or landed_unlinked is already precise.
+      const held = this.sentTransactions.get(paymentId);
+      const heldTxids = held === undefined ? [] : [held, ...(held.others ?? [])].map((e) => e.txid.toLowerCase());
+      if (
+        own !== undefined &&
+        this.knownLanded(paymentId, own) &&
+        err instanceof PiPaymentError &&
+        err.code !== "landed_unlinked" &&
+        !(typeof err.txid === "string" && heldTxids.includes(err.txid.toLowerCase()))
+      ) {
         throw new PiPaymentError("unknown_error", {
           messageOverride: `This envelope's transaction (txid) is known on this instance to have landed on chain, but the payment couldn't be settled now (${err.message}). Nothing was sent; call resubmitPayment again later.`,
           data: { paymentId, txid: own },
@@ -1243,7 +1253,7 @@ export default class PiNetwork {
         // Rejected: the transaction made no payment (refused, or included and failed), so the payment may be
         // submitted again with a new transaction (its own guard is lifted, not another one's).
         const own = this.sentTransactions.get(paymentId);
-        if (own?.txid === submittedTxid) this.liftGuard(paymentId, own);
+        if (own?.txid === submittedTxid && !own.confirmed) this.liftGuard(paymentId, own);
         throw new PiPaymentError(resultCode as PiPaymentErrorCode, { data: { paymentId, txid: submittedTxid } });
       }
     }
