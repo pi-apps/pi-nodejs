@@ -350,8 +350,9 @@ export default class PiNetwork {
     try {
       this.validatePaymentData(payment);
 
+      const { api } = own(this);
       sent = true;
-      const response = await own(this).api.post<PaymentDTO>(`/payments`, { payment });
+      const response = await api.post<PaymentDTO>(`/payments`, { payment });
       if (typeof response.data?.identifier !== "string") {
         throw new PiPaymentError("unknown_error", { messageOverride: CREATE_UNDECIDED_MESSAGE });
       }
@@ -369,7 +370,9 @@ export default class PiNetwork {
         });
       }
 
-      throw new PiPaymentError("unknown_error", sent ? { messageOverride: CREATE_UNDECIDED_MESSAGE } : undefined);
+      // A refused connection sent nothing.
+      const reached = sent && !(isAxiosError(err) && err.response === undefined && err.code === "ECONNREFUSED");
+      throw new PiPaymentError("unknown_error", reached ? { messageOverride: CREATE_UNDECIDED_MESSAGE } : undefined);
     }
   };
 
@@ -563,8 +566,8 @@ export default class PiNetwork {
 
   // A resubmitted envelope whose window has passed can't be sent, but it may have landed earlier: Horizon is asked,
   // as cancelPayment asks it about a stored transaction. On chain: this instance guards the payment as if it had sent
-  // it, and its txid is returned (complete the payment with it). Not on chain, conclusively: envelope_expired, and
-  // the payment may be submitted again. Can't tell yet (Horizon behind the window, or an answer that can't be
+  // it, and its txid is returned (complete the payment with it), unless the platform closed the payment meanwhile.
+  // Not on chain by Horizon's answers: envelope_expired (a guard this instance holds stays). Can't tell yet (Horizon behind the window, or an answer that can't be
   // trusted): unknown_error with the txid, and nothing is sent.
   private settleExpired = async (
     paymentId: string,
@@ -603,27 +606,38 @@ export default class PiNetwork {
       // A payment the platform already closed (completed or cancelled, by this instance meanwhile or by another
       // process) needs no guard: one would never be lifted. The platform is asked again; if it can't be read, the
       // guard is kept (the safe side).
-      let closed: { txid: string | null } | undefined;
+      let closed: { txid: string | null; cancelled: boolean } | undefined;
       try {
         const now = readPaymentState(await withDeadline(this.getPayment(paymentId), config.PI_BACKEND_HORIZON_TIMEOUT_MS));
-        if (!("problem" in now) && (now.completed || now.cancelled)) closed = { txid: now.txid };
+        if (!("problem" in now) && (now.completed || now.cancelled)) closed = { txid: now.txid, cancelled: now.cancelled };
       } catch {
         // keep the guard
       }
       if (closed !== undefined) {
         if (this.sentTransactions.get(paymentId)?.txid === txid) this.sentTransactions.delete(paymentId);
-        // Closed with another transaction: this one paid as well.
+        // Cancelled: this transaction paid anyway, which the caller must learn (not a success to complete).
+        if (closed.cancelled) {
+          throw new PiPaymentError("cancelled_payment", {
+            messageOverride:
+              "The platform cancelled the payment, but this envelope's transaction (the txid on this error) landed on chain: it paid. Don't pay the payment again.",
+            data,
+          });
+        }
+        // Completed with another transaction, which the platform verified: this one paid as well.
         if (closed.txid !== null && closed.txid.toLowerCase() !== txid.toLowerCase()) {
           throw new PiPaymentError("payment_already_has_linked_txid", {
-            messageOverride: `This envelope's transaction landed, but the platform closed the payment with another transaction (${closed.txid.slice(0, 100)}): both paid. Don't complete with this one.`,
-            data,
+            messageOverride: `The platform completed the payment with the transaction on this error, and this envelope's transaction (${txid}) landed as well: both paid.`,
+            data: { paymentId, txid: closed.txid },
           });
         }
         return txid;
       }
       const earlier = this.sentTransactions.get(paymentId);
       if (earlier !== undefined && earlier.txid !== txid) {
-        throw new PiPaymentError("payment_already_has_linked_txid", { data: this.sentData(paymentId, earlier) });
+        throw new PiPaymentError("payment_already_has_linked_txid", {
+          messageOverride: `This instance holds another transaction for the payment (the txid on this error), and this envelope's transaction (${txid}) landed as well: both may have paid. Look both up before completing.`,
+          data: this.sentData(paymentId, earlier),
+        });
       }
       const endMs = maxTimeMs + INCLUSION_GRACE_MS;
       this.sentTransactions.set(paymentId, {
@@ -637,10 +651,8 @@ export default class PiNetwork {
       });
       return txid;
     }
-    // It made no payment. A guard this instance holds for it (its own send whose answer was lost) would refuse the
-    // payment for a day: it is dropped. A confirmed one, or one for another transaction, stays.
-    const held = this.sentTransactions.get(paymentId);
-    if (held !== undefined && held.txid === txid && !held.confirmed) this.sentTransactions.delete(paymentId);
+    // Horizon found no successful record. A replica that lags can miss one, so a guard this instance holds stays:
+    // only the platform's decision lifts it (as after any lost answer).
     throw new PiPaymentError("envelope_expired", { data });
   };
 
