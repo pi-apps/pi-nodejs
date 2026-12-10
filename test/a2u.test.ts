@@ -1902,7 +1902,15 @@ describe("A2U envelopeXdr on errors and resubmitPayment", () => {
     historyElder = undefined;
     await assert.rejects(resubmit(), unsettled);
     historyElder = LATEST_LEDGER;
-    await assert.rejects(resubmit(), (e: unknown) => unsettled(e) && /no longer keeps history/.test((e as Error).message) && !/cancel/.test((e as Error).message));
+    // Pruned history doesn't come back: no "try later", look it up elsewhere.
+    await assert.rejects(resubmit(), (e: unknown) => {
+      assert.ok(e instanceof PiPaymentError);
+      assert.equal(e.code, "unknown_error");
+      assert.equal(e.txid, err.txid);
+      assert.match(e.message, /no longer keeps history back to it.*Nothing was sent\. Don't submit the payment again: look the txid up on a Horizon with full history/);
+      assert.doesNotMatch(e.message, /later|cancel/);
+      return true;
+    });
     assert.equal(posted().length, 0);
   });
 
@@ -2748,6 +2756,14 @@ describe("A2U platform answers: naming what is wrong, and completions without tr
       assert.equal(err.message, "The Pi Platform refused the request: some_new_code.");
       return true;
     });
+    // A 5xx may have been applied: a completion or a cancel says so, never "refused".
+    override = (req) => (req.path.endsWith("/complete") ? { status: 500, body: { error: "unknown_error" } } : undefined);
+    await assert.rejects(pi.completePayment(PAYMENT_ID, txid), (err: unknown) => err instanceof PiPaymentError && /may have been completed.*getPayment/.test(err.message) && !/refused/.test(err.message));
+    override = (req) => (req.path.endsWith("/cancel") ? { status: 502, body: { error: "unknown_error", error_message: "bad gateway" } } : undefined);
+    await assert.rejects(pi.cancelPayment(PAYMENT_ID), (err: unknown) => err instanceof PiPaymentError && /may have been cancelled.*getPayment/.test(err.message) && !/refused/.test(err.message));
+    // A code the SDK has its own text for keeps it.
+    override = (req) => (req.path.endsWith("/complete") ? { status: 400, body: { error: "payment_already_has_linked_txid" } } : undefined);
+    await assert.rejects(pi.completePayment(PAYMENT_ID, txid), (err: unknown) => err instanceof PiPaymentError && err.message === "This payment already has a linked txid.");
     // The platform's own message is kept.
     override = (req) => (req.path.endsWith("/complete") ? { status: 400, body: { error: "verification_failed", error_message: "custom" } } : undefined);
     await assert.rejects(pi.completePayment(PAYMENT_ID, txid), (err: unknown) => err instanceof PiPaymentError && err.message === "custom");
