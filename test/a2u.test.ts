@@ -2395,19 +2395,68 @@ describe("A2U envelopeXdr on errors and resubmitPayment", () => {
       new PiNetwork(API_KEY, appWallet.secret()).resubmitPayment(PAYMENT_ID, err.envelopeXdr as string),
       (e: unknown) => e instanceof PiPaymentError && e.code === "already_completed"
     );
-    // Completed and verified with it, then the platform can't be read: can't be read, and no guard is set (nothing
-    // would lift it); the message doesn't claim one.
+    // Completed and verified with it: done, resolved without reading again (a failing re-read can't spoil it), and
+    // no guard is set.
     platformPayment = closedWith(err.txid as string, "completed");
     let reads = 0;
     override = (req) => (req.method === "GET" && req.path === `/v2/payments/${PAYMENT_ID}` && ++reads > 1 ? { status: 503, body: {} } : undefined);
     const fresh = new PiNetwork(API_KEY, appWallet.secret());
-    await assert.rejects(fresh.resubmitPayment(PAYMENT_ID, err.envelopeXdr as string), (e: unknown) => {
+    assert.equal(await fresh.resubmitPayment(PAYMENT_ID, err.envelopeXdr as string), err.txid);
+    assert.equal(sent(fresh), false);
+    // Closed otherwise (cancelled) and landed, then the re-read fails: can't be read, no guard, no claim of one.
+    platformPayment = closedWith(null, "cancelled");
+    reads = 0;
+    override = (req) =>
+      req.path === `/transactions/${err.txid}`
+        ? { status: 200, body: landedRecord(err) }
+        : req.method === "GET" && req.path === `/v2/payments/${PAYMENT_ID}` && ++reads > 1
+          ? { status: 503, body: {} }
+          : undefined;
+    const other = new PiNetwork(API_KEY, appWallet.secret());
+    await assert.rejects(other.resubmitPayment(PAYMENT_ID, err.envelopeXdr as string), (e: unknown) => {
       assert.ok(e instanceof PiPaymentError);
       assert.match(e.message, /can't be read/);
       assert.doesNotMatch(e.message, /guards the payment/);
       return true;
     });
-    assert.equal(sent(fresh), false);
+    assert.equal(sent(other), false);
+  });
+
+  it("past the window, a not-landed envelope: an undecided cancel's refusal even when the platform links it; a cancel during the lookup is seen", async (t) => {
+    const err = await lostSubmit(new PiNetwork(API_KEY, appWallet.secret()));
+    success();
+    warpClocks(t, pastWindow());
+    // An undecided cancel, the platform linking this very envelope, Horizon not finding it.
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+    override = (req) => (req.path.endsWith("/cancel") ? { status: 429, body: { error: "rate_limited" } } : undefined);
+    await assert.rejects(pi.cancelPayment(PAYMENT_ID), (e: unknown) => e instanceof PiPaymentError && e.code === "rate_limited");
+    override = null;
+    platformPayment = closedWith(err.txid as string, "linked");
+    await assert.rejects(pi.resubmitPayment(PAYMENT_ID, err.envelopeXdr as string), (e: unknown) => e instanceof PiPaymentError && e.code === "unknown_error" && /An earlier cancelPayment for this payment got no decision/.test(e.message));
+    // Open when the call starts, cancelled during the lookup: cancelled_payment.
+    platformPayment = payment();
+    override = (req) =>
+      req.method === "GET" && req.path === "/" ? ((platformPayment = closedWith(null, "cancelled")), undefined) : undefined;
+    await assert.rejects(
+      new PiNetwork(API_KEY, appWallet.secret()).resubmitPayment(PAYMENT_ID, err.envelopeXdr as string),
+      (e: unknown) => e instanceof PiPaymentError && e.code === "cancelled_payment"
+    );
+  });
+
+  it("past the window, a guard set for a landed envelope whose payment then can't be read is kept for the retention period only", async (t) => {
+    const err = await lostSubmit(new PiNetwork(API_KEY, appWallet.secret()));
+    success();
+    warpClocks(t, pastWindow());
+    let reads = 0;
+    override = (req) =>
+      req.path === `/transactions/${err.txid}`
+        ? { status: 200, body: landedRecord(err) }
+        : req.method === "GET" && req.path === `/v2/payments/${PAYMENT_ID}` && ++reads > 1
+          ? { status: 503, body: {} }
+          : undefined;
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+    await assert.rejects(pi.resubmitPayment(PAYMENT_ID, err.envelopeXdr as string), (e: unknown) => e instanceof PiPaymentError && /can't be read.*guards the payment/.test(e.message));
+    assert.equal((pi as unknown as { sentTransactions: Map<string, { confirmed: boolean }> }).sentTransactions.get(PAYMENT_ID)?.confirmed, false);
   });
 
   it("refuses a resubmission for a closed payment with the platform's refusal, even when this instance holds another transaction", async () => {
