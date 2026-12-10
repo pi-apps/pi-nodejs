@@ -2949,6 +2949,29 @@ describe("A2U envelopeXdr on errors and resubmitPayment", () => {
     );
   });
 
+  it("an expired envelope Horizon can't settle yet is held: a submitPayment on the same instance is refused (the grace)", async (t) => {
+    const older = await lostSubmit(new PiNetwork(API_KEY, appWallet.secret()));
+    success();
+    const restarted = new PiNetwork(API_KEY, appWallet.secret());
+    const maxTime = Number(new StellarSdk.Transaction(older.envelopeXdr as string, StellarSdk.Networks.TESTNET).timeBounds?.maxTime) * 1000;
+    warpClocks(t, maxTime + 3000 - Date.now()); // within the 10 s grace
+    await assert.rejects(restarted.resubmitPayment(PAYMENT_ID, older.envelopeXdr as string), (e: unknown) => e instanceof PiPaymentError && e.code === "unknown_error");
+    requests = [];
+    await assert.rejects(restarted.submitPayment(PAYMENT_ID), (e: unknown) => e instanceof PiPaymentError && e.code === "payment_already_has_linked_txid" && e.txid === older.txid);
+    assert.equal(requests.filter((r) => r.method === "POST" && r.path === "/transactions").length, 0, "nothing sent");
+  });
+
+  it("an expired envelope Horizon can't settle yet is held: past the grace, Horizon behind", async (t) => {
+    const older = await lostSubmit(new PiNetwork(API_KEY, appWallet.secret()));
+    success();
+    const other = new PiNetwork(API_KEY, appWallet.secret());
+    warpClocks(t, pastWindow());
+    override = (req) => (req.path === `/transactions/${older.txid}` ? { status: 503, body: {} } : undefined);
+    await assert.rejects(other.resubmitPayment(PAYMENT_ID, older.envelopeXdr as string), (e: unknown) => e instanceof PiPaymentError && e.code === "unknown_error");
+    override = null;
+    await assert.rejects(other.submitPayment(PAYMENT_ID), (e: unknown) => e instanceof PiPaymentError && e.code === "payment_already_has_linked_txid" && e.txid === older.txid);
+  });
+
   it("a definite rejection lifts only an unconfirmed guard", async () => {
     const pi = new PiNetwork(API_KEY, appWallet.secret());
     const map = (pi as unknown as { sentTransactions: Map<string, { confirmed: boolean }> }).sentTransactions;
@@ -3450,6 +3473,16 @@ describe("A2U cancelPayment: confirmed transactions and transactions the caller 
     override = (req) =>
       req.path.endsWith("/cancel") ? { status: 429, body: { error: "rate_limited", payment: { ...payment(), transaction: { txid: linked, verified: false, _link: "" } } } } : undefined;
     await assert.rejects(new PiNetwork(API_KEY, appWallet.secret()).cancelPayment(PAYMENT_ID), (e: unknown) => e instanceof PiPaymentError && e.code === "rate_limited" && e.txid === undefined && e.linkedTxid === linked);
+  });
+
+  it("a cancel refusal's embedded payment that can't be trusted names its txid only as linkedTxid", async () => {
+    const linked = "ef".repeat(32);
+    const bad = { ...payment(), status: { ...payment().status, developer_completed: "yes" }, transaction: { txid: linked, verified: false, _link: "" } };
+    override = (req) => (req.path.endsWith("/cancel") ? { status: 400, body: { error: "payment_tx_present", payment: bad } } : undefined);
+    await assert.rejects(new PiNetwork(API_KEY, appWallet.secret()).cancelPayment(PAYMENT_ID), (e: unknown) => e instanceof PiPaymentError && e.code === "payment_tx_present" && e.txid === undefined && e.linkedTxid === linked);
+    const good = { ...payment(), transaction: { txid: linked, verified: false, _link: "" } };
+    override = (req) => (req.path.endsWith("/cancel") ? { status: 400, body: { error: "payment_tx_present", payment: good } } : undefined);
+    await assert.rejects(new PiNetwork(API_KEY, appWallet.secret()).cancelPayment(PAYMENT_ID), (e: unknown) => e instanceof PiPaymentError && e.code === "payment_tx_present" && e.txid === linked);
   });
 
   it("a cancel's 2xx answer without its transaction field lifts no guard", async (t) => {
