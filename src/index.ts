@@ -678,6 +678,13 @@ export default class PiNetwork {
   private openPayment = async (paymentId: string): Promise<PaymentDTO> => {
     const payment = await this.readPayment(paymentId);
     const refusal = this.paymentRefusal(paymentId, payment);
+    // An untrusted answer's linked txid is only reported (linkedTxid), not given as the payment's.
+    if (refusal?.kind === "untrusted" && refusal.error.code === "payment_already_has_linked_txid") {
+      throw new PiPaymentError("unknown_error", {
+        messageOverride: answerProblem(paymentAnswerProblem(payment, paymentId) ?? "status"),
+        data: { paymentId, linkedTxid: refusal.error.txid },
+      });
+    }
     if (refusal !== undefined) throw refusal.error;
     return payment;
   };
@@ -1447,7 +1454,12 @@ export default class PiNetwork {
     }
     const payment = await this.getPayment(paymentId);
     const linkedTxid = payment.transaction?.txid;
-    if (typeof linkedTxid === "string" && linkedTxid !== "") return undefined;
+    if (typeof linkedTxid === "string" && linkedTxid !== "") {
+      // Only a trusted answer's link lets the cancel go on unchecked (the platform refuses to cancel a linked payment).
+      const untrusted = paymentAnswerProblem(payment, paymentId);
+      if (untrusted === undefined) return undefined;
+      throw new PiPaymentError("unknown_error", { messageOverride: answerProblem(untrusted), data: { paymentId, linkedTxid } });
+    }
     // The network says where to look the transaction up: an answer that doesn't say which can't be acted on.
     const problem =
       paymentAnswerProblem(payment, paymentId) ??
@@ -1744,6 +1756,9 @@ export default class PiNetwork {
         if (!isPaymentAnswer(response.data, paymentId)) {
           throw untrusted(paymentAnswerProblem(response.data, paymentId) ?? "identifier");
         }
+        // Checked as fully as any payment answer (a missing transaction field included) before it decides a lift.
+        const answerIssue = paymentAnswerProblem(response.data, paymentId);
+        if (answerIssue !== undefined) throw untrusted(answerIssue);
         const read = readPaymentState(response.data);
         if ("problem" in read) throw untrusted(read.problem);
         const state = read;
@@ -1807,7 +1822,11 @@ export default class PiNetwork {
             httpStatus: err.response.status,
             // The hash held when the call started (with its maxTime), else the one the platform names on the payment.
             ...heldData,
-            txid: heldTxid ?? namedTxid(err.response.data, paymentId),
+            // (Named by the platform only in its decision: another answer's txid is reported as linkedTxid.)
+            txid: heldTxid ?? (decided ? namedTxid(err.response.data, paymentId) : undefined),
+            ...(heldTxid === undefined && !decided && namedTxid(err.response.data, paymentId) !== undefined
+              ? { linkedTxid: namedTxid(err.response.data, paymentId) }
+              : {}),
             ...(err.response.data.error === "forbidden" ||
             err.response.data.error === "already_completed" ||
             err.response.data.error === "cancelled_payment"
