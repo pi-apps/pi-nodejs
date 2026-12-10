@@ -642,7 +642,7 @@ export default class PiNetwork {
   // - Horizon can't tell yet (within 10 s of maxTime, ledgers not past it, an answer that can't be trusted, pruned
   //   history): unknown_error with the txid (naming the platform's refusal, if any).
   // - Not landed (a failed record, or not found): by the payment's status (read again after the lookup, else as
-  //   read when the call started), cancelled_payment, already_completed, or
+  //   read when the call started): completed and verified with it, its txid (Horizon lags); else cancelled_payment, already_completed, or
   //   payment_already_has_linked_txid for another linked transaction; then an undecided cancel's refusal; then
   //   another transaction this instance holds; else envelope_expired (failed: it made no payment; linked to this
   //   very transaction: don't complete with it unless found). This instance's own unconfirmed guard for it is
@@ -650,7 +650,7 @@ export default class PiNetwork {
   //   transaction).
   // - Completed and verified with it when the call started: its txid, without asking Horizon or the platform again.
   // - Landed: if the payment was open for it, this instance guards the payment before reading the platform again
-  //   (kept for 24 h only if that read fails); the platform's view
+  //   (the guard is never forgotten: completePayment with its txid lifts it); the platform's view
   //   decides. Another transaction held by this instance: both may have paid. Platform unreadable, or completed
   //   without a transaction: unknown_error, can't be read. Cancelled, or linked to another transaction:
   //   landed_unlinked (it paid outside the payment), and no guard is left. Otherwise (linked to it, or to nothing, or completed with it):
@@ -731,6 +731,11 @@ export default class PiNetwork {
       // It made no payment for sure (failed: its sequence number is used up), or the platform confirmed the payment
       // cancelled: this instance's own unconfirmed guard for it is dropped.
       if (held !== undefined && held.txid === txid && !held.confirmed && (failed || status?.cancelled)) dropOwnGuard();
+      // Completed and verified with it (Horizon lags behind the platform): it landed, done.
+      if (status?.completed && status.verified && status.txVerified === true && linksThisNow) {
+        dropOwnGuard();
+        return txid;
+      }
       if (status?.cancelled) throw new PiPaymentError("cancelled_payment", { data: { paymentId } });
       if (status?.completed) throw new PiPaymentError("already_completed", { data: { paymentId } });
       if (status?.txid != null && !linksThisNow) {
@@ -789,15 +794,9 @@ export default class PiNetwork {
         } Check the payment with getPayment before completing or paying it.`,
         data,
       });
-    // Unreadable: a guard this instance already held stays; one set above is kept for the retention period (24 h)
-    // only, since a completion during the lookup may already have come and gone.
-    if (view === undefined) {
-      if (!wasConfirmed) {
-        const entry = this.sentTransactions.get(paymentId);
-        if (entry !== undefined && entry.txid === txid) entry.confirmed = false;
-      }
-      throw cantRead();
-    }
+    // Unreadable: the guard stays (it landed, so it is never forgotten); completePayment with its txid lifts it,
+    // also when the platform answers that the payment is already completed.
+    if (view === undefined) throw cantRead();
     // From here the platform's answer decides; landed_unlinked leaves no guard: the error says it paid, and a guard
     // for a transaction the platform doesn't link to the payment would block its cancel with nothing to lift it.
     const linked = view.txid;
@@ -825,12 +824,8 @@ export default class PiNetwork {
       if (!same) throw cantRead();
       // Completed with it: done. Verified as completePayment requires, nothing is left to guard. Otherwise a guard
       // set here is kept for the retention period (24 h) only: completePayment would answer already_completed.
+      // Not verified yet: the guard stays (completePayment with it lifts it).
       if (view.verified && view.txVerified === true) dropOwnGuard();
-      else {
-        // The platform says it's completed (so it refuses another payment): kept for the retention period only.
-        const entry = this.sentTransactions.get(paymentId);
-        if (entry !== undefined && entry.txid === txid) entry.confirmed = false;
-      }
       return txid;
     }
     // Linked to it (not completed yet), or to nothing: complete the payment with it.
@@ -1017,16 +1012,32 @@ export default class PiNetwork {
       if (state.txid !== null && state.txid.toLowerCase() !== String(txid).toLowerCase()) {
         throw untrusted("transaction.txid (not the txid asked to complete)");
       }
-      // The guard is lifted only when the platform confirms the payment is completed and verified (with any
-      // transaction: a completed payment is refused anyway, so a guard for another one only stays in memory).
+      // The guard is lifted when the platform confirms the payment completed and verified: with the guarded
+      // transaction, or an unconfirmed one (a completed payment is refused anyway). A transaction Horizon confirmed
+      // that isn't the one the payment was completed with paid as well: it is kept, as a record of that.
       if (state.completed && state.verified && state.txVerified === true) {
-        this.sentTransactions.delete(paymentId);
+        const held = this.sentTransactions.get(paymentId);
+        if (held !== undefined && (!held.confirmed || held.txid.toLowerCase() === state.txid?.toLowerCase())) {
+          this.sentTransactions.delete(paymentId);
+        }
       }
       if (state.completed) this.cancelDecided(paymentId, true); // a completed payment can't be cancelled
       return response.data;
     } catch (err) {
       if (err instanceof PiPaymentError) throw err;
       if (isAxiosError<PiPaymentApiCompleteError>(err) && typeof err.response?.data?.error === "string") {
+        // The platform's decision that the payment is already completed, asked with the guarded transaction: settled.
+        const status = err.response.status ?? 0;
+        if (
+          err.response.data.error === "already_completed" &&
+          status >= 400 &&
+          status < 500 &&
+          !FORWARDED_TIMEOUT_STATUSES.has(status) &&
+          typeof txid === "string" &&
+          this.sentTransactions.get(paymentId)?.txid.toLowerCase() === txid.toLowerCase()
+        ) {
+          this.sentTransactions.delete(paymentId);
+        }
         throw new PiPaymentError(err.response.data.error, {
           messageOverride: platformMessage(err.response.data, err.response.status, COMPLETE_UNDECIDED_MESSAGE),
           data: {
