@@ -1860,20 +1860,94 @@ describe("A2U envelopeXdr on errors and resubmitPayment", () => {
     assert.equal(posted().length, 1);
   });
 
-  it("refuses an envelope whose maxTime has passed, without sending it", async (t) => {
+  it("doesn't send an envelope at its maxTime, nor ask Horizon yet: a ledger closing a little late may still include it", async (t) => {
     const err = await lostSubmit(new PiNetwork(API_KEY, appWallet.secret()));
     requests = [];
     success();
     warpClocks(t, (err.maxTime as number) * 1000 - Date.now());
     await assert.rejects(new PiNetwork(API_KEY, appWallet.secret()).resubmitPayment(PAYMENT_ID, err.envelopeXdr as string), (e: unknown) => {
       assert.ok(e instanceof PiPaymentError);
+      assert.equal(e.code, "unknown_error");
+      assert.match(e.message, /can't confirm yet whether it was included\. Nothing was sent/);
+      assert.equal(e.txid, err.txid);
+      return true;
+    });
+    assert.equal(requests.filter((r) => r.path === `/transactions/${err.txid}`).length, 0);
+    assert.equal(posted().length, 0);
+  });
+
+  it("doesn't send an envelope whose maxTime has passed; until Horizon settles it, says so with its txid", async (t) => {
+    const err = await lostSubmit(new PiNetwork(API_KEY, appWallet.secret()));
+    requests = [];
+    success();
+    const resubmit = () => new PiNetwork(API_KEY, appWallet.secret()).resubmitPayment(PAYMENT_ID, err.envelopeXdr as string);
+    const unsettled = (e: unknown) => {
+      assert.ok(e instanceof PiPaymentError);
+      assert.equal(e.code, "unknown_error");
+      assert.match(e.message, /can't confirm yet whether it was included\. Nothing was sent\. Don't submit the payment again/);
+      assert.equal(e.txid, err.txid);
+      assert.equal(e.maxTime, err.maxTime);
+      return true;
+    };
+    // Past the window, Horizon's ledgers not yet past it: a 404 proves nothing.
+    warpClocks(t, pastWindow());
+    ledgerClosedAt = new Date(((err.maxTime as number) - 1) * 1000).toISOString();
+    await assert.rejects(resubmit(), unsettled);
+    ledgerClosedAt = "2099-01-01T00:00:00Z";
+    // Horizon can't be read.
+    override = (req) => (req.path === `/transactions/${err.txid}` ? { status: 503, body: {} } : undefined);
+    await assert.rejects(resubmit(), (e: unknown) => e instanceof PiPaymentError && e.code === "unknown_error" && e.txid === err.txid);
+    override = null;
+    assert.equal(posted().length, 0);
+  });
+
+  it("past the window, says envelope_expired only when Horizon shows the transaction was never included; the payment may then be paid", async (t) => {
+    const err = await lostSubmit(new PiNetwork(API_KEY, appWallet.secret()));
+    requests = [];
+    success();
+    warpClocks(t, pastWindow());
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+    await assert.rejects(pi.resubmitPayment(PAYMENT_ID, err.envelopeXdr as string), (e: unknown) => {
+      assert.ok(e instanceof PiPaymentError);
       assert.equal(e.code, "envelope_expired");
-      assert.match(e.message, /can no longer be included/);
+      assert.match(e.message, /Horizon shows it wasn't included: it paid nothing/);
       assert.equal(e.txid, err.txid);
       assert.equal(e.maxTime, err.maxTime);
       return true;
     });
+    assert.equal(requests.filter((r) => r.path === `/transactions/${err.txid}`).length, 2, "looked up again after the ledger check");
     assert.equal(posted().length, 0);
+    // Nothing was paid: the same instance may pay the payment.
+    assert.match(await pi.submitPayment(PAYMENT_ID), /^[0-9a-f]{64}$/);
+    assert.equal(posted().length, 1);
+  });
+
+  it("past the window, returns the txid of an envelope that landed earlier and guards the payment, so a submit doesn't pay again", async (t) => {
+    const err = await lostSubmit(new PiNetwork(API_KEY, appWallet.secret()));
+    requests = [];
+    success();
+    warpClocks(t, pastWindow());
+    override = (req) =>
+      req.path === `/transactions/${err.txid}`
+        ? {
+            status: 200,
+            body: {
+              successful: true,
+              hash: err.txid,
+              source_account: appWallet.publicKey(),
+              memo_type: "text",
+              memo: PAYMENT_ID,
+              envelope_xdr: err.envelopeXdr,
+              result_xdr: paymentSuccessResultXdr(),
+            },
+          }
+        : undefined;
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+    assert.equal(await pi.resubmitPayment(PAYMENT_ID, err.envelopeXdr as string), err.txid);
+    const refused = (code: string) => (e: unknown) => e instanceof PiPaymentError && e.code === code && e.txid === err.txid;
+    await assert.rejects(pi.submitPayment(PAYMENT_ID), refused("payment_already_has_linked_txid"));
+    await assert.rejects(pi.cancelPayment(PAYMENT_ID), refused("payment_tx_present"));
+    assert.equal(posted().length, 0, "nothing was sent");
   });
 
   it("refuses an envelope that isn't this wallet's signed transaction for this payment, without sending anything", async () => {
@@ -2617,6 +2691,30 @@ describe("A2U cancelPayment when Horizon's history may not reach the transaction
 });
 
 describe("A2U platform answers: naming what is wrong, and completions without transaction.verified", () => {
+  it("names a platform error's code (and a failed verification's reason) when the platform sends no error_message", async () => {
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+    const txid = "ab".repeat(32);
+    override = (req) =>
+      req.path.endsWith("/complete") ? { status: 400, body: { error: "verification_failed", verification_error: "tx_parsing_failed" } } : undefined;
+    await assert.rejects(pi.completePayment(PAYMENT_ID, txid), (err: unknown) => {
+      assert.ok(err instanceof PiPaymentError);
+      assert.equal(err.code, "verification_failed");
+      assert.equal(err.message, "The Pi Platform refused the request: verification_failed (tx_parsing_failed).");
+      assert.equal(err.verificationError, "tx_parsing_failed");
+      return true;
+    });
+    override = (req) => (req.path === `/v2/payments/${PAYMENT_ID}` ? { status: 400, body: { error: "some_new_code" } } : undefined);
+    await assert.rejects(pi.getPayment(PAYMENT_ID), (err: unknown) => {
+      assert.ok(err instanceof PiPaymentError);
+      assert.equal(err.code, "some_new_code");
+      assert.equal(err.message, "The Pi Platform refused the request: some_new_code.");
+      return true;
+    });
+    // The platform's own message is kept.
+    override = (req) => (req.path.endsWith("/complete") ? { status: 400, body: { error: "verification_failed", error_message: "custom" } } : undefined);
+    await assert.rejects(pi.completePayment(PAYMENT_ID, txid), (err: unknown) => err instanceof PiPaymentError && err.message === "custom");
+  });
+
   it("names the missing or invalid field of an untrusted platform answer, without any of its values", async () => {
     const plantedValue = "planted-value-that-must-not-be-echoed";
     const flags = payment().status;
