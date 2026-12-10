@@ -767,12 +767,23 @@ export default class PiNetwork {
         data,
       });
     }
-    // Landed. Another transaction this instance holds for the payment may have paid too.
+    // Landed: this instance records it for good (a confirmed guard for it).
+    const record = () =>
+      this.sentTransactions.set(paymentId, {
+        txid,
+        transaction,
+        validUntilMs: maxTimeMs + INCLUSION_GRACE_MS,
+        validUntilMono: performance.now(),
+        maxTimeMs,
+        network: payment.network,
+        confirmed: true,
+      });
+    // Another transaction this instance holds for the payment may have paid too.
     if (held !== undefined && held.txid !== txid) {
-      // The payment is paid (by this one, maybe by both): the held entry is kept for good, like a landed one. Not when
-      // the platform completed and verified the payment with this one: that settles it, and the held one is lifted
-      // by that completion (or kept by Horizon confirming it).
-      if (!completedWithIt) held.confirmed = true;
+      // The payment is paid (by this one, maybe by both): this one is recorded for good in place of the held one
+      // (which may never have landed; any guard refuses another payment). Not when the platform completed and
+      // verified the payment with this one: that settles it, and the held one is lifted by that completion.
+      if (!completedWithIt) record();
       throw new PiPaymentError("payment_already_has_linked_txid", {
         messageOverride: `This instance holds another transaction for the payment (the txid on this error), and this envelope's transaction (${txid}) landed as well: both may have paid. Look both up before completing.`,
         data: this.sentData(paymentId, held),
@@ -783,17 +794,7 @@ export default class PiNetwork {
     // leaves it recorded. A guard already confirmed stays confirmed. Not when the platform completed and verified the
     // payment with it (settled); landed_unlinked below drops it.
     const wasConfirmed = held?.confirmed === true;
-    if (!wasConfirmed && !completedWithIt) {
-      this.sentTransactions.set(paymentId, {
-        txid,
-        transaction,
-        validUntilMs: maxTimeMs + INCLUSION_GRACE_MS,
-        validUntilMono: performance.now(),
-        maxTimeMs,
-        network: payment.network,
-        confirmed: true,
-      });
-    }
+    if (!wasConfirmed && !completedWithIt) record();
     // Completed and verified with it when the call started: done, nothing to read again or to guard.
     if (completedWithIt) {
       dropOwnGuard();
@@ -1064,8 +1065,9 @@ export default class PiNetwork {
         ) {
           const held = this.sentTransactions.get(paymentId);
           if (held !== undefined) {
-            let settledWith = namedTxid(err.response.data, paymentId);
-            if (held.confirmed && settledWith?.toLowerCase() !== held.txid.toLowerCase()) {
+            // The answer's own payment isn't trusted to say verified: a confirmed guard needs the platform's read.
+            let settledWith: string | undefined;
+            if (held.confirmed) {
               try {
                 const now = await withDeadline(this.getPayment(paymentId), config.PI_BACKEND_HORIZON_TIMEOUT_MS);
                 const state = readPaymentState(now);
@@ -1451,8 +1453,9 @@ export default class PiNetwork {
         if ("problem" in read) throw untrusted(read.problem);
         const state = read;
         this.cancelDecided(paymentId, state.cancelled || state.completed, askedAt);
-        // The guard is lifted only when the platform confirms the payment is cancelled.
-        if (state.cancelled) this.sentTransactions.delete(paymentId);
+        // The guard is lifted only when the platform confirms the payment is cancelled, and only an unconfirmed one:
+        // another call may have found its transaction on chain meanwhile.
+        if (state.cancelled && this.sentTransactions.get(paymentId)?.confirmed === false) this.sentTransactions.delete(paymentId);
         return response.data;
       } finally {
         const left = (this.cancelsInFlight.get(paymentId) ?? 1) - 1;
@@ -1473,7 +1476,9 @@ export default class PiNetwork {
         const code = (err.response?.data as { error?: string }).error;
         this.cancelDecided(paymentId, code === "already_completed" || code === "cancelled_payment", askedAt);
         // Already cancelled, the platform's decision: as a cancel it confirms, it lifts the guard.
-        if (code === "cancelled_payment") this.sentTransactions.delete(paymentId);
+        if (code === "cancelled_payment" && this.sentTransactions.get(paymentId)?.confirmed === false) {
+          this.sentTransactions.delete(paymentId);
+        }
       }
       // Not marked if another cancel for the payment got a decision since this one was sent.
       let marked = false;
