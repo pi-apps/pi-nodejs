@@ -308,7 +308,11 @@ try {
   // envelope_expired: this transaction made no payment and can no longer be included. Unless another process or
   //   instance may have sent another one for the payment, submit it again, or
   //   cancelPayment(paymentId, { envelopeXdr: stored.envelopeXdr }).
-  // unknown_error with the txid: Horizon can't tell yet (just after maxTime, or behind). Call resubmitPayment later.
+  // unknown_error with the txid: Horizon can't tell yet (just after maxTime, or behind). Call resubmitPayment later,
+  //   unless the message says this Horizon no longer keeps history back to the window: then asking it again won't
+  //   help, so look the txid up on a Horizon with full history.
+  // payment_already_has_linked_txid: the platform closed the payment with another transaction, and this one landed
+  //   too (both paid). Don't complete with it.
   // Horizon's result code (e.g. tx_bad_seq): this copy wasn't included, but an earlier one may have been. Look it up.
 }
 ```
