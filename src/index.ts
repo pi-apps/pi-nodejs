@@ -235,6 +235,8 @@ const TLS_FAILURE_CODES = new Set([
   "SELF_SIGNED_CERT_IN_CHAIN",
   "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
   "UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
+  "UNABLE_TO_GET_ISSUER_CERT",
+  "EPROTO",
 ]);
 // 4xx statuses a gateway answers after it may have forwarded the request (a timeout, a closed client).
 const FORWARDED_TIMEOUT_STATUSES = new Set([408, 499]);
@@ -382,7 +384,7 @@ export default class PiNetwork {
         throw new PiPaymentError(err.response?.data.error, {
           messageOverride: platformMessage(err.response.data, err.response.status, CREATE_UNDECIDED_MESSAGE),
           data: {
-            status: err.response.status,
+            httpStatus: err.response.status,
             ...(err.response.data.error === "ongoing_payment_found" ? { payment: err.response.data.payment } : undefined),
           },
         });
@@ -395,7 +397,7 @@ export default class PiNetwork {
         sent &&
         isAxiosError(err) &&
         !(err.response === undefined
-          ? NOT_CONNECTED_CODES.has(err.code ?? "") || /^(ERR_TLS_|CERT_)/.test(err.code ?? "") || TLS_FAILURE_CODES.has(err.code ?? "")
+          ? NOT_CONNECTED_CODES.has(err.code ?? "") || /^(ERR_TLS_|ERR_SSL_|CERT_)/.test(err.code ?? "") || TLS_FAILURE_CODES.has(err.code ?? "")
           : err.response.status >= 400 && err.response.status < 500 && !FORWARDED_TIMEOUT_STATUSES.has(err.response.status));
       throw new PiPaymentError("unknown_error", reached ? { messageOverride: CREATE_UNDECIDED_MESSAGE } : undefined);
     }
@@ -640,15 +642,16 @@ export default class PiNetwork {
   // - Horizon can't tell yet (within 10 s of maxTime, ledgers not past it, an answer that can't be trusted, pruned
   //   history): unknown_error with the txid (naming the platform's refusal, if any).
   // - A failed record: it made no payment; this instance's own unconfirmed guard for it is dropped. The platform's
-  //   refusal if any (unless it links this very transaction), else envelope_expired saying so.
+  //   refusal if any (unless it links this very transaction), then another transaction this instance holds, else
+  //   envelope_expired saying so.
   // - Not found: the platform's refusal if any (but envelope_expired, saying not to complete with it, if the platform
   //   links this very transaction), then another transaction this instance holds, else envelope_expired (a guard
   //   this instance holds stays: a lagging replica can miss a landed transaction).
-  // - Landed: this instance guards the payment before reading the platform (unless the platform confirms it closed),
-  //   and the platform's view
+  // - Landed (or completed with it and verified on the platform): this instance guards the payment before reading
+  //   the platform (unless the platform had closed it otherwise), and the platform's view
   //   decides. Another transaction held by this instance: both may have paid. Platform unreadable, or completed
   //   without a transaction: unknown_error, can't be read. Cancelled, or linked to another transaction:
-  //   landed_unlinked (it paid outside the payment). Otherwise (linked to it, or to nothing, or completed with it):
+  //   landed_unlinked (it paid outside the payment), and no guard is left. Otherwise (linked to it, or to nothing, or completed with it):
   //   its txid, to complete the payment with.
   private settleExpired = async (
     paymentId: string,
@@ -663,7 +666,12 @@ export default class PiNetwork {
     // This instance already knows it is on chain (its submit or a cancel's lookup confirmed it): no lookup, which a
     // lagging replica could contradict.
     const known = this.sentTransactions.get(paymentId);
-    let onChain = known !== undefined && known.txid === txid && known.confirmed;
+    // The platform already completed the payment with it, verified on chain: it landed (a lagging Horizon replica
+    // isn't asked to contradict that).
+    const read = readPaymentState(payment);
+    const completedWithIt =
+      !("problem" in read) && read.completed && read.verified && read.txVerified === true && read.txid?.toLowerCase() === txid.toLowerCase();
+    let onChain = (known !== undefined && known.txid === txid && known.confirmed) || completedWithIt;
     let failed = false;
     if (!onChain) {
       // A ledger that closes a little late can still include it.
@@ -714,6 +722,8 @@ export default class PiNetwork {
       }
       // Not found: this envelope paid nothing the platform doesn't know of, so its refusal stands. Without one,
       // a guard this instance holds stays: only the platform's decision lifts it (as after any lost answer).
+      // A cancellation the platform confirms lifts this instance's own guard for it.
+      if (refusal?.code === "cancelled_payment" && held?.txid === txid) dropOwnGuard();
       const linksThisOne = refusal?.code === "payment_already_has_linked_txid" && refusal.txid?.toLowerCase() === txid.toLowerCase();
       if (refusal !== undefined && !linksThisOne) throw refusal;
       heldOther();
@@ -735,9 +745,14 @@ export default class PiNetwork {
     }
     // It landed: this instance guards the payment now, before the platform is read, so a completePayment that
     // confirms the payment meanwhile lifts the guard (and isn't undone afterwards). A guard already confirmed stays
-    // confirmed.
+    // confirmed. Not when the platform had already closed the payment otherwise (cancelled, completed, or linked to
+    // another transaction): no completion with this transaction can come to lift it.
     const wasConfirmed = held?.confirmed === true;
-    if (!wasConfirmed) {
+    const closedOtherwise =
+      refusal !== undefined &&
+      refusal.code !== "unknown_error" &&
+      !(refusal.code === "payment_already_has_linked_txid" && refusal.txid?.toLowerCase() === txid.toLowerCase());
+    if (!wasConfirmed && !closedOtherwise) {
       this.sentTransactions.set(paymentId, {
         txid,
         transaction,
@@ -765,6 +780,8 @@ export default class PiNetwork {
       });
     // Unreadable: the payment stays guarded (a completion or a cancel the platform confirms lifts it).
     if (view === undefined) throw cantRead();
+    // From here the platform's answer decides; landed_unlinked leaves no guard: the error says it paid, and a guard
+    // for a transaction the platform doesn't link to the payment would block its cancel with nothing to lift it.
     const linked = view.txid;
     const same = linked !== null && linked.toLowerCase() === txid.toLowerCase();
     // Cancelled (which the platform confirms): this transaction paid outside the payment; nothing left to guard.
@@ -780,16 +797,19 @@ export default class PiNetwork {
         data: { ...data, ...(linked !== null ? { linkedTxid: linked } : {}) },
       });
     }
-    // Linked to another transaction: this one paid outside the payment. The guard stays until the platform confirms
-    // the payment completed or cancelled (with any transaction).
-    if (linked !== null && !same) throw new PiPaymentError("landed_unlinked", { data: { ...data, linkedTxid: linked } });
+    // Linked to another transaction: this one paid outside the payment.
+    if (linked !== null && !same) {
+      dropOwnGuard();
+      throw new PiPaymentError("landed_unlinked", { data: { ...data, linkedTxid: linked } });
+    }
     if (view.completed) {
       // Completed without a transaction: an answer that can't be trusted.
       if (!same) throw cantRead();
       // Completed with it: done. Verified as completePayment requires, nothing is left to guard. Otherwise a guard
       // set here is kept for the retention period (24 h) only: completePayment would answer already_completed.
       if (view.verified && view.txVerified === true) dropOwnGuard();
-      else if (!wasConfirmed) {
+      else {
+        // The platform says it's completed (so it refuses another payment): kept for the retention period only.
         const entry = this.sentTransactions.get(paymentId);
         if (entry !== undefined && entry.txid === txid) entry.confirmed = false;
       }
@@ -993,7 +1013,7 @@ export default class PiNetwork {
           messageOverride: platformMessage(err.response.data, err.response.status, COMPLETE_UNDECIDED_MESSAGE),
           data: {
             ...known?.data,
-            status: err.response.status,
+            httpStatus: err.response.status,
             ...(err.response.data.error === "verification_failed"
               ? { verificationError: err.response.data.verification_error }
               : undefined),
@@ -1021,7 +1041,7 @@ export default class PiNetwork {
       ) {
         throw new PiPaymentError(err.response.data.error, {
           messageOverride: platformMessage(err.response.data, err.response.status),
-          data: { status: err.response.status },
+          data: { httpStatus: err.response.status },
         });
       }
       throw new PiPaymentError("unknown_error");
@@ -1407,7 +1427,7 @@ export default class PiNetwork {
           // The hash this instance holds for the payment goes along, to settle it.
           data: {
             paymentId,
-            status: err.response.status,
+            httpStatus: err.response.status,
             // The hash held when the call started (with its maxTime), else the one the platform names on the payment.
             ...heldData,
             txid: heldTxid ?? namedTxid(err.response.data, paymentId),
@@ -1452,7 +1472,7 @@ export default class PiNetwork {
       ) {
         throw new PiPaymentError(err.response.data.error as PiPaymentErrorCode, {
           messageOverride: platformMessage(err.response.data, err.response.status),
-          data: { status: err.response.status },
+          data: { httpStatus: err.response.status },
         });
       }
       throw new PiPaymentError("unknown_error");

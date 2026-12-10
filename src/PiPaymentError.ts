@@ -134,9 +134,10 @@ export interface PiPaymentErrorAdditionalData {
     verificationError?: string;
     // landed_unlinked: the transaction the platform links to the payment, if any.
     linkedTxid?: string;
-    // An error the Pi Platform answered: its HTTP status. A 5xx, a gateway's 408/499, and for a cancel a 4xx that
+    // An error the Pi Platform answered: its HTTP status (not named `status`, which Express and Koa error handlers
+    // would send to the app's own client). A 5xx, a gateway's 408/499, and for a cancel a 4xx that
     // isn't one of its refusals (401, 429) aren't decisions: the request may have been applied (the message says).
-    status?: number;
+    httpStatus?: number;
   };
   messageOverride?: string;
 }
@@ -150,7 +151,7 @@ export interface IPiPaymentError {
   envelopeXdr?: string;
   verificationError?: string;
   linkedTxid?: string;
-  status?: number;
+  httpStatus?: number;
 }
 
 export class PiPaymentError extends Error implements IPiPaymentError {
@@ -162,7 +163,7 @@ export class PiPaymentError extends Error implements IPiPaymentError {
   public envelopeXdr?: string;
   public verificationError?: string;
   public linkedTxid?: string;
-  public status?: number;
+  public httpStatus?: number;
 
   constructor(code: PiPaymentErrorCode, data?: PiPaymentErrorAdditionalData) {
     super(
@@ -176,6 +177,6 @@ export class PiPaymentError extends Error implements IPiPaymentError {
     if (data?.data?.envelopeXdr !== undefined) this.envelopeXdr = data.data.envelopeXdr;
     this.verificationError = data?.data?.verificationError;
     if (data?.data?.linkedTxid !== undefined) this.linkedTxid = data.data.linkedTxid;
-    if (data?.data?.status !== undefined) this.status = data.data.status;
+    if (data?.data?.httpStatus !== undefined) this.httpStatus = data.data.httpStatus;
   }
 }
