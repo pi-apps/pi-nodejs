@@ -2280,6 +2280,7 @@ describe("A2U envelopeXdr on errors and resubmitPayment", () => {
       assert.equal(e.code, "payment_already_has_linked_txid");
       assert.equal(e.txid, held.txid);
       assert.ok(e.message.includes(older.txid as string) && /both may have paid/.test(e.message));
+      assert.match(e.message, /now guards the payment with this envelope's transaction instead/);
       return true;
     });
     // The payment is paid: the landed one is recorded for good, in place of the held one (which may never land).
@@ -2588,6 +2589,39 @@ describe("A2U envelopeXdr on errors and resubmitPayment", () => {
         : undefined;
     await assert.rejects(pi.resubmitPayment(PAYMENT_ID, older.envelopeXdr as string), both);
     assert.deepEqual([entry()?.txid, entry()?.confirmed], [held, true]);
+    // The older one, found landed above, is kept alongside: the completion with the held one puts it in its place.
+    override = (req) =>
+      req.path.endsWith("/complete") ? { status: 200, body: closedWith(held, "completed") } : undefined;
+    await pi.completePayment(PAYMENT_ID, held);
+    assert.deepEqual([entry()?.txid, entry()?.confirmed], [older.txid, true]);
+  });
+
+  it("a resubmission doesn't share a running submission of another transaction: it checks its own envelope after it", async () => {
+    const older = await lostSubmit(new PiNetwork(API_KEY, appWallet.secret()));
+    success();
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+    override = (req) =>
+      req.method === "GET" && req.path === `/accounts/${appWallet.publicKey()}`
+        ? (() => {
+            const replace = override;
+            override = null;
+            try {
+              const reply = route(req);
+              return { ...reply, body: { ...(reply.body as object), sequence: String(BigInt(SEQUENCE) + 5n) } };
+            } finally {
+              override = replace;
+            }
+          })()
+        : undefined;
+    const ok = submitReply;
+    submitReply = (body) => ({ ...ok(body), delayMs: 200 });
+    const submitting = pi.submitPayment(PAYMENT_ID);
+    const sent = () => (pi as unknown as { sentTransactions: Map<string, unknown> }).sentTransactions.get(PAYMENT_ID);
+    while (sent() === undefined) await new Promise((r) => setTimeout(r, 5));
+    const resubmitting = pi.resubmitPayment(PAYMENT_ID, older.envelopeXdr as string);
+    const held = await submitting;
+    assert.notEqual(held, older.txid);
+    await assert.rejects(resubmitting, (e: unknown) => e instanceof PiPaymentError && e.code === "payment_already_has_linked_txid" && e.txid === held);
   });
 
   it("a transaction cancelPayment finds on chain is recorded again if another call lifted its guard meanwhile", async (t) => {
