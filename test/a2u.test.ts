@@ -2691,6 +2691,20 @@ describe("A2U cancelPayment when Horizon's history may not reach the transaction
 });
 
 describe("A2U platform answers: naming what is wrong, and completions without transaction.verified", () => {
+  it("gives the platform codes the SDK raises itself a message, not \"Unknown error\"", async () => {
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+    const flags = payment().status;
+    for (const [status, code, text] of [
+      [{ ...flags, cancelled: true }, "cancelled_payment", /cancelled on the Pi Platform: nothing was sent/],
+      [{ ...flags, developer_completed: true }, "already_completed", /already completed on the Pi Platform: nothing was sent/],
+    ] as const) {
+      platformPayment = { ...payment(), status };
+      await assert.rejects(pi.submitPayment(PAYMENT_ID), (err: unknown) => err instanceof PiPaymentError && err.code === code && text.test(err.message));
+    }
+    await assert.rejects(pi.getPayment(".."), (err: unknown) => err instanceof PiPaymentError && err.code === "payment_not_found" && /no payment with this identifier/.test(err.message));
+    assert.equal(requests.filter((r) => r.method === "POST" && r.path === "/transactions").length, 0);
+  });
+
   it("names a platform error's code (and a failed verification's reason) when the platform sends no error_message", async () => {
     const pi = new PiNetwork(API_KEY, appWallet.secret());
     const txid = "ab".repeat(32);
