@@ -213,6 +213,9 @@ const NOT_RESENT_MESSAGE =
 // may still be included until its maxTime, or is being submitted right now (then the error has no txid yet).
 const TX_PRESENT_MESSAGE =
   "A transaction for this payment is on chain, may still be included, or is being submitted: complete the payment with its txid once known, or cancel only after its maxTime if it never lands.";
+// A resubmission past the envelope's window whose outcome Horizon can't settle yet.
+const EXPIRED_UNSETTLED_MESSAGE =
+  "The transaction's validity window has passed, but Horizon can't confirm yet whether it was included. Nothing was sent. Don't submit the payment again: call resubmitPayment with the same envelope later, or look the txid up on Horizon.";
 const CANCEL_UNDECIDED_MESSAGE =
   "The platform's answer to the cancel was lost, late (a platform request is aborted after 20 s) or unreadable: the payment may have been cancelled. Check it with getPayment before calling cancelPayment again.";
 
@@ -228,6 +231,15 @@ type SentCheck = {
   payment?: PaymentDTO;
   data: { paymentId: string; txid: string; maxTime?: number; envelopeXdr?: string };
   onChain?: () => void;
+};
+
+// The message of a Pi Platform error answer: its own error_message, else one naming its code (and, for a failed
+// verification, the platform's reason), so a code the SDK has no text for isn't reported as "Unknown error".
+const platformMessage = (data: { error: string; error_message?: unknown; verification_error?: unknown }): string => {
+  if (typeof data.error_message === "string" && data.error_message !== "") return data.error_message;
+  const code = data.error.slice(0, 100);
+  const reason = typeof data.verification_error === "string" && data.verification_error !== "" ? ` (${data.verification_error.slice(0, 100)})` : "";
+  return `The Pi Platform refused the request: ${code}${reason}.`;
 };
 
 // The cancel refusals the platform documents. Only these are its decision about the cancel; any other 4xx (an
@@ -314,7 +326,7 @@ export default class PiNetwork {
 
       if (isAxiosError<PiPaymentApiCreateError>(err) && typeof err.response?.data?.error === "string") {
         throw new PiPaymentError(err.response?.data.error, {
-          messageOverride: err.response.data.error_message,
+          messageOverride: platformMessage(err.response.data),
           data:
             err.response.data.error === "ongoing_payment_found" ? { payment: err.response.data.payment } : undefined,
         });
@@ -501,13 +513,66 @@ export default class PiNetwork {
       // ahead of the network's only refuses earlier; one behind gets Horizon's tx_too_late.)
       const maxTimeMs = Number(transaction.timeBounds?.maxTime) * 1000;
       if (Number.isFinite(maxTimeMs) && maxTimeMs > 0 && Date.now() >= maxTimeMs) {
-        throw new PiPaymentError("envelope_expired", { data: this.sentData(paymentId, { txid, maxTimeMs, transaction }) });
+        return await this.settleExpired(paymentId, payment, transaction, txid, maxTimeMs);
       }
     } catch (err) {
       if (err instanceof PiPaymentError) throw err;
       throw new PiPaymentError("unknown_error", { messageOverride: NOT_RESENT_MESSAGE });
     }
     return this.sendSigned(paymentId, transaction, payment.network, this.getHorizonClient(payment.network), true);
+  };
+
+  // A resubmitted envelope whose window has passed can't be sent, but it may have landed earlier: Horizon is asked,
+  // as cancelPayment asks it about a stored transaction. On chain: this instance guards the payment as if it had sent
+  // it, and its txid is returned (complete the payment with it). Not on chain, conclusively: envelope_expired, and
+  // the payment may be submitted again. Can't tell yet (Horizon behind the window, or an answer that can't be
+  // trusted): unknown_error with the txid, and nothing is sent.
+  private settleExpired = async (
+    paymentId: string,
+    payment: PaymentDTO,
+    transaction: StellarSdk.Transaction,
+    txid: string,
+    maxTimeMs: number
+  ): Promise<string> => {
+    const data = this.sentData(paymentId, { txid, maxTimeMs, transaction }) ?? { paymentId, txid };
+    // A ledger that closes a little late can still include it.
+    if (Date.now() < maxTimeMs + INCLUSION_GRACE_MS) {
+      throw new PiPaymentError("unknown_error", { messageOverride: EXPIRED_UNSETTLED_MESSAGE, data });
+    }
+    let onChain = false;
+    try {
+      await this.checkSentOnHorizon({
+        txid,
+        maxTimeMs,
+        network: payment.network,
+        expected: transaction,
+        data,
+        onChain: () => (onChain = true),
+      });
+    } catch (err) {
+      if (!onChain) {
+        if (err instanceof PiPaymentError && err.code === "payment_tx_present") {
+          throw new PiPaymentError("unknown_error", { messageOverride: EXPIRED_UNSETTLED_MESSAGE, data });
+        }
+        throw err;
+      }
+      const earlier = this.sentTransactions.get(paymentId);
+      if (earlier !== undefined && earlier.txid !== txid && earlier.confirmed) {
+        throw new PiPaymentError("payment_already_has_linked_txid", { data: this.sentData(paymentId, earlier) });
+      }
+      const endMs = maxTimeMs + INCLUSION_GRACE_MS;
+      this.sentTransactions.set(paymentId, {
+        txid,
+        transaction,
+        validUntilMs: endMs,
+        validUntilMono: performance.now(),
+        maxTimeMs,
+        network: payment.network,
+        confirmed: true,
+      });
+      return txid;
+    }
+    throw new PiPaymentError("envelope_expired", { data });
   };
 
   // The transaction in a signed envelope, if it is one this wallet signed for this payment: a single native payment
@@ -701,7 +766,7 @@ export default class PiNetwork {
       if (err instanceof PiPaymentError) throw err;
       if (isAxiosError<PiPaymentApiCompleteError>(err) && typeof err.response?.data?.error === "string") {
         throw new PiPaymentError(err.response.data.error, {
-          messageOverride: err.response.data.error_message,
+          messageOverride: platformMessage(err.response.data),
           data: {
             ...known?.data,
             ...(err.response.data.error === "verification_failed"
@@ -730,7 +795,7 @@ export default class PiNetwork {
         typeof err.response?.data?.error === "string"
       ) {
         throw new PiPaymentError(err.response.data.error, {
-          messageOverride: err.response.data.error_message,
+          messageOverride: platformMessage(err.response.data),
         });
       }
       throw new PiPaymentError("unknown_error");
@@ -1092,7 +1157,7 @@ export default class PiNetwork {
       if (err instanceof PiPaymentError) throw err;
       if (isAxiosError<PiPaymentApiCancelError>(err) && typeof err.response?.data?.error === "string") {
         throw new PiPaymentError(err.response.data.error, {
-          messageOverride: err.response.data.error_message,
+          messageOverride: platformMessage(err.response.data),
           // The hash this instance holds for the payment goes along, to settle it.
           data: {
             paymentId,
@@ -1139,7 +1204,7 @@ export default class PiNetwork {
         typeof err.response?.data?.error === "string"
       ) {
         throw new PiPaymentError(err.response.data.error as PiPaymentErrorCode, {
-          messageOverride: err.response.data.error_message,
+          messageOverride: platformMessage(err.response.data),
         });
       }
       throw new PiPaymentError("unknown_error");
