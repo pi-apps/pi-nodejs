@@ -224,6 +224,12 @@ const markPruned = (err: PiPaymentError): PiPaymentError => {
 // asking that Horizon again won't help.
 const EXPIRED_PRUNED_MESSAGE =
   "The transaction's validity window has passed, and this Horizon no longer keeps history back to it, so it can't show whether it was included. Nothing was sent. Don't submit the payment again: look the txid up on a Horizon with full history (or another source).";
+// A 5xx answer to createPayment: the payment may have been created.
+const CREATE_UNDECIDED_MESSAGE =
+  "The platform's answer to the payment's creation was an error it may have applied: the payment may exist. Look for it with getIncompleteServerPayments before creating it again.";
+// A payment held back by a cancelPayment that got no decision from the platform.
+const CANCEL_UNSETTLED_BLOCKS_MESSAGE =
+  "An earlier cancelPayment for this payment got no decision from the platform: it may still be applied, so nothing was sent. Call cancelPayment again (or check the payment with getPayment) before paying it.";
 // A payment id the SDK refuses before any request ("", ".", "..", or one a URL can't carry).
 const INVALID_ID_MESSAGE = "Not a valid payment identifier: the Pi Platform wasn't asked.";
 // A resubmission past the envelope's window whose outcome Horizon can't settle yet.
@@ -352,7 +358,7 @@ export default class PiNetwork {
 
       if (isAxiosError<PiPaymentApiCreateError>(err) && typeof err.response?.data?.error === "string") {
         throw new PiPaymentError(err.response?.data.error, {
-          messageOverride: platformMessage(err.response.data, err.response.status),
+          messageOverride: platformMessage(err.response.data, err.response.status, CREATE_UNDECIDED_MESSAGE),
           data:
             err.response.data.error === "ongoing_payment_found" ? { payment: err.response.data.payment } : undefined,
         });
@@ -368,6 +374,8 @@ export default class PiNetwork {
   // Entries are dropped GUARD_RETENTION_MS after the transaction's validity window, except those Horizon confirmed
   // (see pruneExpired).
   // `transaction` is absent only for a transaction cancelPayment found on chain from a stored txid (always confirmed).
+  // Completions the platform confirmed, per payment: a lookup that was running meanwhile doesn't re-guard the payment.
+  private completions = new Map<string, number>();
   private sentTransactions = new Map<string, { txid: string; transaction?: StellarSdk.Transaction; validUntilMs: number; validUntilMono: number; maxTimeMs: number; network: NetworkPassphrase; confirmed: boolean }>();
   private cancelsInFlight = new Map<string, number>();
   // cancelPayment calls still checking a payment's transaction (on Horizon) before asking the platform, per payment.
@@ -491,7 +499,9 @@ export default class PiNetwork {
     }
     if (status.developer_completed) throw new PiPaymentError("already_completed", { data: { paymentId } });
     // An earlier cancel request got no decision: it may still be applied. Call cancelPayment again to settle it.
-    if (this.cancelsUnsettled.has(paymentId)) throw new PiPaymentError("unknown_error", { data: { paymentId } });
+    if (this.cancelsUnsettled.has(paymentId)) {
+      throw new PiPaymentError("unknown_error", { messageOverride: CANCEL_UNSETTLED_BLOCKS_MESSAGE, data: { paymentId } });
+    }
     return payment;
   };
 
@@ -569,6 +579,7 @@ export default class PiNetwork {
     // A ledger that closes a little late can still include it.
     if (Date.now() < maxTimeMs + INCLUSION_GRACE_MS) throw unsettled();
     let onChain = false;
+    const completionsBefore = this.completions.get(paymentId) ?? 0;
     try {
       await this.checkSentOnHorizon({
         txid,
@@ -587,6 +598,8 @@ export default class PiNetwork {
         }
         throw unsettled();
       }
+      // The payment was completed while Horizon was asked: nothing is left to guard.
+      if ((this.completions.get(paymentId) ?? 0) !== completionsBefore) return txid;
       const earlier = this.sentTransactions.get(paymentId);
       if (earlier !== undefined && earlier.txid !== txid) {
         throw new PiPaymentError("payment_already_has_linked_txid", { data: this.sentData(paymentId, earlier) });
@@ -795,7 +808,10 @@ export default class PiNetwork {
       if (state.completed && state.verified && state.txVerified === true && state.txid?.toLowerCase() === this.sentTransactions.get(paymentId)?.txid.toLowerCase()) {
         this.sentTransactions.delete(paymentId);
       }
-      if (state.completed) this.cancelDecided(paymentId, true); // a completed payment can't be cancelled
+      if (state.completed) {
+        this.cancelDecided(paymentId, true); // a completed payment can't be cancelled
+        this.completions.set(paymentId, (this.completions.get(paymentId) ?? 0) + 1);
+      }
       return response.data;
     } catch (err) {
       if (err instanceof PiPaymentError) throw err;
@@ -1192,7 +1208,9 @@ export default class PiNetwork {
       if (err instanceof PiPaymentError) throw err;
       if (isAxiosError<PiPaymentApiCancelError>(err) && typeof err.response?.data?.error === "string") {
         throw new PiPaymentError(err.response.data.error, {
-          messageOverride: platformMessage(err.response.data, err.response.status, asked ? CANCEL_UNDECIDED_MESSAGE : undefined),
+          messageOverride: decided
+            ? platformMessage(err.response.data, err.response.status)
+            : platformMessage(err.response.data, undefined, asked ? CANCEL_UNDECIDED_MESSAGE : undefined),
           // The hash this instance holds for the payment goes along, to settle it.
           data: {
             paymentId,
