@@ -2769,7 +2769,13 @@ describe("A2U envelopeXdr on errors and resubmitPayment", () => {
     platformPayment = closedWith(null, "cancelled");
     await assert.rejects(
       pi.resubmitPayment(PAYMENT_ID, err.envelopeXdr as string),
-      (e: unknown) => e instanceof PiPaymentError && e.code === "payment_already_has_linked_txid" && e.txid === otherTxid && /paid outside the payment|cancelled the payment/.test(e.message)
+      (e: unknown) =>
+        e instanceof PiPaymentError &&
+        e.code === "payment_already_has_linked_txid" &&
+        e.txid === otherTxid &&
+        e.message.includes(err.txid as string) &&
+        e.cause?.code === "landed_unlinked" &&
+        e.cause.txid === err.txid
     );
     assert.equal(map.get(PAYMENT_ID)?.txid, otherTxid);
   });

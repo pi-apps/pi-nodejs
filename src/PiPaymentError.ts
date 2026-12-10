@@ -163,6 +163,9 @@ export class PiPaymentError extends Error implements IPiPaymentError {
   public envelopeXdr?: string;
   public verificationError?: string;
   public linkedTxid?: string;
+  // The error this one was reported in place of (resubmitPayment reports a transaction this instance holds that
+  // Horizon confirmed first; the envelope's own outcome, with its txid and code, is kept here).
+  public cause?: PiPaymentError;
   public httpStatus?: number;
 
   constructor(code: PiPaymentErrorCode, data?: PiPaymentErrorAdditionalData) {
