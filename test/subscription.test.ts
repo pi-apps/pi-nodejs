@@ -1,9 +1,9 @@
 import { afterEach, describe, it, mock } from "node:test";
 import assert from "node:assert/strict";
 import * as StellarSdk from "@stellar/stellar-sdk";
-import { SmartContract } from "../src/subscription";
-import { PiSubscriptionError } from "../src/PiSubscriptionError";
-import type { ProcessMode, ProcessResult, ProcessSubmitResult } from "../src/types/subscription";
+import { SmartContract } from "../src/subscription.js";
+import { PiSubscriptionError } from "../src/PiSubscriptionError.js";
+import type { ProcessMode, ProcessResult, ProcessSubmitResult } from "../src/types/subscription.js";
 
 const { Subscription } = SmartContract;
 
@@ -329,6 +329,28 @@ describe("Subscription.process", () => {
       stubServer({ ledgerEntries: () => Promise.reject({ code: -32601, message: "method not found" }) });
       const err = await rejectsWith(Subscription.process(merchant.secret(), 7, 0, 20, options), "rpc_error");
       assert.equal(err.detail, "getLedgerEntries: method not found");
+    });
+
+    it("removes URL credentials from the error text it keeps", async () => {
+      stubServer({
+        ledgerEntries: () =>
+          Promise.reject(
+            new Error("fetch to https://user:p%40ss@rpc.example.com/rpc and HTTP://u2@other.example failed")
+          ),
+      });
+      const err = await rejectsWith(Subscription.process(merchant.secret(), 7, 0, 20, options), "rpc_error");
+      assert.equal(
+        err.detail,
+        "getLedgerEntries: fetch to https://rpc.example.com/rpc and HTTP://other.example failed"
+      );
+
+      mock.restoreAll();
+      stubServer({ send: () => Promise.reject({ code: -1, message: "lost http://user:secret@rpc.example.com/" }) });
+      const sendErr = await rejectsWith(
+        Subscription.process(merchant.secret(), 7, 0, 20, options),
+        "transaction_not_confirmed"
+      );
+      assert.equal(sendErr.detail, "lost http://rpc.example.com/");
     });
 
     it("doesn't wait forever for a request that never answers", async () => {

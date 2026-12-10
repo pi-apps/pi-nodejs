@@ -14,7 +14,8 @@ export type ProcessMode = "simulate" | "submit";
 export interface ProcessOptions {
   // "simulate" (default "submit") runs the call on the RPC server without signing or sending it.
   mode?: ProcessMode;
-  // Overrides for the Pi Testnet defaults.
+  // Overrides for the Pi Testnet defaults. Credentials in rpcUrl (https://user:password@host/) are sent as an
+  // HTTP Basic Authorization header.
   rpcUrl?: string;
   networkPassphrase?: string;
   contractAddress?: string;

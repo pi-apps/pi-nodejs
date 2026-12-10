@@ -1,6 +1,7 @@
 import * as StellarSdk from "@stellar/stellar-sdk";
-import { IntegerInput, ProcessOptions, ProcessResult, ProcessSubmitResult } from "./types/subscription";
-import { parseContractError, PiSubscriptionError, PiSubscriptionErrorCode } from "./PiSubscriptionError";
+import { IntegerInput, ProcessOptions, ProcessResult, ProcessSubmitResult } from "./types/subscription.js";
+import { parseContractError, PiSubscriptionError, PiSubscriptionErrorCode } from "./PiSubscriptionError.js";
+import { warnIfProxyIgnored } from "./proxyWarning.js";
 
 // Inclusion fee in stroops (0.01 Pi), the same as the client SDK's smart-contract calls.
 const INCLUSION_FEE = "100000";
@@ -52,6 +53,23 @@ const toHttpUrl = (value: unknown): URL | null => {
   } catch {
     return null;
   }
+};
+
+// Splits the credentials off a URL (http://user:pass@host/...). The fetch transport of the Stellar SDK refuses a URL
+// that carries them, so they're sent as an HTTP Basic Authorization header instead. Null when they aren't valid
+// percent-encoding.
+const splitCredentials = (url: URL): { url: URL; headers?: Record<string, string> } | null => {
+  if (url.username === "" && url.password === "") return { url };
+  let credentials: string;
+  try {
+    credentials = `${decodeURIComponent(url.username)}:${decodeURIComponent(url.password)}`;
+  } catch {
+    return null;
+  }
+  const bare = new URL(url.href);
+  bare.username = "";
+  bare.password = "";
+  return { url: bare, headers: { Authorization: `Basic ${Buffer.from(credentials, "utf8").toString("base64")}` } };
 };
 
 const isObject = (value: unknown): value is Record<string, unknown> =>
@@ -308,6 +326,7 @@ async function processSubscriptions(
   limit: IntegerInput,
   options: ProcessOptions = {}
 ): Promise<ProcessResult | ProcessSubmitResult> {
+  warnIfProxyIgnored();
   if (typeof merchantSecret !== "string" || !StellarSdk.StrKey.isValidEd25519SecretSeed(merchantSecret)) {
     throw new PiSubscriptionError("invalid_merchant_secret");
   }
@@ -325,8 +344,21 @@ async function processSubscriptions(
     throw new PiSubscriptionError("invalid_timeout");
   }
 
-  const rpcUrl = toHttpUrl(options.rpcUrl ?? DEFAULT_RPC_URL);
-  if (!rpcUrl) throw new PiSubscriptionError("invalid_rpc_url");
+  const rpcUrlWithCredentials = toHttpUrl(options.rpcUrl ?? DEFAULT_RPC_URL);
+  if (!rpcUrlWithCredentials) throw new PiSubscriptionError("invalid_rpc_url");
+  const rpcEndpoint = splitCredentials(rpcUrlWithCredentials);
+  if (!rpcEndpoint) {
+    throw new PiSubscriptionError("invalid_options", {
+      data: { detail: "The credentials in rpcUrl are not valid percent-encoding." },
+    });
+  }
+  const rpcUrl = rpcEndpoint.url;
+  // Credentials over plain http would cross the network in clear text: only to this machine.
+  if (rpcEndpoint.headers && rpcUrl.protocol === "http:" && !/^(localhost|127(\.\d{1,3}){3}|\[::1\])$/.test(rpcUrl.hostname)) {
+    throw new PiSubscriptionError("invalid_rpc_url", {
+      data: { detail: "Credentials in rpcUrl need https (http only to localhost, 127.0.0.0/8 or [::1])." },
+    });
+  }
   const networkPassphrase = options.networkPassphrase ?? DEFAULT_NETWORK_PASSPHRASE;
   if (typeof networkPassphrase !== "string" || networkPassphrase === "") {
     throw new PiSubscriptionError("invalid_network_passphrase");
@@ -337,7 +369,12 @@ async function processSubscriptions(
   }
 
   const keypair = StellarSdk.Keypair.fromSecret(merchantSecret);
-  const server = new StellarSdk.rpc.Server(rpcUrl.href, { allowHttp: rpcUrl.protocol === "http:" });
+  const server = new StellarSdk.rpc.Server(rpcUrl.href, {
+    allowHttp: rpcUrl.protocol === "http:",
+    headers: rpcEndpoint.headers,
+  });
+  // With credentials, a redirect is an error, not followed: the Authorization header must only reach rpcUrl's server.
+  if (rpcEndpoint.headers) server.httpClient.defaults.maxRedirects = 0;
   const account = await loadAccount(server, keypair.publicKey());
 
   const operation = new StellarSdk.Contract(contractAddress).call(

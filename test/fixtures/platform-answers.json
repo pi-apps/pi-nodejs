@@ -1,0 +1,184 @@
+{
+  "_source": "Recorded 2026-12-09 from the Pi Platform API code (pi-webapp) running locally, app-to-user payment created, read, listed as incomplete, cancelled, cancelled again, completed after the cancel, and an unknown id. User uid and wallet addresses replaced.",
+  "create": {
+    "status": 200,
+    "body": {
+      "amount": 0.01,
+      "created_at": "2026-12-09T22:42:28.768Z",
+      "direction": "app_to_user",
+      "from_address": "GBIY4Z3M6UTYN6K6WJBLBFBNHFIYLYS56JYJW4H2ZUHZWEIYR5ESFXF5",
+      "identifier": "izsLNUyh26y7OAucpoP9Jmll30sj",
+      "memo": "sdk fixture",
+      "metadata": {
+        "fixture": true
+      },
+      "network": "Pi Testnet Staging",
+      "split_recipients": null,
+      "status": {
+        "developer_approved": true,
+        "transaction_verified": false,
+        "developer_completed": false,
+        "cancelled": false,
+        "user_cancelled": false
+      },
+      "to_address": "GCCCVOLORJTGBATFEKUAVY3ZTI7YDI2NECWBGOK4GLE32PUWNBSXPKFQ",
+      "token_canonical": null,
+      "transaction": null,
+      "user_uid": "fixture-user-uid"
+    }
+  },
+  "get": {
+    "status": 200,
+    "body": {
+      "amount": 0.01,
+      "created_at": "2026-12-09T22:42:28.768Z",
+      "direction": "app_to_user",
+      "from_address": "GBIY4Z3M6UTYN6K6WJBLBFBNHFIYLYS56JYJW4H2ZUHZWEIYR5ESFXF5",
+      "identifier": "izsLNUyh26y7OAucpoP9Jmll30sj",
+      "memo": "sdk fixture",
+      "metadata": {
+        "fixture": true
+      },
+      "network": "Pi Testnet Staging",
+      "split_recipients": null,
+      "status": {
+        "developer_approved": true,
+        "transaction_verified": false,
+        "developer_completed": false,
+        "cancelled": false,
+        "user_cancelled": false
+      },
+      "to_address": "GCCCVOLORJTGBATFEKUAVY3ZTI7YDI2NECWBGOK4GLE32PUWNBSXPKFQ",
+      "token_canonical": null,
+      "transaction": null,
+      "user_uid": "fixture-user-uid"
+    }
+  },
+  "incomplete": {
+    "status": 200,
+    "body": {
+      "incomplete_server_payments": [
+        {
+          "amount": 0.01,
+          "created_at": "2026-12-09T22:42:28.768Z",
+          "direction": "app_to_user",
+          "from_address": "GBIY4Z3M6UTYN6K6WJBLBFBNHFIYLYS56JYJW4H2ZUHZWEIYR5ESFXF5",
+          "identifier": "izsLNUyh26y7OAucpoP9Jmll30sj",
+          "memo": "sdk fixture",
+          "metadata": {
+            "fixture": true
+          },
+          "network": "Pi Testnet Staging",
+          "split_recipients": null,
+          "status": {
+            "developer_approved": true,
+            "transaction_verified": false,
+            "developer_completed": false,
+            "cancelled": false,
+            "user_cancelled": false
+          },
+          "to_address": "GCCCVOLORJTGBATFEKUAVY3ZTI7YDI2NECWBGOK4GLE32PUWNBSXPKFQ",
+          "token_canonical": null,
+          "transaction": null,
+          "user_uid": "fixture-user-uid"
+        }
+      ]
+    }
+  },
+  "cancel": {
+    "status": 200,
+    "body": {
+      "amount": 0.01,
+      "created_at": "2026-12-09T22:42:28.768Z",
+      "direction": "app_to_user",
+      "from_address": "GBIY4Z3M6UTYN6K6WJBLBFBNHFIYLYS56JYJW4H2ZUHZWEIYR5ESFXF5",
+      "identifier": "izsLNUyh26y7OAucpoP9Jmll30sj",
+      "memo": "sdk fixture",
+      "metadata": {
+        "fixture": true
+      },
+      "network": "Pi Testnet Staging",
+      "split_recipients": null,
+      "status": {
+        "developer_approved": true,
+        "transaction_verified": false,
+        "developer_completed": false,
+        "cancelled": true,
+        "user_cancelled": false
+      },
+      "to_address": "GCCCVOLORJTGBATFEKUAVY3ZTI7YDI2NECWBGOK4GLE32PUWNBSXPKFQ",
+      "token_canonical": null,
+      "transaction": null,
+      "user_uid": "fixture-user-uid"
+    }
+  },
+  "cancelAgain": {
+    "status": 400,
+    "body": {
+      "error": "cancelled_payment",
+      "error_message": "This payment has already been cancelled.",
+      "payment": {
+        "amount": 0.01,
+        "created_at": "2026-12-09T22:42:28.768Z",
+        "direction": "app_to_user",
+        "from_address": "GBIY4Z3M6UTYN6K6WJBLBFBNHFIYLYS56JYJW4H2ZUHZWEIYR5ESFXF5",
+        "identifier": "izsLNUyh26y7OAucpoP9Jmll30sj",
+        "memo": "sdk fixture",
+        "metadata": {
+          "fixture": true
+        },
+        "network": "Pi Testnet Staging",
+        "split_recipients": null,
+        "status": {
+          "developer_approved": true,
+          "transaction_verified": false,
+          "developer_completed": false,
+          "cancelled": true,
+          "user_cancelled": false
+        },
+        "to_address": "GCCCVOLORJTGBATFEKUAVY3ZTI7YDI2NECWBGOK4GLE32PUWNBSXPKFQ",
+        "token_canonical": null,
+        "transaction": null,
+        "user_uid": "fixture-user-uid"
+      }
+    }
+  },
+  "getMissing": {
+    "status": 404,
+    "body": {
+      "error": "payment_not_found",
+      "error_message": "No payment found with this identifier"
+    }
+  },
+  "completeCancelled": {
+    "status": 400,
+    "body": {
+      "error": "cancelled_payment",
+      "error_message": "This payment has been cancelled and cannot be completed.",
+      "payment": {
+        "amount": 0.01,
+        "created_at": "2026-12-09T22:42:28.768Z",
+        "direction": "app_to_user",
+        "from_address": "GBIY4Z3M6UTYN6K6WJBLBFBNHFIYLYS56JYJW4H2ZUHZWEIYR5ESFXF5",
+        "identifier": "izsLNUyh26y7OAucpoP9Jmll30sj",
+        "memo": "sdk fixture",
+        "metadata": {
+          "fixture": true
+        },
+        "network": "Pi Testnet Staging",
+        "split_recipients": null,
+        "status": {
+          "developer_approved": true,
+          "transaction_verified": false,
+          "developer_completed": false,
+          "cancelled": true,
+          "user_cancelled": false
+        },
+        "to_address": "GCCCVOLORJTGBATFEKUAVY3ZTI7YDI2NECWBGOK4GLE32PUWNBSXPKFQ",
+        "token_canonical": null,
+        "transaction": null,
+        "user_uid": "fixture-user-uid"
+      }
+    }
+  }
+}
