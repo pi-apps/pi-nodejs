@@ -461,6 +461,20 @@ export default class PiNetwork {
     );
   };
 
+  // A transaction other than this one that this instance holds for the payment and Horizon confirmed.
+  private heldConfirmedOther = (paymentId: string, txid: string): SentEntry | undefined => {
+    const now = this.sentTransactions.get(paymentId);
+    if (now === undefined) return undefined;
+    return [now, ...(now.others ?? [])].find((e) => e.confirmed && e.txid.toLowerCase() !== txid.toLowerCase());
+  };
+
+  private paidByHeld = (paymentId: string, paid: SentEntry): PiPaymentError =>
+    new PiPaymentError("payment_already_has_linked_txid", {
+      messageOverride:
+        "This instance holds a transaction for the payment that Horizon confirmed on chain (the txid on this error): the payment is paid. Nothing was sent; settle that transaction.",
+      data: this.sentData(paymentId, paid),
+    });
+
   // Whether this instance knows the transaction landed: confirmed on top, or among the others it holds.
   private knownLanded = (paymentId: string, txid: string): boolean => {
     const now = this.sentTransactions.get(paymentId);
@@ -540,7 +554,18 @@ export default class PiNetwork {
     }
   };
 
-  public submitPayment = (paymentId: string): Promise<string> => this.runSubmission(paymentId, this.submitPaymentOnce);
+  // It doesn't share a running resubmission's outcome (which is about that envelope): it waits for it, then runs its
+  // own checks.
+  public submitPayment = async (paymentId: string): Promise<string> => {
+    for (
+      let running = typeof paymentId === "string" ? this.submissionsInFlight.get(paymentId) : undefined;
+      running !== undefined && this.resubmittingEnvelope.has(paymentId);
+      running = this.submissionsInFlight.get(paymentId)
+    ) {
+      await running.catch(() => undefined);
+    }
+    return this.runSubmission(paymentId, this.submitPaymentOnce);
+  };
 
   // Sends again the signed envelope an error gave (PiPaymentError.envelopeXdr), e.g. after a restart, when this
   // instance no longer remembers the transaction. Nothing new is signed: the envelope must be a transaction this
@@ -731,7 +756,11 @@ export default class PiNetwork {
         expired = { txid, maxTimeMs: Number.isFinite(maxTimeMs) && maxTimeMs > 0 ? maxTimeMs : Infinity };
       }
       if (refusal !== undefined) {
-        if (expired === undefined) throw refusal;
+        if (expired === undefined) {
+          // A transaction this instance holds that Horizon confirmed is said first: the payment is paid.
+          const paid = this.heldConfirmedOther(paymentId, txid);
+          throw paid !== undefined ? this.paidByHeld(paymentId, paid) : refusal;
+        }
       } else if (expired === undefined) {
         // This instance sent another transaction for the payment: it may still land, so this one must not be sent.
         // (An expired one isn't sent: it is looked up, and settleExpired says if both may have paid.)
@@ -838,10 +867,11 @@ export default class PiNetwork {
       }
     };
     if (!onChain) {
-      // Not landed. What closes or holds the payment comes first, by its status now (else as read when the call
-      // started; not by which refusal the payment's read raised first): cancelled, completed, linked to another
-      // transaction, an undecided cancel; then another transaction this instance holds (settle that one).
-      const status = (await readNow()) ?? initial;
+      // Not landed. A transaction this instance holds that Horizon confirmed comes first (the payment is paid);
+      // then what closes or holds the payment, by its status now (not by which refusal the payment's read raised
+      // first): cancelled, completed, linked to another transaction, an undecided cancel; then another transaction
+      // this instance holds (settle that one). A status that can't be read now decides nothing.
+      const status = await readNow();
       const linksThisNow = status?.txid != null && status.txid.toLowerCase() === txid.toLowerCase();
       // It made no payment for sure (failed: its sequence number is used up): this instance's own unconfirmed guard
       // for it is dropped. A payment that reads cancelled doesn't (not found may be a lagging replica): a cancel the
@@ -852,6 +882,12 @@ export default class PiNetwork {
       if (failed && below?.others !== undefined) {
         const kept = below.others.filter((e) => e.confirmed || e.txid.toLowerCase() !== txid.toLowerCase());
         below.others = kept.length > 0 ? kept : undefined;
+      }
+      if (status === undefined) {
+        throw new PiPaymentError("unknown_error", {
+          messageOverride: `${failed ? EXPIRED_FAILED_MESSAGE : (defaultMessage("envelope_expired") as string)} The platform's answer about the payment can't be read now, so nothing else is decided: nothing was sent; call resubmitPayment again later.`,
+          data,
+        });
       }
       // Completed and verified with it: Horizon lags (not found), done. A failed record contradicts the platform.
       if (status?.completed && status.verified && status.txVerified === true && linksThisNow) {
@@ -868,6 +904,8 @@ export default class PiNetwork {
         dropOwnGuard();
         return txid;
       }
+      const paid = this.heldConfirmedOther(paymentId, txid);
+      if (paid !== undefined) throw this.paidByHeld(paymentId, paid);
       if (status?.cancelled) throw new PiPaymentError("cancelled_payment", { data: { paymentId } });
       // Completed with it (not verified) while Horizon has its failed record: the two disagree, as above.
       if (status?.completed && linksThisNow && failed) {

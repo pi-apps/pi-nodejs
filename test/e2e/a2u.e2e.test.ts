@@ -1531,7 +1531,12 @@ const suite = (flavor: Flavor) => {
       // The restarted instance now guards the payment: a rebuilt transaction is refused.
       expectError(L(), await settle(() => restarted.submitPayment(PAYMENT_ID)), { code: "payment_already_has_linked_txid", txid: err.txid });
       expectOk(await settle(() => restarted.completePayment(PAYMENT_ID, err.txid)));
-      expectPaymentClosed(L(), await settle(() => mkPi(L()).resubmitPayment(PAYMENT_ID, err.envelopeXdr)), err.txid);
+      // Completed and verified with this very envelope: a new instance resubmitting it gets its txid back, and
+      // nothing is sent (the payment is closed: no second payment).
+      assert.equal(expectOk(await settle(() => mkPi(L()).resubmitPayment(PAYMENT_ID, err.envelopeXdr))), err.txid);
+      assert.deepEqual(hashesPosted(), [err.txid, err.txid, err.txid], "nothing posted for the completed payment");
+      // A rebuilt transaction is still refused.
+      expectPaymentClosed(L(), await settle(() => mkPi(L()).submitPayment(PAYMENT_ID)), err.txid);
       assert.equal(successfulPaymentsFor(PAYMENT_ID).length, 1);
     });
     test(`${tag} RESTART RECOVERY never landed (503): a new instance resubmits the envelope -> it lands once; a third instance resubmitting gets the same txid, no second payment`, async () => {
