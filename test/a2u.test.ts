@@ -613,7 +613,7 @@ describe("A2U submitPayment against a Horizon stub", () => {
     }
   });
 
-  it("lifts the guard on completePayment only for the transaction that was sent, and rejects malformed states", async () => {
+  it("lifts the guard on a completePayment the platform confirms (verified), and rejects malformed states and answers about another transaction", async () => {
     const pi = new PiNetwork(API_KEY, appWallet.secret());
     const txid = await pi.submitPayment(PAYMENT_ID);
     const completedWith = (transaction: unknown, flag: unknown = true) =>
@@ -2299,6 +2299,57 @@ describe("A2U envelopeXdr on errors and resubmitPayment", () => {
     assert.equal(posted().length, 0);
   });
 
+  it("past the window, keeps a confirmed guard confirmed when the platform can't be read; a completion meanwhile, or with the linked transaction, lifts the guard", async (t) => {
+    // submitPayment confirmed the transaction; its completion's answer was lost.
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+    const txid = await pi.submitPayment(PAYMENT_ID);
+    const envelopeXdr = postedTransaction().toEnvelope().toXDR("base64");
+    const sent = () => (pi as unknown as { sentTransactions: Map<string, { txid: string; confirmed: boolean }> }).sentTransactions.get(PAYMENT_ID);
+    assert.equal(sent()?.confirmed, true);
+    warpClocks(t, pastWindow());
+    // Horizon isn't asked (known on chain); the platform's read after it fails.
+    let reads = 0;
+    override = (req) =>
+      req.method === "GET" && req.path === `/v2/payments/${PAYMENT_ID}` && ++reads > 1 ? { status: 503, body: {} } : undefined;
+    await assert.rejects(pi.resubmitPayment(PAYMENT_ID, envelopeXdr), (e: unknown) => e instanceof PiPaymentError && /can't be read/.test(e.message));
+    assert.equal(sent()?.confirmed, true, "not downgraded: it isn't forgotten after 24 h");
+    // A completion that lands while the platform is read after the lookup lifts the guard for good.
+    const completed = {
+      ...payment(),
+      status: { ...payment().status, developer_completed: true, transaction_verified: true },
+      transaction: { txid, verified: true, _link: "" },
+    };
+    reads = 0;
+    override = (req) =>
+      req.method === "GET" && req.path === `/v2/payments/${PAYMENT_ID}` && ++reads > 1
+        ? { status: 200, body: payment(), delayMs: 200 }
+        : req.path.endsWith("/complete")
+          ? { status: 200, body: completed }
+          : undefined;
+    const resubmitting = pi.resubmitPayment(PAYMENT_ID, envelopeXdr);
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    await pi.completePayment(PAYMENT_ID, txid);
+    assert.equal(await resubmitting, txid);
+    assert.equal(sent(), undefined, "the completion's lift isn't undone");
+  });
+
+  it("past the window, a landed envelope linked elsewhere is guarded until the platform confirms the linked transaction's completion", async (t) => {
+    const err = await lostSubmit(new PiNetwork(API_KEY, appWallet.secret()));
+    success();
+    warpClocks(t, pastWindow());
+    const linkedTxid = "f".repeat(64);
+    platformPayment = closedWith(linkedTxid, "linked");
+    override = (req) => (req.path === `/transactions/${err.txid}` ? { status: 200, body: landedRecord(err) } : undefined);
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+    await assert.rejects(pi.resubmitPayment(PAYMENT_ID, err.envelopeXdr as string), landedUnlinked(err, linkedTxid));
+    const sent = () => (pi as unknown as { sentTransactions: Map<string, unknown> }).sentTransactions.get(PAYMENT_ID);
+    assert.ok(sent() !== undefined);
+    const completed = { ...closedWith(linkedTxid, "completed") };
+    override = (req) => (req.path.endsWith("/complete") ? { status: 200, body: completed } : undefined);
+    await pi.completePayment(PAYMENT_ID, linkedTxid);
+    assert.equal(sent(), undefined);
+  });
+
   it("refuses a resubmission for a closed payment with the platform's refusal, even when this instance holds another transaction", async () => {
     const pi = new PiNetwork(API_KEY, appWallet.secret());
     const err = await lostSubmit(pi);
@@ -3194,6 +3245,15 @@ describe("A2U platform answers: naming what is wrong, and completions without tr
     await assert.rejects(
       pi.createPayment({ amount: 1, memo: "m", metadata: {}, uid: "u" }),
       (err: unknown) => err instanceof PiPaymentError && err.code === "internal_error" && /may exist.*getIncompleteServerPayments/.test(err.message)
+    );
+    // A cancel answered with a gateway's 408 may have been applied.
+    override = (req) => (req.path.endsWith("/cancel") ? { status: 408, body: { error: "cancelled_payment" } } : undefined);
+    await assert.rejects(pi.cancelPayment(PAYMENT_ID), (err: unknown) => err instanceof PiPaymentError && err.status === 408 && /may have been cancelled/.test(err.message) && !/most likely didn't/.test(err.message));
+    override = null;
+    // Metadata that can't be serialized fails before sending: nothing says the payment may exist.
+    await assert.rejects(
+      pi.createPayment({ amount: 1, memo: "m", metadata: { n: 1n }, uid: "u" }),
+      (err: unknown) => err instanceof PiPaymentError && err.code === "unknown_error" && !/may exist/.test(err.message)
     );
     // A gateway's 408 may come after the request was forwarded: not a refusal.
     override = (req) => (req.path.endsWith("/complete") ? { status: 408, body: { error: "timeout" } } : undefined);
