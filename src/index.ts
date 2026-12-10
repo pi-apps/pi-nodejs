@@ -189,9 +189,8 @@ const FULL_HISTORY_ELDER_LEDGER = 2;
 // How long this instance keeps remembering a sent transaction (and a cancel that got no decision) after the
 // transaction's validity window has ended. Never less than the window: the guard stays while the transaction may
 // still be included. After that, the memory is dropped as after a restart, so a long-running server doesn't keep
-// every unsettled payment forever. A transaction Horizon confirmed is never dropped: the platform settling the payment
-// (completion, cancellation) lifts it, and one other than the transaction the payment was completed with stays, as
-// a record that it paid as well.
+// every unsettled payment forever. A transaction Horizon confirmed is never dropped (see pruneExpired for what lifts
+// it); one other than the transaction the payment was completed with stays, as a record that it paid as well.
 const GUARD_RETENTION_MS = 24 * 60 * 60 * 1000;
 const PRUNE_INTERVAL_MS = 60_000;
 
@@ -448,9 +447,10 @@ export default class PiNetwork {
 
   // Forgets sent transactions and undecided cancels GUARD_RETENTION_MS after the transaction's validity window, by
   // both clocks, unless a call for the payment is running. At most once per PRUNE_INTERVAL_MS.
-  // A transaction Horizon confirmed is never forgotten: the payment is paid, and only completePayment (or a cancel the
-  // platform confirms) may lift its guard. Forgetting it would let cancelPayment cancel a paid payment unchecked and
-  // submitPayment pay it again.
+  // A transaction Horizon confirmed is never forgotten: the payment is paid. Only completePayment (a verified
+  // completion with it, or already_completed when the payment was completed with it) or resubmitPayment
+  // (landed_unlinked, or the payment completed and verified with it) lifts its guard. Forgetting it would let
+  // cancelPayment cancel a paid payment unchecked and submitPayment pay it again.
   private pruneExpired = (): void => {
     const mono = performance.now();
     if (mono - this.lastPruneMono < PRUNE_INTERVAL_MS) return;
@@ -647,15 +647,16 @@ export default class PiNetwork {
   //   read when the call started): completed and verified with it, its txid (Horizon lags); else cancelled_payment, already_completed, or
   //   payment_already_has_linked_txid for another linked transaction; then an undecided cancel's refusal; then
   //   another transaction this instance holds; else envelope_expired (failed: it made no payment; linked to this
-  //   very transaction: don't complete with it unless found). This instance's own unconfirmed guard for it is
-  //   dropped when it failed, the payment is cancelled, or completed and verified with it; otherwise it stays (a
-  //   lagging replica can miss a landed transaction).
+  //   very transaction: don't complete with it unless found); a failed record while the platform shows the payment
+  //   completed and verified with it: unknown_error (they disagree). This instance's own unconfirmed guard for it
+  //   is dropped when it failed, or the payment is completed and verified with it; otherwise it stays (a lagging
+  //   replica can miss a landed transaction).
   // - Completed and verified with it when the call started: its txid, without asking Horizon or the platform again
   //   (no guard; another transaction this instance holds: both may have paid).
   // - Landed: this instance records it for good (a confirmed guard) before reading the platform again; the
   //   platform's view decides. Another transaction held by this instance: both may have paid (that one is kept for
-  //   good). Platform unreadable, or completed without it: unknown_error, can't be read (the guard stays).
-  //   Cancelled, or linked to another transaction: landed_unlinked (it paid outside the payment), and no guard is
+  //   good). Platform unreadable, or completed without a transaction: unknown_error, can't be read (the guard
+  //   stays). Cancelled, or linked (or completed) with another transaction: landed_unlinked (it paid outside the payment), and no guard is
   //   left. Otherwise (linked to it, or to nothing, or completed with it): its txid, to complete the payment with
   //   (completed and verified: no guard is left).
   private settleExpired = async (
@@ -728,9 +729,10 @@ export default class PiNetwork {
       // transaction, an undecided cancel; then another transaction this instance holds (settle that one).
       const status = (await readNow()) ?? initial;
       const linksThisNow = status?.txid != null && status.txid.toLowerCase() === txid.toLowerCase();
-      // It made no payment for sure (failed: its sequence number is used up), or the platform confirmed the payment
-      // cancelled: this instance's own unconfirmed guard for it is dropped.
-      if (held !== undefined && held.txid === txid && !held.confirmed && (failed || status?.cancelled)) dropOwnGuard();
+      // It made no payment for sure (failed: its sequence number is used up): this instance's own unconfirmed guard
+      // for it is dropped. A payment that reads cancelled doesn't (not found may be a lagging replica): a cancel the
+      // platform answers lifts it.
+      if (held !== undefined && held.txid === txid && !held.confirmed && failed) dropOwnGuard();
       // Completed and verified with it: Horizon lags (not found), done. A failed record contradicts the platform.
       if (status?.completed && status.verified && status.txVerified === true && linksThisNow) {
         if (failed) {
@@ -939,8 +941,8 @@ export default class PiNetwork {
       ) {
         // Horizon confirmed the inclusion: the payment is paid, and a later lookup that can't find it (a lagging
         // replica) must never lead to cancelling it.
-        // Also when the guard was lifted meanwhile (a completion with another transaction): it is recorded again,
-        // since it paid.
+        // Also when the guard was lifted meanwhile (by a completion): it is recorded again, since it paid; a
+        // completePayment answering already_completed lifts it once the platform shows the payment completed with it.
         const entry = this.sentTransactions.get(paymentId);
         if (entry) entry.confirmed = true;
         else {
@@ -1049,7 +1051,9 @@ export default class PiNetwork {
     } catch (err) {
       if (err instanceof PiPaymentError) throw err;
       if (isAxiosError<PiPaymentApiCompleteError>(err) && typeof err.response?.data?.error === "string") {
-        // The platform's decision that the payment is already completed, asked with the guarded transaction: settled.
+        // The platform's decision that the payment is already completed: an unconfirmed guard is lifted (a completed
+        // payment is refused anyway); a confirmed one only when the payment was completed with it (named in the
+        // answer, or read from the platform), else it paid as well and is kept, as a record of that.
         const status = err.response.status ?? 0;
         if (
           err.response.data.error === "already_completed" &&
@@ -1058,16 +1062,26 @@ export default class PiNetwork {
           !FORWARDED_TIMEOUT_STATUSES.has(status) &&
           typeof txid === "string"
         ) {
-          // A confirmed one is kept unless the platform names it as the payment's transaction: completed with
-          // another, it paid as well (kept as a record of that).
           const held = this.sentTransactions.get(paymentId);
-          const named = namedTxid(err.response.data, paymentId);
-          if (
-            held !== undefined &&
-            held.txid.toLowerCase() === txid.toLowerCase() &&
-            (!held.confirmed || named?.toLowerCase() === txid.toLowerCase())
-          ) {
-            this.sentTransactions.delete(paymentId);
+          if (held !== undefined) {
+            let settledWith = namedTxid(err.response.data, paymentId);
+            if (held.confirmed && settledWith?.toLowerCase() !== held.txid.toLowerCase()) {
+              try {
+                const now = await withDeadline(this.getPayment(paymentId), config.PI_BACKEND_HORIZON_TIMEOUT_MS);
+                const state = readPaymentState(now);
+                if (!("problem" in state) && state.completed && state.verified && state.txVerified === true) {
+                  settledWith = state.txid ?? undefined;
+                }
+              } catch {
+                // Can't be read: the guard stays.
+              }
+            }
+            if (
+              this.sentTransactions.get(paymentId) === held &&
+              (!held.confirmed || settledWith?.toLowerCase() === held.txid.toLowerCase())
+            ) {
+              this.sentTransactions.delete(paymentId);
+            }
           }
         }
         throw new PiPaymentError(err.response.data.error, {
