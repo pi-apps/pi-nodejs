@@ -449,6 +449,18 @@ export default class PiNetwork {
     now.others = [...rest, { ...entry, confirmed: true, others: undefined }];
   };
 
+  // Whether the platform shows the payment completed and verified with this transaction.
+  private completedWith = (payment: PaymentDTO, txid: string): boolean => {
+    const state = readPaymentState(payment);
+    return (
+      !("problem" in state) &&
+      state.completed &&
+      state.verified &&
+      state.txVerified === true &&
+      state.txid?.toLowerCase() === txid.toLowerCase()
+    );
+  };
+
   // Whether this instance knows the transaction landed: confirmed on top, or among the others it holds.
   private knownLanded = (paymentId: string, txid: string): boolean => {
     const now = this.sentTransactions.get(paymentId);
@@ -712,9 +724,12 @@ export default class PiNetwork {
       // ahead of the network's only refuses earlier; one behind gets Horizon's tx_too_late.)
       const maxTimeMs = Number(transaction.timeBounds?.maxTime) * 1000;
       if (Number.isFinite(maxTimeMs) && maxTimeMs > 0 && Date.now() >= maxTimeMs) expired = { txid, maxTimeMs };
-      // Known to have landed (on top or among the others held): settled as a landed envelope, also within its
-      // window, without sending it again or refusing it for another held transaction.
-      else if (this.knownLanded(paymentId, txid)) expired = { txid, maxTimeMs: Number.isFinite(maxTimeMs) && maxTimeMs > 0 ? maxTimeMs : Infinity };
+      // Known to have landed (on top or among the others held), or the payment completed and verified with it:
+      // settled as a landed envelope, also within its window, without sending it again or refusing it for the
+      // platform's link to it or another held transaction.
+      else if (this.knownLanded(paymentId, txid) || this.completedWith(payment, txid)) {
+        expired = { txid, maxTimeMs: Number.isFinite(maxTimeMs) && maxTimeMs > 0 ? maxTimeMs : Infinity };
+      }
       if (refusal !== undefined) {
         if (expired === undefined) throw refusal;
       } else if (expired === undefined) {
@@ -854,6 +869,14 @@ export default class PiNetwork {
         return txid;
       }
       if (status?.cancelled) throw new PiPaymentError("cancelled_payment", { data: { paymentId } });
+      // Completed with it (not verified) while Horizon has its failed record: the two disagree, as above.
+      if (status?.completed && linksThisNow && failed) {
+        throw new PiPaymentError("unknown_error", {
+          messageOverride:
+            "Horizon has a failed record of this transaction, but the platform shows the payment completed with it: the two disagree. Look the txid up on Horizon and check the payment with getPayment.",
+          data: { paymentId, txid },
+        });
+      }
       if (status?.completed) throw new PiPaymentError("already_completed", { data: { paymentId } });
       if (status?.txid != null && !linksThisNow) {
         throw new PiPaymentError("payment_already_has_linked_txid", { data: { paymentId, txid: status.txid } });
@@ -928,22 +951,31 @@ export default class PiNetwork {
     const linked = view.txid;
     const same = linked !== null && linked.toLowerCase() === txid.toLowerCase();
     // Cancelled (which the platform confirms): this transaction paid outside the payment; nothing left to guard.
+    // Another transaction this instance still holds for the payment (after this one's guard is lifted) is named too.
+    const alsoHeld = (message: string) => {
+      const next = this.sentTransactions.get(paymentId);
+      return next !== undefined && next.txid !== txid
+        ? `${message} This instance also holds another transaction for the payment (${next.txid}): look it up too.`
+        : message;
+    };
     if (view.cancelled) {
       dropOwnGuard();
       throw new PiPaymentError("landed_unlinked", {
-        ...(same
-          ? {
-              messageOverride:
-                "The platform cancelled the payment, although this envelope's transaction (txid), which it links to the payment, landed on chain: it paid. Don't pay the payment again, reconcile this transaction.",
-            }
-          : {}),
+        messageOverride: alsoHeld(
+          same
+            ? "The platform cancelled the payment, although this envelope's transaction (txid), which it links to the payment, landed on chain: it paid. Don't pay the payment again, reconcile this transaction."
+            : (defaultMessage("landed_unlinked") as string)
+        ),
         data: { ...data, ...(linked !== null ? { linkedTxid: linked } : {}) },
       });
     }
     // Linked to another transaction: this one paid outside the payment.
     if (linked !== null && !same) {
       dropOwnGuard();
-      throw new PiPaymentError("landed_unlinked", { data: { ...data, linkedTxid: linked } });
+      throw new PiPaymentError("landed_unlinked", {
+        messageOverride: alsoHeld(defaultMessage("landed_unlinked") as string),
+        data: { ...data, linkedTxid: linked },
+      });
     }
     if (view.completed) {
       // Completed without a transaction: an answer that can't be trusted.
