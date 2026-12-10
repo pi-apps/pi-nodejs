@@ -2707,6 +2707,49 @@ describe("A2U envelopeXdr on errors and resubmitPayment", () => {
     await assert.rejects(pi.resubmitPayment(PAYMENT_ID, err.envelopeXdr as string), (e: unknown) => e instanceof PiPaymentError && e.code === "envelope_expired");
   });
 
+  it("within its window, an envelope the platform completed and verified the payment with resolves with its txid, nothing sent", async () => {
+    const err = await lostSubmit(new PiNetwork(API_KEY, appWallet.secret()));
+    success();
+    platformPayment = closedWith(err.txid as string, "completed");
+    requests = [];
+    assert.equal(await new PiNetwork(API_KEY, appWallet.secret()).resubmitPayment(PAYMENT_ID, err.envelopeXdr as string), err.txid);
+    assert.equal(posted().length, 0);
+  });
+
+  it("past the window, a failed record while the payment is completed (not verified) with it: unknown_error, they disagree", async (t) => {
+    const err = await lostSubmit(new PiNetwork(API_KEY, appWallet.secret()));
+    success();
+    warpClocks(t, pastWindow());
+    platformPayment = payment();
+    override = (req) =>
+      req.path === `/transactions/${err.txid}`
+        ? ((platformPayment = {
+            ...closedWith(err.txid as string, "completed"),
+            transaction: { txid: err.txid as string, verified: false, _link: "" },
+            status: { ...payment().status, developer_completed: true },
+          }),
+          { status: 200, body: { ...landedRecord(err), successful: false, result_xdr: badSeqResultXdr() } })
+        : undefined;
+    await assert.rejects(
+      new PiNetwork(API_KEY, appWallet.secret()).resubmitPayment(PAYMENT_ID, err.envelopeXdr as string),
+      (e: unknown) => e instanceof PiPaymentError && e.code === "unknown_error" && /the two disagree/.test(e.message)
+    );
+  });
+
+  it("landed_unlinked names another transaction this instance still holds", async () => {
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+    const err = await lostSubmit(pi);
+    type Entry = { txid: string; confirmed: boolean; others?: Entry[] };
+    const map = (pi as unknown as { sentTransactions: Map<string, Entry> }).sentTransactions;
+    const own = map.get(PAYMENT_ID) as Entry;
+    const otherTxid = "e".repeat(64);
+    map.set(PAYMENT_ID, { ...own, confirmed: true, others: [{ ...own, txid: otherTxid, confirmed: true, others: undefined }] });
+    success();
+    platformPayment = closedWith(null, "cancelled");
+    await assert.rejects(pi.resubmitPayment(PAYMENT_ID, err.envelopeXdr as string), (e: unknown) => e instanceof PiPaymentError && e.code === "landed_unlinked" && e.message.includes(otherTxid));
+    assert.equal(map.get(PAYMENT_ID)?.txid, otherTxid);
+  });
+
   it("pruning drops an unconfirmed transaction kept below a confirmed one once its window and the retention period are over", async (t) => {
     const pi = new PiNetwork(API_KEY, appWallet.secret());
     await lostSubmit(pi);

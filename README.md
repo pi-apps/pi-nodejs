@@ -315,7 +315,8 @@ try {
   //   unless the message says this Horizon no longer keeps history back to the window: then asking it again won't
   //   help, so look the txid up on a Horizon with full history.
   // payment_already_has_linked_txid: the platform links another transaction (err.txid) to the payment, or this
-  //   instance holds one: settle that one. Within maxTime this envelope wasn't sent (it may still land, so keep it);
+  //   instance holds one: settle that one. (If err.txid is this envelope's own txid, the platform links this one:
+  //   complete the payment with it once it is on chain.) Within maxTime this envelope wasn't sent (it may still land, so keep it);
   //   past maxTime it wasn't found on chain. With a message saying both may have paid: this instance holds another
   //   transaction (err.txid) and this envelope landed too.
   // Horizon's result code (e.g. tx_bad_seq): this copy wasn't included, but an earlier one may have been. Look it up.
