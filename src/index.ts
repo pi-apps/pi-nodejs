@@ -449,6 +449,12 @@ export default class PiNetwork {
     now.others = [...rest, { ...entry, confirmed: true, others: undefined }];
   };
 
+  // Whether this instance knows the transaction landed: confirmed on top, or among the others it holds.
+  private knownLanded = (paymentId: string, txid: string): boolean => {
+    const now = this.sentTransactions.get(paymentId);
+    return now !== undefined && [now, ...(now.others ?? [])].some((e) => e.confirmed && e.txid.toLowerCase() === txid.toLowerCase());
+  };
+
   // Lifts this guard (when it is still the one held): the next transaction known to have landed, if any, takes its
   // place.
   private liftGuard = (paymentId: string, entry: SentEntry): void => {
@@ -549,7 +555,7 @@ export default class PiNetwork {
   private aloneOrRefused = (paymentId: string, txid: string): string => {
     const now = this.sentTransactions.get(paymentId);
     if (now === undefined) return txid;
-    const other = now.txid.toLowerCase() !== txid.toLowerCase() ? now : now.others?.[0];
+    const other = now.txid.toLowerCase() !== txid.toLowerCase() ? now : (now.others?.find((e) => e.confirmed) ?? now.others?.[0]);
     if (other !== undefined) throw this.bothMayHavePaid(paymentId, txid, other);
     return txid;
   };
@@ -706,6 +712,9 @@ export default class PiNetwork {
       // ahead of the network's only refuses earlier; one behind gets Horizon's tx_too_late.)
       const maxTimeMs = Number(transaction.timeBounds?.maxTime) * 1000;
       if (Number.isFinite(maxTimeMs) && maxTimeMs > 0 && Date.now() >= maxTimeMs) expired = { txid, maxTimeMs };
+      // Known to have landed (on top or among the others held): settled as a landed envelope, also within its
+      // window, without sending it again or refusing it for another held transaction.
+      else if (this.knownLanded(paymentId, txid)) expired = { txid, maxTimeMs: Number.isFinite(maxTimeMs) && maxTimeMs > 0 ? maxTimeMs : Infinity };
       if (refusal !== undefined) {
         if (expired === undefined) throw refusal;
       } else if (expired === undefined) {
@@ -759,7 +768,6 @@ export default class PiNetwork {
     const withRefusal = (message: string) => (refusal !== undefined ? `${message} (The platform: ${refusal.message})` : message);
     // This instance already knows it is on chain (its submit or a cancel's lookup confirmed it): no lookup, which a
     // lagging replica could contradict.
-    const known = this.sentTransactions.get(paymentId);
     // The platform already completed the payment with it, verified on chain: it landed (a lagging Horizon replica
     // isn't asked to contradict that).
     // What the platform said about the payment when the call started (readable: untrusted answers were refused).
@@ -768,9 +776,7 @@ export default class PiNetwork {
     const linksThis = initial?.txid != null && initial.txid.toLowerCase() === txid.toLowerCase();
     const completedWithIt = initial !== undefined && initial.completed && initial.verified && initial.txVerified === true && linksThis;
     // Known to have landed: confirmed on top, or among the others this instance holds.
-    const knownLanded =
-      known !== undefined && [known, ...(known.others ?? [])].some((e) => e.confirmed && e.txid.toLowerCase() === txid.toLowerCase());
-    let onChain = knownLanded || completedWithIt;
+    let onChain = this.knownLanded(paymentId, txid) || completedWithIt;
     let failed = false;
     if (!onChain) {
       // A ledger that closes a little late can still include it.
@@ -826,6 +832,12 @@ export default class PiNetwork {
       // for it is dropped. A payment that reads cancelled doesn't (not found may be a lagging replica): a cancel the
       // platform answers lifts it.
       if (held !== undefined && held.txid === txid && !held.confirmed && failed) dropOwnGuard();
+      // Also when it is kept unconfirmed below another transaction.
+      const below = this.sentTransactions.get(paymentId);
+      if (failed && below?.others !== undefined) {
+        const kept = below.others.filter((e) => e.confirmed || e.txid.toLowerCase() !== txid.toLowerCase());
+        below.others = kept.length > 0 ? kept : undefined;
+      }
       // Completed and verified with it: Horizon lags (not found), done. A failed record contradicts the platform.
       if (status?.completed && status.verified && status.txVerified === true && linksThisNow) {
         if (failed) {
@@ -1104,8 +1116,9 @@ export default class PiNetwork {
         // may have landed (tx_bad_seq is what a landed one gets before Horizon has it). The guard stays.
         if (resubmit) throw new PiPaymentError(resultCode as PiPaymentErrorCode, { data: held });
         // Rejected: the transaction made no payment (refused, or included and failed), so the payment may be
-        // submitted again with a new transaction.
-        this.sentTransactions.delete(paymentId);
+        // submitted again with a new transaction (its own guard is lifted, not another one's).
+        const own = this.sentTransactions.get(paymentId);
+        if (own?.txid === submittedTxid) this.liftGuard(paymentId, own);
         throw new PiPaymentError(resultCode as PiPaymentErrorCode, { data: { paymentId, txid: submittedTxid } });
       }
     }
@@ -1556,7 +1569,8 @@ export default class PiNetwork {
         this.cancelDecided(paymentId, state.cancelled || state.completed, askedAt);
         // The guard is lifted only when the platform confirms the payment is cancelled, and only an unconfirmed one:
         // another call may have found its transaction on chain meanwhile.
-        if (state.cancelled && this.sentTransactions.get(paymentId)?.confirmed === false) this.sentTransactions.delete(paymentId);
+        const current = this.sentTransactions.get(paymentId);
+        if (state.cancelled && current?.confirmed === false) this.liftGuard(paymentId, current);
         return response.data;
       } finally {
         const left = (this.cancelsInFlight.get(paymentId) ?? 1) - 1;
@@ -1577,9 +1591,8 @@ export default class PiNetwork {
         const code = (err.response?.data as { error?: string }).error;
         this.cancelDecided(paymentId, code === "already_completed" || code === "cancelled_payment", askedAt);
         // Already cancelled, the platform's decision: as a cancel it confirms, it lifts the guard.
-        if (code === "cancelled_payment" && this.sentTransactions.get(paymentId)?.confirmed === false) {
-          this.sentTransactions.delete(paymentId);
-        }
+        const current = this.sentTransactions.get(paymentId);
+        if (code === "cancelled_payment" && current?.confirmed === false) this.liftGuard(paymentId, current);
       }
       // Not marked if another cancel for the payment got a decision since this one was sent.
       let marked = false;
