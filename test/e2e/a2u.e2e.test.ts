@@ -1561,17 +1561,37 @@ const suite = (flavor: Flavor) => {
       assert.equal(posts(), before);
       assert.equal(successfulPaymentsFor(PAYMENT_ID).length, 0);
     });
-    test(`${tag} RESTART RECOVERY after the envelope's maxTime: envelope_expired with its txid and maxTime, nothing posted`, async () => {
+    test(`${tag} RESTART RECOVERY after the envelope's maxTime: unknown_error inside the 10 s grace, then envelope_expired once Horizon shows it never landed; nothing posted; the payment is then paid once`, async () => {
       fault({ step: "submit", kind: "status", status: 503, times: 1 });
       const err = expectError(L(), await settle(() => mkPi(L()).submitPayment(PAYMENT_ID)), { code: "unknown_error", txid: "signed" });
       assertSent(err);
       clearFaults();
       advanceClock(181);
       const before = posts();
-      const expired = expectError(L(), await settle(() => mkPi(L()).resubmitPayment(PAYMENT_ID, err.envelopeXdr)), { code: "envelope_expired", txid: err.txid, paymentId: PAYMENT_ID });
+      expectError(L(), await settle(() => mkPi(L()).resubmitPayment(PAYMENT_ID, err.envelopeXdr)), { code: "unknown_error", txid: err.txid });
+      advanceClock(20);
+      const pi = mkPi(L());
+      const expired = expectError(L(), await settle(() => pi.resubmitPayment(PAYMENT_ID, err.envelopeXdr)), { code: "envelope_expired", txid: err.txid, paymentId: PAYMENT_ID });
       assert.equal(expired.maxTime, err.maxTime);
       assert.equal(posts(), before);
       assert.equal(landed.size, 0);
+      // It paid nothing: the payment may be paid now, once.
+      expectOk(await settle(() => pi.submitPayment(PAYMENT_ID)));
+      assert.equal(successfulPaymentsFor(PAYMENT_ID).length, 1);
+    });
+    test(`${tag} RESTART RECOVERY after the envelope's maxTime, when it landed earlier (reply lost): resolves with its txid and guards the payment; a submit doesn't pay again; one payment`, async () => {
+      fault({ step: "submit", kind: "status", status: 504, landFirst: true, times: 1 });
+      const err = expectError(L(), await settle(() => mkPi(L()).submitPayment(PAYMENT_ID)), { code: "unknown_error", txid: "signed" });
+      assertSent(err);
+      clearFaults();
+      advanceClock(200);
+      const before = posts();
+      const restarted = mkPi(L());
+      assert.equal(expectOk(await settle(() => restarted.resubmitPayment(PAYMENT_ID, err.envelopeXdr))), err.txid);
+      expectError(L(), await settle(() => restarted.submitPayment(PAYMENT_ID)), { code: "payment_already_has_linked_txid", txid: err.txid });
+      assert.equal(posts(), before);
+      expectOk(await settle(() => restarted.completePayment(PAYMENT_ID, err.txid)));
+      assert.equal(successfulPaymentsFor(PAYMENT_ID).length, 1);
     });
     test(`${tag} RESTART RECOVERY an envelope signed by another wallet, or for another payment, is refused (envelope_mismatch), nothing posted`, async () => {
       fault({ step: "submit", kind: "status", status: 503, times: 1 });
