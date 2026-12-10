@@ -2329,14 +2329,16 @@ describe("A2U envelopeXdr on errors and resubmitPayment", () => {
       new PiNetwork(API_KEY, appWallet.secret()).resubmitPayment(PAYMENT_ID, err.envelopeXdr as string),
       (e: unknown) => e instanceof PiPaymentError && e.code === "envelope_expired" && /links this transaction to the payment: don't complete the payment with it unless you find it on chain/.test(e.message)
     );
-    // A linked answer that can't be trusted (a status flag missing): its refusal, without checking the envelope or asking Horizon.
+    // A linked answer that can't be trusted (a status flag missing): unknown_error naming its txid as linkedTxid only,
+    // without checking the envelope or asking Horizon.
     const { cancelled: _omit, ...partial } = payment().status;
     void _omit;
     platformPayment = { ...closedWith("f".repeat(64), "linked"), status: partial as PaymentDTO["status"] };
     requests = [];
     await assert.rejects(
       new PiNetwork(API_KEY, appWallet.secret()).resubmitPayment(PAYMENT_ID, err.envelopeXdr as string),
-      (e: unknown) => e instanceof PiPaymentError && e.code === "payment_already_has_linked_txid" && e.txid === "f".repeat(64)
+      (e: unknown) =>
+        e instanceof PiPaymentError && e.code === "unknown_error" && e.txid === undefined && e.linkedTxid === "f".repeat(64) && /can't be trusted/.test(e.message)
     );
     assert.equal(requests.filter((r) => r.path.startsWith("/transactions/")).length, 0);
     // After a landed envelope, an answer without its transaction field can't say the payment is open.
@@ -2903,6 +2905,47 @@ describe("A2U envelopeXdr on errors and resubmitPayment", () => {
     await assert.rejects(
       new PiNetwork(API_KEY, appWallet.secret()).resubmitPayment(PAYMENT_ID, err.envelopeXdr as string),
       (e: unknown) => e instanceof PiPaymentError && e.code === "unknown_error" && e.txid === err.txid
+    );
+  });
+
+  it("a known-landed envelope's failure under a held confirmed transaction keeps its txid in the cause", async () => {
+    const older = await lostSubmit(new PiNetwork(API_KEY, appWallet.secret()));
+    success();
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+    type Held = { txid: string; confirmed: boolean; others?: Held[] };
+    const map = (pi as unknown as { sentTransactions: Map<string, Held> }).sentTransactions;
+    const held = await laterSubmitOn(pi); // confirmed, on top
+    map.get(PAYMENT_ID)!.others = [{ ...map.get(PAYMENT_ID)!, txid: older.txid as string, confirmed: true, others: undefined }];
+    override = (req) => (req.method === "GET" && req.path === `/v2/payments/${PAYMENT_ID}` ? { status: 503, body: {} } : undefined);
+    await assert.rejects(
+      pi.resubmitPayment(PAYMENT_ID, older.envelopeXdr as string),
+      (e: unknown) =>
+        e instanceof PiPaymentError &&
+        e.code === "payment_already_has_linked_txid" &&
+        e.txid === held &&
+        e.cause?.code === "unknown_error" &&
+        e.cause.txid === older.txid &&
+        /known on this instance to have landed/.test(e.cause.message)
+    );
+  });
+
+  it("past the window, a landed envelope while another transaction is held says the platform cancelled the payment", async (t) => {
+    const older = await lostSubmit(new PiNetwork(API_KEY, appWallet.secret()));
+    success();
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+    const held = await laterLostSubmitOn(pi); // unconfirmed
+    warpClocks(t, pastWindow());
+    platformPayment = closedWith(null, "cancelled");
+    override = (req) => (req.path === `/transactions/${older.txid}` ? { status: 200, body: landedRecord(older) } : undefined);
+    await assert.rejects(
+      pi.resubmitPayment(PAYMENT_ID, older.envelopeXdr as string),
+      (e: unknown) =>
+        e instanceof PiPaymentError &&
+        e.code === "payment_already_has_linked_txid" &&
+        /both may have paid/.test(e.message) &&
+        /shows the payment cancelled/.test(e.message) &&
+        !/can be completed with one of them/.test(e.message) &&
+        e.txid === held.txid
     );
   });
 
