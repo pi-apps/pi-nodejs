@@ -196,7 +196,7 @@ const PRUNE_INTERVAL_MS = 60_000;
 // Every Platform API request is aborted after PI_BACKEND_HORIZON_TIMEOUT_MS (20 s; see utils.ts). An aborted complete or
 // cancel may still have been applied by the platform, so its error says to read the payment before retrying.
 const COMPLETE_UNDECIDED_MESSAGE =
-  "The platform's answer to the completion was lost, late (a platform request is aborted after 20 s) or unreadable: the payment may have been completed. Check it with getPayment before calling completePayment again.";
+  "The platform's answer to the completion was lost, late (a platform request is aborted after 20 s), unreadable or a server error: the payment may have been completed. Check it with getPayment before calling completePayment again.";
 // A submission whose outcome is unknown: the transaction was signed and may have reached Horizon.
 const MAY_HAVE_LANDED_MESSAGE =
   "The transaction was signed and may have landed, or may still land until its maxTime. Don't submit again: send the same envelope with resubmitPayment, or look the txid up on Horizon after maxTime and then complete or cancel.";
@@ -226,17 +226,17 @@ const EXPIRED_PRUNED_MESSAGE =
   "The transaction's validity window has passed, and this Horizon no longer keeps history back to it, so it can't show whether it was included. Nothing was sent. Don't submit the payment again: look the txid up on a Horizon with full history (or another source).";
 // A 5xx answer to createPayment: the payment may have been created.
 const CREATE_UNDECIDED_MESSAGE =
-  "The platform's answer to the payment's creation was an error it may have applied: the payment may exist. Look for it with getIncompleteServerPayments before creating it again.";
+  "The platform's answer to the payment's creation was lost, late (a platform request is aborted after 20 s), unreadable or a server error: the payment may exist. Look for it with getIncompleteServerPayments before creating it again.";
 // A payment held back by a cancelPayment that got no decision from the platform.
 const CANCEL_UNSETTLED_BLOCKS_MESSAGE =
-  "An earlier cancelPayment for this payment got no decision from the platform: it may still be applied, so nothing was sent. Call cancelPayment again (or check the payment with getPayment) before paying it.";
+  "An earlier cancelPayment for this payment got no decision from the platform: it may still be applied, so nothing was sent. This instance refuses to pay it until a cancelPayment gets the platform's decision (or 24 h pass). Calling cancelPayment again cancels the payment if the platform still can.";
 // A payment id the SDK refuses before any request ("", ".", "..", or one a URL can't carry).
 const INVALID_ID_MESSAGE = "Not a valid payment identifier: the Pi Platform wasn't asked.";
 // A resubmission past the envelope's window whose outcome Horizon can't settle yet.
 const EXPIRED_UNSETTLED_MESSAGE =
   "The transaction's validity window has passed, but Horizon can't confirm yet whether it was included. Nothing was sent. Don't submit the payment again: call resubmitPayment with the same envelope later, or look the txid up on Horizon.";
 const CANCEL_UNDECIDED_MESSAGE =
-  "The platform's answer to the cancel was lost, late (a platform request is aborted after 20 s) or unreadable: the payment may have been cancelled. Check it with getPayment before calling cancelPayment again.";
+  "The platform's answer to the cancel was lost, late (a platform request is aborted after 20 s), unreadable or a server error: the payment may have been cancelled. Check it with getPayment before calling cancelPayment again.";
 
 // A sent transaction for cancelPayment to check on Horizon: one this instance remembers, or one the caller stored.
 type SentCheck = {
@@ -345,11 +345,16 @@ export default class PiNetwork {
   }
 
   public createPayment = async (payment: PaymentArgs): Promise<string> => {
+    // Once the request is sent, an unknown outcome may still have created the payment.
+    let sent = false;
     try {
       this.validatePaymentData(payment);
 
+      sent = true;
       const response = await own(this).api.post<PaymentDTO>(`/payments`, { payment });
-      if (typeof response.data?.identifier !== "string") throw new PiPaymentError("unknown_error");
+      if (typeof response.data?.identifier !== "string") {
+        throw new PiPaymentError("unknown_error", { messageOverride: CREATE_UNDECIDED_MESSAGE });
+      }
       return response.data.identifier;
     } catch (err) {
       if (err instanceof PiPaymentError) {
@@ -364,7 +369,7 @@ export default class PiNetwork {
         });
       }
 
-      throw new PiPaymentError("unknown_error");
+      throw new PiPaymentError("unknown_error", sent ? { messageOverride: CREATE_UNDECIDED_MESSAGE } : undefined);
     }
   };
 
@@ -595,13 +600,26 @@ export default class PiNetwork {
         }
         throw unsettled();
       }
-      // A payment the platform already completed (by this instance meanwhile, or by another process) needs no guard:
-      // one would never be lifted. The platform is asked again; if it can't be read, the guard is kept (the safe side).
+      // A payment the platform already closed (completed or cancelled, by this instance meanwhile or by another
+      // process) needs no guard: one would never be lifted. The platform is asked again; if it can't be read, the
+      // guard is kept (the safe side).
+      let closed: { txid: string | null } | undefined;
       try {
         const now = readPaymentState(await withDeadline(this.getPayment(paymentId), config.PI_BACKEND_HORIZON_TIMEOUT_MS));
-        if (!("problem" in now) && now.completed) return txid;
+        if (!("problem" in now) && (now.completed || now.cancelled)) closed = { txid: now.txid };
       } catch {
         // keep the guard
+      }
+      if (closed !== undefined) {
+        if (this.sentTransactions.get(paymentId)?.txid === txid) this.sentTransactions.delete(paymentId);
+        // Closed with another transaction: this one paid as well.
+        if (closed.txid !== null && closed.txid.toLowerCase() !== txid.toLowerCase()) {
+          throw new PiPaymentError("payment_already_has_linked_txid", {
+            messageOverride: `This envelope's transaction landed, but the platform closed the payment with another transaction (${closed.txid.slice(0, 100)}): both paid. Don't complete with this one.`,
+            data,
+          });
+        }
+        return txid;
       }
       const earlier = this.sentTransactions.get(paymentId);
       if (earlier !== undefined && earlier.txid !== txid) {
