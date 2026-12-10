@@ -319,6 +319,16 @@ const isPaymentAnswer = (data: unknown, paymentId: string): data is PaymentDTO =
   typeof data === "object" && data !== null && (data as { identifier?: unknown }).identifier === paymentId;
 
 // The hash an error body names for the payment asked about; the one for another payment is no use.
+// The payment an ongoing_payment_found refusal names: kept only from a decided 4xx and an answer that passes the checks;
+// else only its txid, as linkedTxid.
+const ongoingPayment = (status: number | undefined, payment: unknown): { payment: PaymentDTO } | { linkedTxid: string } | undefined => {
+  const id = (payment as { identifier?: unknown } | null | undefined)?.identifier;
+  const decided = status !== undefined && status >= 400 && status < 500 && !FORWARDED_TIMEOUT_STATUSES.has(status);
+  if (decided && typeof id === "string" && paymentAnswerProblem(payment, id) === undefined) return { payment: payment as PaymentDTO };
+  const txid = (payment as { transaction?: { txid?: unknown } } | null | undefined)?.transaction?.txid;
+  return typeof txid === "string" && txid !== "" ? { linkedTxid: txid } : undefined;
+};
+
 const namedTxid = (body: unknown, paymentId: string): string | undefined => {
   const payment = (body as { payment?: PaymentDTO } | null)?.payment;
   const txid = payment?.transaction?.txid;
@@ -397,7 +407,8 @@ export default class PiNetwork {
           messageOverride: platformMessage(err.response.data, err.response.status, CREATE_UNDECIDED_MESSAGE),
           data: {
             httpStatus: err.response.status,
-            ...(err.response.data.error === "ongoing_payment_found" ? { payment: err.response.data.payment } : undefined),
+            // The ongoing payment only from the platform's decided 4xx, and only an answer that passes the checks.
+            ...(err.response.data.error === "ongoing_payment_found" ? ongoingPayment(err.response.status, err.response.data.payment) : undefined),
           },
         });
       }
@@ -1715,7 +1726,12 @@ export default class PiNetwork {
       if (
         this.submissionsInFlight.has(paymentId) ||
         (sent !== undefined &&
-          (sent.confirmed || Date.now() < sent.validUntilMs || performance.now() < sent.validUntilMono))
+          (sent.confirmed ||
+            Date.now() < sent.validUntilMs ||
+            performance.now() < sent.validUntilMono ||
+            // Another transaction held below this one (an envelope Horizon couldn't settle yet, or one replaced) may
+            // have landed and isn't checked here: refused until it is settled (resubmitPayment) or pruned.
+            (sent.others?.length ?? 0) > 0))
       ) {
         throw new PiPaymentError("payment_tx_present", { messageOverride: TX_PRESENT_MESSAGE, data: this.sentData(paymentId, sent) ?? { paymentId } });
       }
@@ -1877,7 +1893,7 @@ export default class PiNetwork {
             err.response.data.error === "already_completed" ||
             err.response.data.error === "cancelled_payment"
               ? // Only the payment asked about: another payment's data (and hash) is no use here.
-                isPaymentAnswer(err.response.data.payment, paymentId) && paymentAnswerProblem(err.response.data.payment, paymentId) === undefined
+                decided && isPaymentAnswer(err.response.data.payment, paymentId) && paymentAnswerProblem(err.response.data.payment, paymentId) === undefined
                 ? { payment: err.response.data.payment }
                 : undefined
               : undefined),
