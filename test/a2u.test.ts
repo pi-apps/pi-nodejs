@@ -2757,7 +2757,7 @@ describe("A2U envelopeXdr on errors and resubmitPayment", () => {
     );
   });
 
-  it("landed_unlinked names another transaction this instance still holds", async () => {
+  it("a landed_unlinked while another confirmed transaction is held reports that one first (the landed_unlinked text appended)", async () => {
     const pi = new PiNetwork(API_KEY, appWallet.secret());
     const err = await lostSubmit(pi);
     type Entry = { txid: string; confirmed: boolean; others?: Entry[] };
@@ -2767,7 +2767,10 @@ describe("A2U envelopeXdr on errors and resubmitPayment", () => {
     map.set(PAYMENT_ID, { ...own, confirmed: true, others: [{ ...own, txid: otherTxid, confirmed: true, others: undefined }] });
     success();
     platformPayment = closedWith(null, "cancelled");
-    await assert.rejects(pi.resubmitPayment(PAYMENT_ID, err.envelopeXdr as string), (e: unknown) => e instanceof PiPaymentError && e.code === "landed_unlinked" && e.message.includes(otherTxid));
+    await assert.rejects(
+      pi.resubmitPayment(PAYMENT_ID, err.envelopeXdr as string),
+      (e: unknown) => e instanceof PiPaymentError && e.code === "payment_already_has_linked_txid" && e.txid === otherTxid && /paid outside the payment|cancelled the payment/.test(e.message)
+    );
     assert.equal(map.get(PAYMENT_ID)?.txid, otherTxid);
   });
 
@@ -2840,6 +2843,35 @@ describe("A2U envelopeXdr on errors and resubmitPayment", () => {
       assert.match(e.message, /known on this instance to have landed/);
       return true;
     });
+  });
+
+  it("any other failure for an envelope known to have landed keeps its txid: an untrusted linked answer, a platform 404", async () => {
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+    const err = await lostSubmit(pi);
+    (pi as unknown as { sentTransactions: Map<string, { confirmed: boolean }> }).sentTransactions.get(PAYMENT_ID)!.confirmed = true;
+    success();
+    const landedSaid = (e: unknown) => e instanceof PiPaymentError && e.code === "unknown_error" && e.txid === err.txid && /known on this instance to have landed/.test(e.message);
+    const linked = closedWith("f".repeat(64), "linked");
+    override = (req) =>
+      req.method === "GET" && req.path === `/v2/payments/${PAYMENT_ID}`
+        ? { status: 200, body: { ...linked, status: { ...linked.status, cancelled: undefined } } }
+        : undefined;
+    await assert.rejects(pi.resubmitPayment(PAYMENT_ID, err.envelopeXdr as string), landedSaid);
+    override = (req) =>
+      req.method === "GET" && req.path === `/v2/payments/${PAYMENT_ID}` ? { status: 404, body: { error: "payment_not_found", error_message: "gone" } } : undefined;
+    await assert.rejects(pi.resubmitPayment(PAYMENT_ID, err.envelopeXdr as string), landedSaid);
+  });
+
+  it("a definite rejection lifts only an unconfirmed guard", async () => {
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+    const map = (pi as unknown as { sentTransactions: Map<string, { confirmed: boolean }> }).sentTransactions;
+    const reject = rejectWith("tx_bad_seq", badSeqResultXdr);
+    submitReply = (body) => {
+      map.get(PAYMENT_ID)!.confirmed = true; // confirmed meanwhile (a contradiction): kept
+      return reject();
+    };
+    await assert.rejects(pi.submitPayment(PAYMENT_ID), (e: unknown) => e instanceof PiPaymentError && e.code === "tx_bad_seq");
+    assert.equal(map.get(PAYMENT_ID)?.confirmed, true);
   });
 
   it("a submitPayment right after a resubmission settles doesn't share its outcome", async () => {
