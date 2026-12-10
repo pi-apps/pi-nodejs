@@ -318,7 +318,6 @@ const CANCEL_DECISION_CODES: ReadonlySet<string> = new Set([
 const isPaymentAnswer = (data: unknown, paymentId: string): data is PaymentDTO =>
   typeof data === "object" && data !== null && (data as { identifier?: unknown }).identifier === paymentId;
 
-// The hash an error body names for the payment asked about; the one for another payment is no use.
 // The payment an ongoing_payment_found refusal names: kept only from a decided 4xx and an answer that passes the checks;
 // else only its txid, as linkedTxid.
 const ongoingPayment = (status: number | undefined, payment: unknown): { payment: PaymentDTO } | { linkedTxid: string } | undefined => {
@@ -329,6 +328,7 @@ const ongoingPayment = (status: number | undefined, payment: unknown): { payment
   return typeof txid === "string" && txid !== "" ? { linkedTxid: txid } : undefined;
 };
 
+// The hash an error body names for the payment asked about; the one for another payment is no use.
 const namedTxid = (body: unknown, paymentId: string): string | undefined => {
   const payment = (body as { payment?: PaymentDTO } | null)?.payment;
   const txid = payment?.transaction?.txid;
@@ -1726,14 +1726,19 @@ export default class PiNetwork {
       if (
         this.submissionsInFlight.has(paymentId) ||
         (sent !== undefined &&
-          (sent.confirmed ||
-            Date.now() < sent.validUntilMs ||
-            performance.now() < sent.validUntilMono ||
-            // Another transaction held below this one (an envelope Horizon couldn't settle yet, or one replaced) may
-            // have landed and isn't checked here: refused until it is settled (resubmitPayment) or pruned.
-            (sent.others?.length ?? 0) > 0))
+          (sent.confirmed || Date.now() < sent.validUntilMs || performance.now() < sent.validUntilMono))
       ) {
         throw new PiPaymentError("payment_tx_present", { messageOverride: TX_PRESENT_MESSAGE, data: this.sentData(paymentId, sent) ?? { paymentId } });
+      }
+      // Another transaction held below this one (an envelope Horizon couldn't settle yet, or one replaced) may have
+      // landed and isn't checked here: refused, naming it, until resubmitPayment settles it (or 24 h pass).
+      const below = sent?.others?.[0];
+      if (below !== undefined) {
+        throw new PiPaymentError("payment_tx_present", {
+          messageOverride:
+            "This instance also holds another transaction for the payment (the txid on this error) whose outcome isn't settled: it may have paid. Call resubmitPayment with its envelope (envelopeXdr) to settle it before cancelling.",
+          data: this.sentData(paymentId, below) ?? { paymentId },
+        });
       }
       // A transaction the caller stored, which this instance may not know (a restart, another process, pruning).
       const stored = sentTransaction === undefined ? undefined : await this.storedTransactionCheck(paymentId, sentTransaction);
