@@ -100,6 +100,15 @@ const errorMessages: Record<PiPaymentSdkErrorCode, string> = {
   op_no_issuer: "The payment's asset issuer doesn't exist.",
 };
 
+// Messages for Pi Platform codes the SDK also raises itself (for example when it reads a closed payment before
+// paying it), so an error without the platform's own text isn't "Unknown error".
+const platformCodeMessages: Record<string, string> = {
+  cancelled_payment: "The payment is cancelled on the Pi Platform: nothing was sent.",
+  already_completed: "The payment is already completed on the Pi Platform: nothing was sent.",
+  payment_not_found: "The Pi Platform has no payment with this identifier for this app.",
+  ongoing_payment_found: "The user has an incomplete payment with this app: complete or cancel it before creating another.",
+};
+
 export interface PiPaymentErrorAdditionalData {
   data?: {
     payment?: PaymentDTO;
@@ -140,7 +149,9 @@ export class PiPaymentError extends Error implements IPiPaymentError {
       data?.messageOverride ||
         (Object.prototype.hasOwnProperty.call(errorMessages, code)
           ? errorMessages[code as PiPaymentSdkErrorCode]
-          : "Unknown error")
+          : Object.prototype.hasOwnProperty.call(platformCodeMessages, code)
+            ? platformCodeMessages[code]
+            : "Unknown error")
     );
     this.code = code;
     this.payment = data?.data?.payment;
