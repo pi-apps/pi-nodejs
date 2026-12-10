@@ -925,12 +925,13 @@ export default class PiNetwork {
     let onChain = this.knownLanded(paymentId, txid) || completedWithIt;
     let failed = false;
     // Horizon can't tell yet whether it landed: with nothing held for the payment, this instance holds it as sent
-    // (unconfirmed), so a submitPayment or cancelPayment here is refused as after a lost reply; lifted as any
-    // unconfirmed guard (a later resubmission that settles it, a cancellation answer, 24 h).
+    // (unconfirmed), so a submitPayment or cancelPayment here is refused as after a lost reply. Lifted as any
+    // unconfirmed guard: a later resubmission finding its failed record or the payment completed and verified with
+    // it, a cancellation answer, or 24 h (a later envelope_expired, not found, keeps it).
     const holdUnsettled = () => {
-      if (this.sentTransactions.has(paymentId) || !Number.isFinite(maxTimeMs)) return;
+      if (!Number.isFinite(maxTimeMs)) return;
       const endMs = maxTimeMs + INCLUSION_GRACE_MS;
-      this.sentTransactions.set(paymentId, {
+      const entry: SentEntry = {
         txid,
         transaction,
         validUntilMs: endMs,
@@ -938,7 +939,15 @@ export default class PiNetwork {
         maxTimeMs,
         network: payment.network,
         confirmed: false,
-      });
+      };
+      const now = this.sentTransactions.get(paymentId);
+      if (now === undefined) {
+        this.sentTransactions.set(paymentId, entry);
+        return;
+      }
+      // Kept below the transaction held (liftGuard promotes it when that one is lifted; pruned after 24 h).
+      if ([now, ...(now.others ?? [])].some((e) => e.txid.toLowerCase() === txid.toLowerCase())) return;
+      now.others = [...(now.others ?? []), entry];
     };
     if (!onChain) {
       // A ledger that closes a little late can still include it.
@@ -1804,9 +1813,25 @@ export default class PiNetwork {
       if (decided) {
         const code = (err.response?.data as { error?: string }).error;
         this.cancelDecided(paymentId, code === "already_completed" || code === "cancelled_payment", askedAt);
-        // Already cancelled, the platform's decision: as a cancel it confirms, it lifts the guard.
-        const current = this.sentTransactions.get(paymentId);
-        if (code === "cancelled_payment" && current?.confirmed === false) this.liftGuard(paymentId, current);
+        // Already cancelled, the platform's decision: as a cancel it confirms, it lifts an unconfirmed guard, once
+        // the payment is shown cancelled by an answer that passes the checks (the one embedded, else a read).
+        if (code === "cancelled_payment" && this.sentTransactions.get(paymentId)?.confirmed === false) {
+          const shownCancelled = (data: unknown) => {
+            if (paymentAnswerProblem(data, paymentId) !== undefined) return false;
+            const state = readPaymentState(data as PaymentDTO);
+            return !("problem" in state) && state.cancelled;
+          };
+          let cancelledNow = shownCancelled((err.response?.data as { payment?: unknown }).payment);
+          if (!cancelledNow) {
+            try {
+              cancelledNow = shownCancelled(await withDeadline(this.getPayment(paymentId), config.PI_BACKEND_HORIZON_TIMEOUT_MS));
+            } catch {
+              // Unreadable: nothing decided, the guard stays.
+            }
+          }
+          const current = this.sentTransactions.get(paymentId);
+          if (cancelledNow && current?.confirmed === false) this.liftGuard(paymentId, current);
+        }
       }
       // Not marked if another cancel for the payment got a decision since this one was sent.
       let marked = false;
@@ -1852,7 +1877,7 @@ export default class PiNetwork {
             err.response.data.error === "already_completed" ||
             err.response.data.error === "cancelled_payment"
               ? // Only the payment asked about: another payment's data (and hash) is no use here.
-                isPaymentAnswer(err.response.data.payment, paymentId)
+                isPaymentAnswer(err.response.data.payment, paymentId) && paymentAnswerProblem(err.response.data.payment, paymentId) === undefined
                 ? { payment: err.response.data.payment }
                 : undefined
               : undefined),

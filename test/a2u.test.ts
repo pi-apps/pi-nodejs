@@ -2972,6 +2972,30 @@ describe("A2U envelopeXdr on errors and resubmitPayment", () => {
     await assert.rejects(other.submitPayment(PAYMENT_ID), (e: unknown) => e instanceof PiPaymentError && e.code === "payment_already_has_linked_txid" && e.txid === older.txid);
   });
 
+  it("an expired envelope Horizon can't settle yet is kept below another transaction held, so lifting that one doesn't forget it", async (t) => {
+    const older = await lostSubmit(new PiNetwork(API_KEY, appWallet.secret()));
+    success();
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+    const held = await laterLostSubmitOn(pi); // unconfirmed A
+    const maxTime = Number(new StellarSdk.Transaction(older.envelopeXdr as string, StellarSdk.Networks.TESTNET).timeBounds?.maxTime) * 1000;
+    warpClocks(t, maxTime + 3000 - Date.now()); // B within the grace: can't tell
+    await assert.rejects(pi.resubmitPayment(PAYMENT_ID, older.envelopeXdr as string), (e: unknown) => e instanceof PiPaymentError);
+    const map = (pi as unknown as { sentTransactions: Map<string, { txid: string; others?: { txid: string }[] }> }).sentTransactions;
+    assert.equal(map.get(PAYMENT_ID)?.txid, held.txid);
+    assert.ok(map.get(PAYMENT_ID)?.others?.some((e) => e.txid === older.txid), "B kept below A");
+    // A lifted (as by its failed record): B is what guards the payment now.
+    const liftGuard = (pi as unknown as { liftGuard: (id: string, e: unknown) => void }).liftGuard;
+    liftGuard(PAYMENT_ID, map.get(PAYMENT_ID));
+    await assert.rejects(pi.submitPayment(PAYMENT_ID), (e: unknown) => e instanceof PiPaymentError && e.code === "payment_already_has_linked_txid" && e.txid === older.txid);
+  });
+
+  it("a cancel decision's embedded payment that can't be trusted isn't attached as err.payment", async () => {
+    const linked = "ab".repeat(32);
+    const bad = { ...payment(), status: { ...payment().status, cancelled: "yes" }, transaction: { txid: linked, verified: false, _link: "" } };
+    override = (req) => (req.path.endsWith("/cancel") ? { status: 400, body: { error: "cancelled_payment", payment: bad } } : undefined);
+    await assert.rejects(new PiNetwork(API_KEY, appWallet.secret()).cancelPayment(PAYMENT_ID), (e: unknown) => e instanceof PiPaymentError && e.code === "cancelled_payment" && e.payment === undefined);
+  });
+
   it("a definite rejection lifts only an unconfirmed guard", async () => {
     const pi = new PiNetwork(API_KEY, appWallet.secret());
     const map = (pi as unknown as { sentTransactions: Map<string, { confirmed: boolean }> }).sentTransactions;
@@ -3074,7 +3098,7 @@ describe("A2U envelopeXdr on errors and resubmitPayment", () => {
     }
   });
 
-  it("a cancel answered cancelled_payment (already cancelled) lifts the guard", async (t) => {
+  it("a cancel answered cancelled_payment (already cancelled) lifts the guard once a checked answer shows it cancelled", async (t) => {
     const pi = new PiNetwork(API_KEY, appWallet.secret());
     const err = await lostSubmit(pi);
     success();
@@ -3085,8 +3109,14 @@ describe("A2U envelopeXdr on errors and resubmitPayment", () => {
         : req.path.endsWith("/cancel")
           ? { status: 400, body: { error: "cancelled_payment" } }
           : undefined;
-    await assert.rejects(pi.cancelPayment(PAYMENT_ID), (e: unknown) => e instanceof PiPaymentError);
-    assert.equal((pi as unknown as { sentTransactions: Map<string, unknown> }).sentTransactions.has(PAYMENT_ID), false);
+    const held = () => (pi as unknown as { sentTransactions: Map<string, unknown> }).sentTransactions.has(PAYMENT_ID);
+    // The payment read again still shows it open: the bare refusal decides no lift.
+    await assert.rejects(pi.cancelPayment(PAYMENT_ID), (e: unknown) => e instanceof PiPaymentError && e.code === "cancelled_payment");
+    assert.equal(held(), true);
+    // The read shows it cancelled: lifted.
+    platformPayment = closedWith(null, "cancelled");
+    await assert.rejects(pi.cancelPayment(PAYMENT_ID), (e: unknown) => e instanceof PiPaymentError && e.code === "cancelled_payment");
+    assert.equal(held(), false);
   });
 
   it("a submission that lands after a completion with another transaction lifted its guard is recorded again (it paid)", async () => {
