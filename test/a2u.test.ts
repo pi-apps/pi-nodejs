@@ -2280,18 +2280,19 @@ describe("A2U envelopeXdr on errors and resubmitPayment", () => {
       assert.equal(e.code, "payment_already_has_linked_txid");
       assert.equal(e.txid, held.txid);
       assert.ok(e.message.includes(older.txid as string) && /both may have paid/.test(e.message));
-      assert.match(e.message, /now guards the payment with this envelope's transaction instead/);
+      assert.match(e.message, /now guards the payment with this envelope's transaction first \(the other one is kept/);
       return true;
     });
-    // The payment is paid: the landed one is recorded for good, in place of the held one (which may never land).
-    const entry = (pi as unknown as { sentTransactions: Map<string, { txid: string; confirmed: boolean }> }).sentTransactions.get(PAYMENT_ID);
+    // The payment is paid: the landed one is recorded for good on top, the held one kept below it (it may land).
+    const entry = (pi as unknown as { sentTransactions: Map<string, { txid: string; confirmed: boolean; others?: { txid: string; confirmed: boolean }[] }> }).sentTransactions.get(PAYMENT_ID);
     assert.equal(entry?.txid, older.txid);
     assert.equal(entry?.confirmed, true);
-    // Known to have landed: again, its txid (Horizon isn't asked); the held one's envelope is refused (settle the
-    // landed one).
+    assert.deepEqual(entry?.others?.map((e) => [e.txid, e.confirmed]), [[held.txid, false]]);
+    // Known to have landed (Horizon isn't asked), but the held one is still kept: both may have paid, again, not a
+    // plain success. The held one's envelope is refused (settle the landed one).
     override = null;
     requests = [];
-    assert.equal(await pi.resubmitPayment(PAYMENT_ID, older.envelopeXdr as string), older.txid);
+    await assert.rejects(pi.resubmitPayment(PAYMENT_ID, older.envelopeXdr as string), (e: unknown) => e instanceof PiPaymentError && e.txid === held.txid && /both may have paid/.test(e.message));
     assert.equal(requests.filter((r) => r.path.startsWith("/transactions/")).length, 0);
     await assert.rejects(pi.resubmitPayment(PAYMENT_ID, held.envelopeXdr as string), (e: unknown) => e instanceof PiPaymentError && e.code === "payment_already_has_linked_txid" && e.txid === older.txid);
     assert.equal(posted().length, 0);
@@ -2594,6 +2595,35 @@ describe("A2U envelopeXdr on errors and resubmitPayment", () => {
       req.path.endsWith("/complete") ? { status: 200, body: closedWith(held, "completed") } : undefined;
     await pi.completePayment(PAYMENT_ID, held);
     assert.deepEqual([entry()?.txid, entry()?.confirmed], [older.txid, true]);
+  });
+
+  it("a resubmission of the held transaction keeps the others held with it, and says both may have paid instead of a plain success", async () => {
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+    const err = await lostSubmit(pi);
+    type Entry = { txid: string; confirmed: boolean; others?: Entry[] };
+    const map = (pi as unknown as { sentTransactions: Map<string, Entry> }).sentTransactions;
+    const top = map.get(PAYMENT_ID) as Entry;
+    const otherTxid = "f".repeat(64);
+    top.confirmed = true;
+    top.others = [{ ...top, txid: otherTxid, others: undefined }];
+    success();
+    await assert.rejects(pi.resubmitPayment(PAYMENT_ID, err.envelopeXdr as string), (e: unknown) => e instanceof PiPaymentError && e.txid === otherTxid && /both may have paid/.test(e.message));
+    assert.deepEqual(map.get(PAYMENT_ID)?.others?.map((e) => e.txid), [otherTxid]);
+  });
+
+  it("pruning drops an unconfirmed transaction kept below a confirmed one once its window and the retention period are over", async (t) => {
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+    await lostSubmit(pi);
+    type Entry = { txid: string; confirmed: boolean; others?: Entry[] };
+    const map = (pi as unknown as { sentTransactions: Map<string, Entry> }).sentTransactions;
+    const top = map.get(PAYMENT_ID) as Entry;
+    top.others = [{ ...top, txid: "f".repeat(64), others: undefined }]; // unconfirmed
+    top.confirmed = true;
+    warpClocks(t, pastWindow() + 25 * 3600_000);
+    (pi as unknown as { lastPruneMono: number }).lastPruneMono = -Infinity;
+    (pi as unknown as { pruneExpired: () => void }).pruneExpired();
+    assert.equal(map.get(PAYMENT_ID)?.txid, top.txid);
+    assert.equal(map.get(PAYMENT_ID)?.others, undefined);
   });
 
   it("a resubmission doesn't share a running submission of another transaction: it checks its own envelope after it", async () => {
