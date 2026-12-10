@@ -628,11 +628,16 @@ export default class PiNetwork {
     paymentId: string,
     txid: string,
     other: { txid: string; maxTimeMs: number; transaction?: StellarSdk.Transaction },
-    replaced = false
+    replaced = false,
+    closed?: { cancelled: boolean; linkedTxid?: string }
   ): PiPaymentError => {
+    const tail =
+      closed === undefined
+        ? " Look both up: the payment can be completed with one of them only (it may already be, with this one); reconcile any other that landed as an extra payment."
+        : ` The platform shows the payment ${closed.cancelled ? "cancelled" : `linked to another transaction (linkedTxid)`}: this envelope's transaction paid outside it. Look both up and reconcile each that landed.`;
     const out = new PiPaymentError("payment_already_has_linked_txid", {
-      messageOverride: `This instance holds another transaction for the payment (the txid on this error), and this envelope's transaction (${txid}) landed as well: both may have paid.${replaced ? " This instance now guards the payment with this envelope's transaction first (the other one is kept: it may still land)." : ""} Look both up: the payment can be completed with one of them only (it may already be, with this one); reconcile any other that landed as an extra payment.`,
-      data: this.sentData(paymentId, other),
+      messageOverride: `This instance holds another transaction for the payment (the txid on this error), and this envelope's transaction (${txid}) landed as well: both may have paid.${replaced ? " This instance now guards the payment with this envelope's transaction first (the other one is kept: it may still land)." : ""}${tail}`,
+      data: { ...this.sentData(paymentId, other), ...(closed?.linkedTxid !== undefined ? { linkedTxid: closed.linkedTxid } : {}) },
     });
     this.saysHeld.add(out);
     return out;
@@ -767,34 +772,37 @@ export default class PiNetwork {
       // The envelope's txid, also when the call failed before computing it: by the network of a transaction held.
       const own = seen.txid ?? this.heldTxidOf(paymentId, envelopeXdr);
       const paid = own !== undefined ? this.heldConfirmedOther(paymentId, own) : this.heldConfirmed(paymentId);
-      // Passed through only when it already says what the held transaction means (paid, or both may have paid).
-      if (paid !== undefined && !(err instanceof PiPaymentError && this.saysHeld.has(err))) {
-        // The envelope's own outcome is kept: its text (with the txid filled in) and the error itself (err.cause).
-        const was =
-          err instanceof PiPaymentError
-            ? ` (Also, for this envelope${own !== undefined ? ` (${own})` : ""}: ${own !== undefined ? err.message.split("(txid)").join(`(${own})`) : err.message})`
-            : "";
-        throw this.paidByHeld(paymentId, paid, was, err instanceof PiPaymentError ? err : undefined);
-      }
-      // Any other failure for an envelope known to have landed (a refused or untrusted read, a platform code) keeps
-      // its txid and says it landed; one that names it, a held transaction, or landed_unlinked is already precise.
+      // An envelope known to have landed: its failure keeps its txid and says it landed (one that names it, a held
+      // transaction, or landed_unlinked is already precise), the original error kept as the cause.
+      let failure: unknown = err;
       const held = this.sentTransactions.get(paymentId);
       const heldTxids = held === undefined ? [] : [held, ...(held.others ?? [])].map((e) => e.txid.toLowerCase());
       if (
         own !== undefined &&
         this.knownLanded(paymentId, own) &&
         err instanceof PiPaymentError &&
+        !this.saysHeld.has(err) &&
         err.code !== "landed_unlinked" &&
         !(typeof err.txid === "string" && heldTxids.includes(err.txid.toLowerCase()))
       ) {
-        const out = new PiPaymentError("unknown_error", {
+        const landed = new PiPaymentError("unknown_error", {
           messageOverride: `This envelope's transaction (txid) is known on this instance to have landed on chain, but the payment couldn't be settled now (${err.message}). Nothing was sent; call resubmitPayment again later.`,
           data: { paymentId, txid: own },
         });
-        out.cause = err; // the original code and data (e.g. a txid the platform links)
-        throw out;
+        landed.cause = err; // the original code and data (e.g. a txid the platform links)
+        failure = landed;
       }
-      throw err;
+      // A transaction this instance holds that Horizon confirmed is said first, the envelope's own outcome as its
+      // cause; passed through only when it already says what the held transaction means (paid, or both may have paid).
+      if (paid !== undefined && !(failure instanceof PiPaymentError && this.saysHeld.has(failure))) {
+        // Its text (with the txid filled in) and the error itself (err.cause).
+        const was =
+          failure instanceof PiPaymentError
+            ? ` (Also, for this envelope${own !== undefined ? ` (${own})` : ""}: ${own !== undefined ? failure.message.split("(txid)").join(`(${own})`) : failure.message})`
+            : "";
+        throw this.paidByHeld(paymentId, paid, was, failure instanceof PiPaymentError ? failure : undefined);
+      }
+      throw failure;
     }
   };
 
@@ -809,8 +817,15 @@ export default class PiNetwork {
     try {
       payment = await this.readPayment(paymentId);
       const found = this.paymentRefusal(paymentId, payment);
-      // An answer that can't be trusted can't check the envelope either.
-      if (found?.kind === "untrusted") throw found.error;
+      // An answer that can't be trusted can't check the envelope either, nor decide anything: a linked txid in it is
+      // only reported (linkedTxid), not given as the payment's.
+      if (found?.kind === "untrusted") {
+        if (found.error.code !== "payment_already_has_linked_txid") throw found.error;
+        throw new PiPaymentError("unknown_error", {
+          messageOverride: `${answerProblem(paymentAnswerProblem(payment, paymentId) ?? "status")} It names a linked transaction (linkedTxid), which can't be relied on: nothing was sent; call resubmitPayment again later.`,
+          data: { paymentId, linkedTxid: found.error.txid },
+        });
+      }
       refusal = found?.error;
       try {
         if (payment.from_address !== own(this).keypair.publicKey()) throw new PiPaymentError("private_seed_mismatch");
@@ -930,7 +945,8 @@ export default class PiNetwork {
       }
     }
     const held = this.sentTransactions.get(paymentId);
-    const bothMayHavePaid = (other: SentEntry, replaced = false) => this.bothMayHavePaid(paymentId, txid, other, replaced);
+    const bothMayHavePaid = (other: SentEntry, replaced = false, closed?: { cancelled: boolean; linkedTxid?: string }) =>
+      this.bothMayHavePaid(paymentId, txid, other, replaced, closed);
     const dropOwnGuard = () => {
       const own = this.sentTransactions.get(paymentId);
       if (own?.txid === txid) this.liftGuard(paymentId, own);
@@ -1046,7 +1062,11 @@ export default class PiNetwork {
       // replaced (any guard refuses another payment).
       if (!completedWithIt) {
         record();
-        throw bothMayHavePaid(held, !held.confirmed);
+        // What the platform shows now (unreadable: as if open): cancelled or linked elsewhere is said.
+        const now = await readNow();
+        const elsewhere =
+          typeof now?.txid === "string" && ![txid, held.txid].some((t) => t.toLowerCase() === (now.txid as string).toLowerCase()) ? now.txid : undefined;
+        throw bothMayHavePaid(held, !held.confirmed, now?.cancelled || elsewhere !== undefined ? { cancelled: now?.cancelled === true, linkedTxid: elsewhere } : undefined);
       }
       throw bothMayHavePaid(held);
     }
