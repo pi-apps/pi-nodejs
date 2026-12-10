@@ -2866,7 +2866,7 @@ describe("A2U envelopeXdr on errors and resubmitPayment", () => {
     const pi = new PiNetwork(API_KEY, appWallet.secret());
     const map = (pi as unknown as { sentTransactions: Map<string, { confirmed: boolean }> }).sentTransactions;
     const reject = rejectWith("tx_bad_seq", badSeqResultXdr);
-    submitReply = (body) => {
+    submitReply = () => {
       map.get(PAYMENT_ID)!.confirmed = true; // confirmed meanwhile (a contradiction): kept
       return reject();
     };
