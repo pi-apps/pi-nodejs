@@ -3431,6 +3431,44 @@ describe("A2U cancelPayment: confirmed transactions and transactions the caller 
     result_xdr: paymentSuccessResultXdr(),
   });
 
+  it("an untrusted platform answer naming a linked txid decides nothing: no unchecked cancel, no linked txid as err.txid", async () => {
+    const stored = await lostSubmit(new PiNetwork(API_KEY, appWallet.secret()));
+    const linked = "ab".repeat(32);
+    // A linked transaction but no status object: an answer the SDK can't trust.
+    platformPayment = { ...payment(), transaction: { txid: linked, verified: false, _link: "" }, status: undefined } as unknown as PaymentDTO;
+    const restarted = new PiNetwork(API_KEY, appWallet.secret());
+    requests = [];
+    const untrusted = (e: unknown) => e instanceof PiPaymentError && e.code === "unknown_error" && e.txid === undefined && e.linkedTxid === linked && /can't be trusted/.test(e.message);
+    await assert.rejects(restarted.cancelPayment(PAYMENT_ID, { txid: stored.txid as string, maxTime: stored.maxTime as number }), untrusted);
+    assert.equal(cancelRequests(), 0, "no cancel sent on an untrusted answer");
+    await assert.rejects(restarted.submitPayment(PAYMENT_ID), untrusted);
+    assert.equal(posts(), 0);
+  });
+
+  it("a cancel's non-decision answer names the payment's txid only as linkedTxid", async () => {
+    const linked = "cd".repeat(32);
+    override = (req) =>
+      req.path.endsWith("/cancel") ? { status: 429, body: { error: "rate_limited", payment: { ...payment(), transaction: { txid: linked, verified: false, _link: "" } } } } : undefined;
+    await assert.rejects(new PiNetwork(API_KEY, appWallet.secret()).cancelPayment(PAYMENT_ID), (e: unknown) => e instanceof PiPaymentError && e.code === "rate_limited" && e.txid === undefined && e.linkedTxid === linked);
+  });
+
+  it("a cancel's 2xx answer without its transaction field lifts no guard", async (t) => {
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+    const stored = await lostSubmit(pi);
+    warpClocks(t, pastWindow()); // the held transaction's window is over: the cancel is sent
+    const { transaction: _omit, ...noTransaction } = cancelled();
+    void _omit;
+    override = (req) =>
+      req.method === "POST" && req.path.endsWith("/cancel")
+        ? { status: 200, body: noTransaction }
+        : req.path === `/transactions/${stored.txid}`
+          ? notFound
+          : undefined;
+    await assert.rejects(pi.cancelPayment(PAYMENT_ID), (e: unknown) => e instanceof PiPaymentError && e.code === "unknown_error" && /can't be trusted: transaction/.test(e.message));
+    override = null;
+    await assert.rejects(pi.submitPayment(PAYMENT_ID), (e: unknown) => e instanceof PiPaymentError && e.code === "payment_already_has_linked_txid" && e.txid === stored.txid);
+  });
+
   it("keeps a transaction Horizon confirmed past the day after its window: cancel and submit stay refused until completePayment", async (t) => {
     const pi = new PiNetwork(API_KEY, appWallet.secret());
     const txid = await pi.submitPayment(PAYMENT_ID);
