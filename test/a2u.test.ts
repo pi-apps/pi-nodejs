@@ -3013,7 +3013,10 @@ describe("A2U envelopeXdr on errors and resubmitPayment", () => {
             : undefined;
     await assert.rejects(pi.resubmitPayment(PAYMENT_ID, older.envelopeXdr as string), (e: unknown) => e instanceof PiPaymentError);
     requests = [];
-    await assert.rejects(pi.cancelPayment(PAYMENT_ID), (e: unknown) => e instanceof PiPaymentError && e.code === "payment_tx_present");
+    await assert.rejects(
+      pi.cancelPayment(PAYMENT_ID),
+      (e: unknown) => e instanceof PiPaymentError && e.code === "payment_tx_present" && e.txid === older.txid && e.envelopeXdr === older.envelopeXdr && /resubmitPayment/.test(e.message)
+    );
     assert.equal(requests.filter((r) => r.method === "POST" && r.path.endsWith("/cancel")).length, 0, "no cancel sent");
   });
 
