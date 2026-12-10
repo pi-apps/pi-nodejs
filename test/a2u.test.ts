@@ -1810,9 +1810,9 @@ describe("A2U envelopeXdr on errors and resubmitPayment", () => {
       (e: unknown) => e instanceof PiPaymentError && e.code === "payment_already_has_linked_txid" && e.txid === txid
     );
     await assert.rejects(restarted.cancelPayment(PAYMENT_ID), (e: unknown) => e instanceof PiPaymentError && e.code === "payment_tx_present");
-    // Resubmitting it again is harmless: the same transaction, the same txid.
+    // Resubmitting it again is harmless: known to have landed, it isn't sent again; the same txid.
     assert.equal(await restarted.resubmitPayment(PAYMENT_ID, err.envelopeXdr as string), txid);
-    assert.deepEqual(postedHashes(), [txid, txid]);
+    assert.deepEqual(postedHashes(), [txid]);
   });
 
   it("keeps the guard when a resubmission is rejected: an earlier copy may have landed", async (t) => {
@@ -2626,6 +2626,56 @@ describe("A2U envelopeXdr on errors and resubmitPayment", () => {
     override = (req) => (req.path === `/transactions/${err.txid}` ? { status: 404, body: { type: "not_found", title: "Resource Missing", status: 404 } } : undefined);
     await assert.rejects(pi.resubmitPayment(PAYMENT_ID, err.envelopeXdr as string), (e: unknown) => e instanceof PiPaymentError && e.code === "payment_already_has_linked_txid" && e.txid === topTxid && /both may have paid/.test(e.message));
     assert.equal(requests.filter((r) => r.path === `/transactions/${err.txid}`).length, 0);
+  });
+
+  it("within its window, an envelope known to have landed below another held transaction is settled as landed, not refused for the other or sent again", async () => {
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+    const err = await lostSubmit(pi);
+    type Entry = { txid: string; confirmed: boolean; others?: Entry[] };
+    const map = (pi as unknown as { sentTransactions: Map<string, Entry> }).sentTransactions;
+    const own = map.get(PAYMENT_ID) as Entry;
+    const topTxid = "f".repeat(64);
+    map.set(PAYMENT_ID, { ...own, txid: topTxid, confirmed: true, others: [{ ...own, confirmed: true, others: undefined }] });
+    success();
+    requests = [];
+    await assert.rejects(pi.resubmitPayment(PAYMENT_ID, err.envelopeXdr as string), (e: unknown) => e instanceof PiPaymentError && e.txid === topTxid && /both may have paid/.test(e.message));
+    assert.equal(posted().length, 0);
+    // Cancelled meanwhile: still settled as landed (both may have paid), not cancelled_payment.
+    platformPayment = closedWith(null, "cancelled");
+    await assert.rejects(pi.resubmitPayment(PAYMENT_ID, err.envelopeXdr as string), (e: unknown) => e instanceof PiPaymentError && e.code !== "cancelled_payment" && /both may have paid/.test(e.message));
+    // Alone (the other one settled), cancelled: landed_unlinked.
+    map.set(PAYMENT_ID, { ...own, confirmed: true, others: undefined });
+    await assert.rejects(pi.resubmitPayment(PAYMENT_ID, err.envelopeXdr as string), (e: unknown) => e instanceof PiPaymentError && e.code === "landed_unlinked");
+    assert.equal(posted().length, 0);
+  });
+
+  it("'both may have paid' names a confirmed transaction held below before an unconfirmed one; a failed one kept below is dropped", async (t) => {
+    const pi = new PiNetwork(API_KEY, appWallet.secret());
+    const err = await lostSubmit(pi);
+    type Entry = { txid: string; confirmed: boolean; others?: Entry[] };
+    const map = (pi as unknown as { sentTransactions: Map<string, Entry> }).sentTransactions;
+    const own = map.get(PAYMENT_ID) as Entry;
+    const topTxid = "f".repeat(64), landedTxid = "e".repeat(64);
+    map.set(PAYMENT_ID, {
+      ...own,
+      txid: topTxid,
+      confirmed: true,
+      others: [{ ...own, others: undefined }, { ...own, txid: landedTxid, confirmed: true, others: undefined }],
+    });
+    success();
+    warpClocks(t, pastWindow());
+    // The own (unconfirmed, below) envelope failed on chain: dropped from below.
+    override = (req) =>
+      req.path === `/transactions/${err.txid}`
+        ? { status: 200, body: { ...landedRecord(err), successful: false, result_xdr: badSeqResultXdr() } }
+        : undefined;
+    await assert.rejects(pi.resubmitPayment(PAYMENT_ID, err.envelopeXdr as string), (e: unknown) => e instanceof PiPaymentError);
+    assert.deepEqual(map.get(PAYMENT_ID)?.others?.map((e) => e.txid), [landedTxid]);
+    // Put the unconfirmed one back first: the confirmed one is named.
+    (map.get(PAYMENT_ID) as Entry).others = [{ ...own, others: undefined }, { ...own, txid: landedTxid, confirmed: true, others: undefined }];
+    override = null;
+    const aloneOrRefused = (pi as unknown as { aloneOrRefused: (id: string, txid: string) => string }).aloneOrRefused;
+    assert.throws(() => aloneOrRefused(PAYMENT_ID, topTxid), (e: unknown) => e instanceof PiPaymentError && e.txid === landedTxid);
   });
 
   it("pruning drops an unconfirmed transaction kept below a confirmed one once its window and the retention period are over", async (t) => {
