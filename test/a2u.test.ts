@@ -3018,6 +3018,12 @@ describe("A2U envelopeXdr on errors and resubmitPayment", () => {
       (e: unknown) => e instanceof PiPaymentError && e.code === "payment_tx_present" && e.txid === older.txid && e.envelopeXdr === older.envelopeXdr && /resubmitPayment/.test(e.message)
     );
     assert.equal(requests.filter((r) => r.method === "POST" && r.path.endsWith("/cancel")).length, 0, "no cancel sent");
+    // Resubmitting the one below, which Horizon doesn't find: it says it is still held, and why.
+    override = (req) => (req.path === `/transactions/${older.txid}` ? missing : undefined);
+    await assert.rejects(
+      pi.resubmitPayment(PAYMENT_ID, older.envelopeXdr as string),
+      (e: unknown) => e instanceof PiPaymentError && e.code === "payment_already_has_linked_txid" && /keeps holding it, below another transaction/.test(e.message)
+    );
   });
 
   it("an undecided cancel answer's payment isn't attached as err.payment; an ongoing_payment_found only from a decided, checked answer", async () => {
