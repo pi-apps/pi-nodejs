@@ -17,6 +17,7 @@ export type PiPaymentSdkErrorCode =
   | "envelope_mismatch"
   | "invalid_sent_transaction"
   | "invalid_wallet_private_seed"
+  | "landed_unlinked"
   | "memo_not_string"
   | "metadata_not_object"
   | "missing_amount"
@@ -49,6 +50,8 @@ const errorMessages: Record<PiPaymentSdkErrorCode, string> = {
   envelope_expired:
     "Horizon has no successful record of this transaction, and its validity window (maxTime) has passed, so it can no longer be included. A lagging Horizon replica can miss a transaction: look the txid up yourself before paying again, and make sure no other transaction for this payment (from another process or instance) may still land.",
   envelope_mismatch: "The envelope is not a transaction this app wallet signed for this payment.",
+  landed_unlinked:
+    "This envelope's transaction (txid) landed on chain, but the platform doesn't link it to the payment: the payment is cancelled, or linked to another transaction (linkedTxid). It paid outside the payment: don't pay the payment again, reconcile this transaction.",
   invalid_sent_transaction:
     "The stored transaction must be { txid, maxTime } (a 64-character hex hash and Unix seconds) or { envelopeXdr }, as an earlier payment error gave them.",
   invalid_wallet_private_seed: "Invalid wallet private seed.",
@@ -129,6 +132,10 @@ export interface PiPaymentErrorAdditionalData {
     // public). Resubmitting it (resubmitPayment) can't pay twice: its sequence number lets it land at most once.
     envelopeXdr?: string;
     verificationError?: string;
+    // landed_unlinked: the transaction the platform links to the payment, if any.
+    linkedTxid?: string;
+    // An error the Pi Platform answered: its HTTP status (a 4xx is its decision; a 5xx may have been applied).
+    status?: number;
   };
   messageOverride?: string;
 }
@@ -141,6 +148,8 @@ export interface IPiPaymentError {
   maxTime?: number;
   envelopeXdr?: string;
   verificationError?: string;
+  linkedTxid?: string;
+  status?: number;
 }
 
 export class PiPaymentError extends Error implements IPiPaymentError {
@@ -151,6 +160,8 @@ export class PiPaymentError extends Error implements IPiPaymentError {
   public maxTime?: number;
   public envelopeXdr?: string;
   public verificationError?: string;
+  public linkedTxid?: string;
+  public status?: number;
 
   constructor(code: PiPaymentErrorCode, data?: PiPaymentErrorAdditionalData) {
     super(
@@ -163,5 +174,7 @@ export class PiPaymentError extends Error implements IPiPaymentError {
     if (data?.data?.maxTime !== undefined) this.maxTime = data.data.maxTime;
     if (data?.data?.envelopeXdr !== undefined) this.envelopeXdr = data.data.envelopeXdr;
     this.verificationError = data?.data?.verificationError;
+    if (data?.data?.linkedTxid !== undefined) this.linkedTxid = data.data.linkedTxid;
+    if (data?.data?.status !== undefined) this.status = data.data.status;
   }
 }
