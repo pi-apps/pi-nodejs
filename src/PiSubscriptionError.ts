@@ -66,13 +66,13 @@ const errorMessages: Record<PiSubscriptionErrorCode, string> = {
 
 export interface PiSubscriptionErrorAdditionalData {
   data?: {
-    // The attempted transaction's hash, when available. With transaction_not_confirmed, look it up to check
-    // whether the transaction landed.
+    // The sent transaction's id (hash), when there is one. With transaction_not_confirmed the transaction may
+    // still land: look it up by this id before calling process again.
     txid?: string;
     // The contract error behind simulation_failed, when the contract raised one.
     contractErrorCode?: number;
     contractErrorName?: string;
-    // Error text from the RPC server, with URL user information removed.
+    // The raw error text from the RPC server.
     detail?: string;
   };
 }
@@ -84,16 +84,6 @@ export interface IPiSubscriptionError {
   contractErrorName?: string;
   detail?: string;
 }
-
-// The user information of a URL in error text (scheme://user:password@host), to be removed. Find the URL delimiter
-// before checking the scheme to avoid rescanning long diagnostic tokens.
-// - Credentials as a URL carries them (percent-encoded: no `"'<>,;`, no whitespace) are removed up to their `@`.
-// - Credentials holding one of `"'<>,;` raw are removed only when the `@` after them is followed by a host, an optional
-//   port and the end of an authority (`/`, `?`, `#`, `\`, whitespace or the end of the text). Otherwise the match
-//   would run past the end of a URL without credentials ("https://host","by":"ops@example.com") and remove text up
-//   to an unrelated `@`.
-const URL_CREDENTIALS =
-  /:\/\/(?<=[a-z][a-z\d+.-]*:\/\/)(?:[^\s/?#\\"'<>,;]*|[^\s/?#\\]*(?=@(?:\[[^\]\s/?#\\@]*\]|[^\s/?#\\@:"'<>,;]*)(?::\d*)?(?:[\s/?#\\]|$)))@/gi;
 
 export class PiSubscriptionError extends Error implements IPiSubscriptionError {
   public code: string;
@@ -111,9 +101,7 @@ export class PiSubscriptionError extends Error implements IPiSubscriptionError {
     this.txid = data?.data?.txid;
     this.contractErrorCode = data?.data?.contractErrorCode;
     this.contractErrorName = data?.data?.contractErrorName;
-    // Diagnostic text can come from either an RPC exception or a response field.
-    const detail = data?.data?.detail;
-    this.detail = typeof detail === "string" ? detail.replace(URL_CREDENTIALS, "://") : detail;
+    this.detail = data?.data?.detail;
   }
 }
 

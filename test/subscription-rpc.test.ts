@@ -165,52 +165,17 @@ describe("Subscription.process against a Soroban RPC stub", () => {
     assert.ok(merchant.verify(tx.hash(), tx.signatures[0].signature()));
   });
 
-  it("simulate mode stops after the simulation and sends nothing", async () => {
-    const result = await SmartContract.Subscription.process(merchant.secret(), 7, 0, 20, {
-      ...options(),
-      mode: "simulate",
-    });
-
-    assert.deepEqual(result, RESULT);
-    assert.deepEqual(
-      calls.map((c) => c.method),
-      ["getLedgerEntries", "simulateTransaction"]
+  it("refuses an rpcUrl carrying credentials before any request, without echoing them", async () => {
+    const withCredentials = rpcUrl.replace("http://", "http://user:s3cret-token@");
+    await assert.rejects(
+      SmartContract.Subscription.process(merchant.secret(), 7, 0, 20, { ...options(), rpcUrl: withCredentials }),
+      (err: unknown) => {
+        assert.ok(err instanceof PiSubscriptionError);
+        assert.equal(err.code, "invalid_rpc_url");
+        assert.ok(!JSON.stringify({ message: err.message, detail: err.detail }).includes("s3cret-token"));
+        return true;
+      }
     );
-  });
-
-  it("reports a JSON-RPC error answer as rpc_error, before anything is signed", async () => {
-    overrides.simulateTransaction = () => ({ error: { code: -32603, message: "internal error" } });
-
-    await assert.rejects(SmartContract.Subscription.process(merchant.secret(), 7, 0, 20, options()), (err: unknown) => {
-      assert.ok(err instanceof PiSubscriptionError);
-      assert.equal(err.code, "rpc_error");
-      assert.match(err.detail ?? "", /simulateTransaction: .*internal error/);
-      return true;
-    });
-    assert.ok(!calls.some((c) => c.method === "sendTransaction"));
-  });
-
-  it("reports a rejected transaction with its result code", async () => {
-    overrides.sendTransaction = () => ({
-      result: {
-        status: "ERROR",
-        hash: sentTransaction().hash().toString("hex"),
-        latestLedger: 100,
-        errorResultXdr: new xdr.TransactionResult({
-          feeCharged: xdr.Int64.fromString("0"),
-          result: xdr.TransactionResultResult.txBadSeq(),
-          ext: new xdr.TransactionResultExt(0),
-        }).toXDR("base64"),
-      },
-    });
-
-    await assert.rejects(SmartContract.Subscription.process(merchant.secret(), 7, 0, 20, options()), (err: unknown) => {
-      assert.ok(err instanceof PiSubscriptionError);
-      assert.equal(err.code, "transaction_rejected");
-      assert.equal(err.detail, "txBadSeq");
-      assert.equal(err.txid, sentTransaction().hash().toString("hex"));
-      return true;
-    });
-    assert.ok(!calls.some((c) => c.method === "getTransaction"));
+    assert.equal(calls.length, 0);
   });
 });

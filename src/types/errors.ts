@@ -3,7 +3,11 @@ import { PaymentDTO } from "./index.js";
 export type PiPaymentApiNotFoundErrorCode = "payment_not_found";
 
 export type PiPaymentApiValidationErrorCode =
-  PiPaymentApiNotFoundErrorCode | "invalid_amount" | "invalid_arguments" | "invalid_metadata" | "unknown_error";
+  | PiPaymentApiNotFoundErrorCode
+  | "invalid_amount"
+  | "invalid_arguments"
+  | "invalid_metadata"
+  | "unknown_error";
 
 export type PiPaymentApiCreateErrorCode =
   | PiPaymentApiNotFoundErrorCode
@@ -19,7 +23,8 @@ export type PiPaymentApiCreateErrorCode =
 
 export type PiPaymentApiCreateError<
   ErrorCode extends PiPaymentApiCreateErrorCode | PiPaymentApiValidationErrorCode =
-    PiPaymentApiCreateErrorCode | PiPaymentApiValidationErrorCode,
+    | PiPaymentApiCreateErrorCode
+    | PiPaymentApiValidationErrorCode,
 > =
   | {
       error: Exclude<ErrorCode, "ongoing_payment_found">;
@@ -53,7 +58,11 @@ export type PiPaymentApiCompleteError =
     };
 
 export type PiPaymentApiCancelErrorCode =
-  PiPaymentApiNotFoundErrorCode | "already_completed" | "cancelled_payment" | "forbidden" | "payment_tx_present";
+  | PiPaymentApiNotFoundErrorCode
+  | "already_completed"
+  | "cancelled_payment"
+  | "forbidden"
+  | "payment_tx_present";
 
 export type PiPaymentApiCancelError<ErrorCode extends PiPaymentApiCancelErrorCode = PiPaymentApiCancelErrorCode> =
   | {

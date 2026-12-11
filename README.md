@@ -14,7 +14,7 @@ npm install --save pi-backend@next
 yarn add pi-backend@next
 ```
 
-npm and yarn save this as `"pi-backend": "^1.0.0"` (`"^1.0.0-rc.1"` while the release candidate is on `next`), so later updates stay on 1.x. Installing without a tag (`npm install pi-backend`) still gives 0.1.x, the version most apps run today (see [Versions](#versions)).
+npm and yarn save this as `"pi-backend": "^1.0.0"`, so later updates stay on 1.x. Installing without a tag (`npm install pi-backend`) still gives 0.1.x, the version most apps run today (see [Versions](#versions)).
 
 ## Versions
 
@@ -28,8 +28,8 @@ npm and yarn save this as `"pi-backend": "^1.0.0"` (`"^1.0.0-rc.1"` while the re
 ## Upgrading from 0.1.x to 1.x
 
 1. **Use Node.js 22.12 or later.** 1.x depends on `@stellar/stellar-sdk` 16, which needs Node.js 22 or later. Its CommonJS build loads ES-module-only dependencies with `require()`, which Node.js 22 enables by default from 22.12. Apps that must stay on an older Node.js can use 0.1.x.
-2. **Install 1.x:** `npm install pi-backend@next` (or `yarn add pi-backend@next`). This replaces `"^0.1.3"` with `"^1.0.0"` (or `"^1.0.0-rc.1"` during the release candidate) in your `package.json`.
-3. **Loading the package:** TypeScript and CommonJS code loads it as before. TypeScript apps need TypeScript 5.0 or later, with any `moduleResolution` (`node10`, `node16`, `nodenext` or `bundler`). Before each publish, every setup is type-checked with the repository's own TypeScript, the CommonJS `node16` and `nodenext` setups also with TypeScript 5.6, and every setup with TypeScript 5.0 and `skipLibCheck` on (except CommonJS with `module: "preserve"`, which TypeScript has only from 5.4). On TypeScript 5.0 to 5.2 with `skipLibCheck` off, `@types/node` 22 doesn't compile on its own, whatever else the app uses. In plain Node.js ES modules, the default import is now the `PiNetwork` class itself (0.1.x was CommonJS only and gave the whole exports object there), so drop any `.default` you added as a workaround:
+2. **Install 1.x:** `npm install pi-backend@next` (or `yarn add pi-backend@next`). This replaces `"^0.1.3"` with `"^1.0.0"` in your `package.json`.
+3. **Loading the package:** TypeScript and CommonJS code loads it as before. TypeScript apps need TypeScript 5.6 or later. Before each publish, the packed package is type-checked with TypeScript 5.6 as CommonJS (`node10` and `node16`) and as an ES module (`nodenext` and `bundler`). In plain Node.js ES modules, the default import is now the `PiNetwork` class itself (0.1.x was CommonJS only and gave the whole exports object there), so drop any `.default` you added as a workaround:
    ```javascript
    import PiNetwork from "pi-backend";                // ES modules / TypeScript
    const PiNetwork = require("pi-backend").default;  // CommonJS
@@ -55,6 +55,7 @@ npm and yarn save this as `"pi-backend": "^1.0.0"` (`"^1.0.0-rc.1"` while the re
    }
    ```
    Invalid arguments are reported the same way, e.g. `missing_api_key`, `invalid_wallet_private_seed`, `amount_not_number`.
+
 6. **Proxies:** if your server reaches the internet through `HTTP_PROXY`/`HTTPS_PROXY`, note that `@stellar/stellar-sdk` 16 sends Pi Blockchain requests (Horizon for A2U, Soroban RPC for subscriptions) with Node.js's built-in `fetch`, which ignores those variables by default. 0.1.x sent them with axios, which reads the variables. Requests to the Pi Platform API still use axios. To send Pi Blockchain requests through your proxy:
    - **Node.js 22.21+ or 24.5+:** start Node.js with `NODE_USE_ENV_PROXY=1` or `--use-env-proxy`. On Node.js 24.0–24.4 only `NODE_USE_ENV_PROXY=1` works.
    - **Node.js 22.12–22.20 and 23.x:** install `undici@7` in your app and set the global dispatcher before your first Pi Blockchain request. Node.js's built-in `fetch` then uses it, and it reads `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`. You can also upgrade Node.js to a version with built-in proxy support.
@@ -63,8 +64,6 @@ npm and yarn save this as `"pi-backend": "^1.0.0"` (`"^1.0.0-rc.1"` while the re
      import { setGlobalDispatcher, EnvHttpProxyAgent } from "undici";
      setGlobalDispatcher(new EnvHttpProxyAgent());
      ```
-
-   When a proxy variable is set and neither is in place, `submitPayment` (right before its first Horizon request) and `SmartContract.Subscription.process` emit one Node.js warning per process (code `PI_BACKEND_PROXY_IGNORED`, without the proxy's address), so the cause of the failing requests shows in your logs. If those hosts are reached directly on purpose, ignore it (or filter that code).
 
 The payment methods themselves (`createPayment`, `submitPayment`, `completePayment`, `getPayment`, `cancelPayment`, `getIncompleteServerPayments`), their arguments and their return values are unchanged.
 
@@ -323,7 +322,7 @@ type IntegerInput = string | number | bigint; // a number, a bigint or a string 
 
 type ProcessOptions = {
   mode?: ProcessMode;          // "simulate" | "submit", default "submit"
-  rpcUrl?: string;             // default: Pi Testnet RPC (https://rpc.testnet.minepi.com); may carry credentials, see below
+  rpcUrl?: string;             // default: Pi Testnet RPC (https://rpc.testnet.minepi.com); no credentials (user:password@)
   networkPassphrase?: string;  // default: "Pi Testnet"
   contractAddress?: string;    // default: the Pi Testnet Subscription contract
   timeoutSecs?: number;        // how long the transaction stays valid (1..4294967295), default 180
@@ -342,8 +341,6 @@ type ProcessResult = {
   total: number;   // all subscriptions of the service
 };
 ```
-
-If your RPC provider uses HTTP Basic authentication, put the credentials in `rpcUrl` (`https://user:password@rpc.example.com/`, with any reserved character in them percent-encoded). They are removed from the URL and sent as an `Authorization: Basic` header on every RPC request. They are also removed from any URL in an error's `detail`. Credentials that aren't valid percent-encoding are refused with `invalid_options`. Credentials need an `https:` URL: in an `http:` URL they would cross the network in clear text, so they are refused with `invalid_rpc_url` unless the host is this machine (`localhost`, `127.0.0.0/8` or `[::1]`). With credentials, an RPC answer that redirects (3xx) is never followed, so the `Authorization` header only ever reaches the server in `rpcUrl`. The redirect counts as a failed request, with the outcome of any other failed request at that step: `rpc_error` while reading the account or simulating (nothing was sent); `transaction_not_confirmed` with the `txid` when it answers `sendTransaction` (the transaction may still land); and while waiting for the result, the `getTransaction` lookup is retried until the deadline (`timeoutSecs` plus 10 seconds), then `transaction_not_confirmed` with the `txid`.
 
 The return type follows `mode`, so TypeScript code can read `preview.total` or `outcome.txid` without narrowing. All of these types are exported from `pi-backend`.
 
@@ -379,13 +376,13 @@ The merchant account pays the fee. On the default Pi Testnet contract a call has
 
 To avoid it, run them one after the other (for example, run the scheduled `process` job when your server isn't sending payouts, or send both through one queue), or use a separate wallet for one of them.
 
+## Developing this package
+
+Apps using `pi-backend` need Node.js 22.12 or later. Working on the package itself needs **Node.js 22.13 or later**: some of the development tools in `yarn.lock` (ESLint's dependencies) require it, so `yarn install --frozen-lockfile` refuses Node.js 22.12.
+
 ## Troubleshooting
 
 ### Error when creating a payment: "You need to complete the ongoing payment first to create a new one."
 
 See documentation for the `getIncompleteServerPayments` above.
 
-
-### Install complains about `engines`, or the package fails to load
-
-Check `node -v` and use Node.js 22.12 or later. npm warns with `EBADENGINE` by default, and Yarn 1 refuses the install. The package checks the Node.js version at load time. In ES modules, a dependency can fail to load before the version check runs. Apps on older Node.js can use 0.1.x.

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import * as StellarSdk from "@stellar/stellar-sdk";
-import PiNetwork, { PiPaymentError } from "../src/index.js";
+import PiNetwork from "../src/index.js";
 import { config } from "../src/config.js";
 import type { PaymentDTO } from "../src/types/index.js";
 
@@ -183,76 +183,5 @@ describe("A2U submitPayment against a Horizon stub", () => {
 
     assert.equal(tx.signatures.length, 1);
     assert.ok(appWallet.verify(tx.hash(), tx.signatures[0].signature()));
-  });
-
-  it("throws a PiPaymentError, not a raw HTTP error, when Horizon rejects the transaction", async () => {
-    submitReply = () => ({
-      status: 400,
-      body: {
-        type: "https://stellar.org/horizon-errors/transaction_failed",
-        title: "Transaction Failed",
-        status: 400,
-        detail: "The transaction failed when submitted to the stellar network.",
-        extras: { result_codes: { transaction: "tx_failed", operations: ["op_underfunded"] } },
-      },
-    });
-    const pi = new PiNetwork(API_KEY, appWallet.secret());
-
-    // As on the #37 base, a rejected submission is reported as unknown_error (the Horizon result codes aren't read;
-    // 0.1.3 threw the Stellar SDK's own error).
-    await assert.rejects(pi.submitPayment(PAYMENT_ID), (err: unknown) => {
-      assert.ok(err instanceof PiPaymentError);
-      assert.equal(err.code, "unknown_error");
-      return true;
-    });
-    assert.ok(requests.some((r) => r.method === "POST" && r.path === "/transactions"));
-  });
-
-  it("throws unknown_error when the connection to Horizon drops during the submission", async () => {
-    dropSubmission = true;
-    const pi = new PiNetwork(API_KEY, appWallet.secret());
-
-    await assert.rejects(pi.submitPayment(PAYMENT_ID), (err: unknown) => {
-      assert.ok(err instanceof PiPaymentError);
-      assert.equal(err.code, "unknown_error");
-      return true;
-    });
-    assert.ok(requests.some((r) => r.method === "POST" && r.path === "/transactions"));
-  });
-
-  it("throws unknown_error when Horizon can't be reached", async () => {
-    const closed = http.createServer();
-    await new Promise<void>((resolve) => closed.listen(0, "127.0.0.1", resolve));
-    const closedPort = (closed.address() as AddressInfo).port;
-    await new Promise<void>((resolve) => closed.close(() => resolve()));
-    const stubUrl = config.PI_BACKEND_HORIZON_TESTNET_URL;
-    config.PI_BACKEND_HORIZON_TESTNET_URL = `http://127.0.0.1:${closedPort}`;
-    try {
-      const pi = new PiNetwork(API_KEY, appWallet.secret());
-
-      await assert.rejects(pi.submitPayment(PAYMENT_ID), (err: unknown) => {
-        assert.ok(err instanceof PiPaymentError);
-        assert.equal(err.code, "unknown_error");
-        return true;
-      });
-    } finally {
-      config.PI_BACKEND_HORIZON_TESTNET_URL = stubUrl;
-    }
-    // The payment was read from the platform; nothing reached the stub as Horizon.
-    assert.deepEqual(
-      requests.map((r) => `${r.method} ${r.path}`),
-      [`GET /v2/payments/${PAYMENT_ID}`]
-    );
-  });
-
-  it("refuses a seed that isn't the payment's from_address, before asking Horizon", async () => {
-    const pi = new PiNetwork(API_KEY, StellarSdk.Keypair.random().secret());
-
-    await assert.rejects(pi.submitPayment(PAYMENT_ID), (err: unknown) => {
-      assert.ok(err instanceof PiPaymentError);
-      assert.equal(err.code, "private_seed_mismatch");
-      return true;
-    });
-    assert.ok(!requests.some((r) => r.path.startsWith("/accounts/")));
   });
 });

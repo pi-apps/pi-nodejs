@@ -1,6 +1,3 @@
-// Must stay the first import: it checks the Node.js version before any dependency loads in the CommonJS build (in
-// the ESM build the dependencies load first; see nodeVersion.ts).
-import "./nodeVersion.js";
 import * as StellarSdk from "@stellar/stellar-sdk";
 import { NetworkPassphrase, PaymentArgs, PaymentDTO, TransactionData } from "./types/index.js";
 import { createPlatformApiClient, isMainnet, isSubmitTransactionErrorResponse } from "./utils.js";
@@ -10,7 +7,6 @@ import { PiPaymentError } from "./PiPaymentError.js";
 import { PiPaymentApiCancelError, PiPaymentApiCompleteError, PiPaymentApiCreateError } from "./types/errors.js";
 import { SmartContract } from "./subscription.js";
 import { PiSubscriptionError } from "./PiSubscriptionError.js";
-import { warnIfProxyIgnored } from "./proxyWarning.js";
 
 export default class PiNetwork {
   private api: AxiosInstance;
@@ -170,7 +166,7 @@ export default class PiNetwork {
         "/payments/incomplete_server_payments"
       );
       return response.data.incomplete_server_payments;
-    } catch {
+    } catch (err) {
       throw new PiPaymentError("unknown_error");
     }
   };
@@ -202,8 +198,6 @@ export default class PiNetwork {
   };
 
   private getHorizonClient = (network: NetworkPassphrase) => {
-    // Right before the first Horizon request, so a proxy dispatcher the app sets after `new PiNetwork` counts.
-    warnIfProxyIgnored();
     const serverUrl = isMainnet(network)
       ? config.PI_BACKEND_HORIZON_MAINNET_URL
       : config.PI_BACKEND_HORIZON_TESTNET_URL;
