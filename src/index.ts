@@ -1,12 +1,12 @@
 import * as StellarSdk from "@stellar/stellar-sdk";
-import { NetworkPassphrase, PaymentArgs, PaymentDTO, TransactionData } from "./types";
-import { createPlatformApiClient, isMainnet, isSubmitTransactionErrorResponse } from "./utils";
-import { config } from "./config";
+import { NetworkPassphrase, PaymentArgs, PaymentDTO, TransactionData } from "./types/index.js";
+import { createPlatformApiClient, isMainnet, isSubmitTransactionErrorResponse } from "./utils.js";
+import { config } from "./config.js";
 import { AxiosInstance, isAxiosError } from "axios";
-import { PiPaymentError } from "./PiPaymentError";
-import { PiPaymentApiCancelError, PiPaymentApiCompleteError, PiPaymentApiCreateError } from "./types/errors";
-import { SmartContract } from "./subscription";
-import { PiSubscriptionError } from "./PiSubscriptionError";
+import { PiPaymentError } from "./PiPaymentError.js";
+import { PiPaymentApiCancelError, PiPaymentApiCompleteError, PiPaymentApiCreateError } from "./types/errors.js";
+import { SmartContract } from "./subscription.js";
+import { PiSubscriptionError } from "./PiSubscriptionError.js";
 
 export default class PiNetwork {
   private api: AxiosInstance;
@@ -243,5 +243,5 @@ export type {
   ProcessOptions,
   ProcessResult,
   ProcessSubmitResult,
-} from "./types/subscription";
-export type { PiSubscriptionErrorCode } from "./PiSubscriptionError";
+} from "./types/subscription.js";
+export type { PiSubscriptionErrorCode } from "./PiSubscriptionError.js";

@@ -5,12 +5,25 @@
   "main": "dist/index.cjs",
   "module": "dist/index.js",
   "types": "dist/index.d.ts",
+  "files": [
+    "dist",
+    ".env.production",
+    "CHANGELOG.md"
+  ],
   "exports": {
     ".": {
-      "types": "./dist/index.d.ts",
-      "import": "./dist/index.js",
-      "require": "./dist/index.cjs",
-      "default": "./dist/index.js"
+      "import": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "require": {
+        "types": "./dist/cjs/index.d.ts",
+        "default": "./dist/index.cjs"
+      },
+      "default": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      }
     }
   },
   "repository": "git@github.com:pi-apps/pi-nodejs.git",
@@ -18,17 +31,22 @@
   "author": "Pi Core Team",
   "license": "PiOS",
   "scripts": {
+    "clean": "node -e \"require('fs').rmSync('dist', { recursive: true, force: true })\"",
     "build": "yarn build:types && yarn build:js",
     "build:js": "PI_ENV=production tsx esbuild.ts",
-    "build:types": "tsc --outDir dist",
-    "dev": "concurrently \"yarn dev:types\" \"yarn dev:js\"",
+    "build:types": "tsc --outDir dist && yarn build:cjs-types",
+    "build:cjs-types": "node scripts/mark-cjs-types.mjs && tsc --outDir dist/cjs --declarationDir dist/cjs",
+    "dev": "concurrently \"yarn dev:types\" \"yarn dev:cjs-types\" \"yarn dev:js\"",
     "dev:js": "PI_ENV=development tsx esbuild.ts --watch",
     "dev:types": "tsc --outDir dist --watch",
+    "dev:cjs-types": "node scripts/mark-cjs-types.mjs && tsc --outDir dist/cjs --declarationDir dist/cjs --watch",
     "lint": "eslint . --ext .ts",
     "lint:fix": "eslint . --ext .ts --fix",
     "format": "prettier --write \"src/**/*.ts\"",
     "type-check": "tsc --noEmit && tsc -p tsconfig.test.json",
-    "test": "PI_ENV=production node --import tsx --test test/*.test.ts"
+    "test": "PI_ENV=production node --import tsx --test test/*.test.ts",
+    "prepublishOnly": "yarn clean && yarn build && node scripts/check-consumer-types.mjs",
+    "check:consumers": "yarn clean && yarn build && node scripts/check-consumer-types.mjs"
   },
   "devDependencies": {
     "@types/node": "20",

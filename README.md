@@ -29,11 +29,12 @@ npm and yarn save this as `"pi-backend": "^1.0.0"`, so later updates stay on 1.x
 
 1. **Use Node.js 20 or later.** 1.x depends on `@stellar/stellar-sdk` 14, which needs it.
 2. **Install 1.x:** `npm install pi-backend@next` (or `yarn add pi-backend@next`). This replaces `"^0.1.3"` with `"^1.0.0"` in your `package.json`.
-3. **Loading the package:** TypeScript and CommonJS code loads it as before. In plain Node.js ES modules, the default import is now the `PiNetwork` class itself (0.1.x was CommonJS only and gave the whole exports object there), so drop any `.default` you added as a workaround:
+3. **Loading the package:** TypeScript and CommonJS code loads it as before. TypeScript apps need TypeScript 5.6 or later. Before each publish, the packed package is type-checked with TypeScript 5.6 as CommonJS (`node10` and `node16`) and as an ES module (`nodenext` and `bundler`). In plain Node.js ES modules, the default import is now the `PiNetwork` class itself (0.1.x was CommonJS only and gave the whole exports object there), so drop any `.default` you added as a workaround:
    ```javascript
    import PiNetwork from "pi-backend";                // ES modules / TypeScript
    const PiNetwork = require("pi-backend").default;  // CommonJS
    ```
+   Load it with one module system across your app. `import` and `require()` get separate copies of the package: `dist/index.js` and `dist/index.cjs` at runtime, and two sets of type declarations (`dist/` and `dist/cjs/`). If one file `import`s it and another `require()`s it, an error thrown by one copy isn't an instance of the other copy's class, so `err instanceof PiPaymentError` (or `PiSubscriptionError`) returns `false` at runtime. TypeScript doesn't warn about it: both declaration trees describe the same shapes, so the types match while the runtime check fails. If you can't avoid mixing them, check `err.code` instead of `instanceof`.
 4. **The constructor no longer takes a third `options` argument.** In 0.1.x, `new PiNetwork(apiKey, walletPrivateSeed, { baseUrl })` could point the SDK at another Platform API host. 1.x always uses `https://api.minepi.com`, so drop the third argument:
    ```javascript
    const pi = new PiNetwork(apiKey, walletPrivateSeed);
