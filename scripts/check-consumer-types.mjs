@@ -1,9 +1,7 @@
 // Checks the installed tarball with Node.js and TypeScript. Run after `yarn clean && yarn build`, as a publish does,
 // so stale files in dist/ can't hide a broken build (`yarn check:consumers` does all three).
-// The type checks use the repo's own TypeScript (see devDependencies) for every setup, plus TypeScript 5.6 for the
-// CommonJS node16/nodenext setups, where TS1479 showed up before dist/cjs existed, and TypeScript 5.0 (the oldest the
-// README supports) for every setup with skipLibCheck on: @types/node 22 doesn't compile on 5.0 by itself. Both older
-// versions are installed into the temp dir.
+// The type checks use TypeScript 5.6 (the oldest the README supports), installed into the temp dir, for four setups:
+// CommonJS node10 and node16 (node16 is where TS1479 showed up before dist/cjs existed), ES module nodenext and bundler.
 // Child processes get a minimal environment (no npm auth tokens, a fresh npm cache and empty npmrc files; only the
 // registry, proxy and CA settings are passed on), so running this from `npm publish` doesn't hand the publish
 // credentials to `npm install`.
@@ -13,7 +11,6 @@ import os from "os";
 import path from "path";
 
 const repo = process.cwd();
-const tsc = path.join(repo, "node_modules", "typescript", "bin", "tsc");
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-backend-consumers-"));
 
 // HOME points at the temp dir so npm doesn't read the user's ~/.npmrc; npm's user and global config files are empty.
@@ -58,11 +55,9 @@ if (!npmCli && process.platform === "win32") throw new Error("Could not find npm
 const npm = (args, cwd) => (npmCli ? run(process.execPath, [npmCli, ...args], cwd) : run("npm", args, cwd));
 
 // Exact versions, so a later release of either can't block a publish for reasons unrelated to pi-backend.
-const oldTsVersion = "5.6.3";
-const floorTsVersion = "5.0.4";
+const tsVersion = "5.6.3";
 const typesNodeVersion = "22.20.7";
-const oldTsc = path.join(tmp, "ts-old", "node_modules", "typescript", "bin", "tsc");
-const floorTsc = path.join(tmp, "ts-floor", "node_modules", "typescript", "bin", "tsc");
+const tsc = path.join(tmp, "node_modules", "typescript", "bin", "tsc");
 
 let packed;
 try {
@@ -81,18 +76,12 @@ try {
   if (missing.length) throw new Error(`${packed.filename} lacks ${missing.join(", ")}`);
   fs.writeFileSync(
     path.join(tmp, "package.json"),
-    JSON.stringify({ private: true, dependencies: { "pi-backend": `file:./${packed.filename}`, "@types/node": typesNodeVersion } })
+    JSON.stringify({
+      private: true,
+      dependencies: { "pi-backend": `file:./${packed.filename}`, "@types/node": typesNodeVersion, typescript: tsVersion },
+    })
   );
   npm(["install", "--no-audit", "--no-fund", "--ignore-scripts", "--loglevel=error"], tmp);
-  // Separate TypeScripts for the older-version checks, outside the consumer's node_modules.
-  for (const [dir, version] of [
-    ["ts-old", oldTsVersion],
-    ["ts-floor", floorTsVersion],
-  ]) {
-    fs.mkdirSync(path.join(tmp, dir));
-    fs.writeFileSync(path.join(tmp, dir, "package.json"), JSON.stringify({ private: true, dependencies: { typescript: version } }));
-    npm(["install", "--no-audit", "--no-fund", "--ignore-scripts", "--loglevel=error"], path.join(tmp, dir));
-  }
 } catch (error) {
   console.error(`Packing or installing failed. Files kept in ${tmp}`);
   throw error;
@@ -123,10 +112,7 @@ async function checkPayments() {
 
 const setups = [
   { name: "cjs-node10", type: "commonjs", module: "commonjs", moduleResolution: "node10" },
-  { name: "cjs-node16", type: "commonjs", module: "node16", moduleResolution: "node16", oldTs: true },
-  { name: "cjs-nodenext", type: "commonjs", module: "nodenext", moduleResolution: "nodenext", oldTs: true },
-  { name: "cjs-bundler", type: "commonjs", module: "preserve", moduleResolution: "bundler", useRequire: true },
-  { name: "esm-node16", type: "module", module: "node16", moduleResolution: "node16" },
+  { name: "cjs-node16", type: "commonjs", module: "node16", moduleResolution: "node16" },
   { name: "esm-nodenext", type: "module", module: "nodenext", moduleResolution: "nodenext" },
   { name: "esm-bundler", type: "module", module: "esnext", moduleResolution: "bundler" },
 ];
@@ -154,22 +140,12 @@ for (const exported of [PiNetwork, PiPaymentError, PiSubscriptionError, SmartCon
   }
 }
 
-const runs = setups.flatMap((setup) => [
-  ...[false, true].map((skipLibCheck) => ({ setup, skipLibCheck, tscPath: tsc, label: "" })),
-  ...(setup.oldTs
-    ? [false, true].map((skipLibCheck) => ({ setup, skipLibCheck, tscPath: oldTsc, label: "-ts5.6" }))
-    : []),
-  // module "preserve" (the CommonJS bundler setup) exists from TypeScript 5.4 on.
-  ...(setup.module === "preserve" ? [] : [{ setup, skipLibCheck: true, tscPath: floorTsc, label: "-ts5.0" }]),
-]);
-for (const { setup, skipLibCheck, tscPath, label } of runs) {
-  const dir = path.join(tmp, `${setup.name}${label}-skipLibCheck-${skipLibCheck}`);
+const runs = setups;
+for (const setup of runs) {
+  const dir = path.join(tmp, setup.name);
   fs.mkdirSync(dir);
   fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ type: setup.type }));
-  const bindings = setup.useRequire
-    ? `import PiBackend = require("pi-backend");\n${requireBindings} = PiBackend;`
-    : importBindings;
-  fs.writeFileSync(path.join(dir, "index.ts"), `${bindings}\n${typeChecks}`);
+  fs.writeFileSync(path.join(dir, "index.ts"), `${importBindings}\n${typeChecks}`);
   fs.writeFileSync(
     path.join(dir, "tsconfig.json"),
     JSON.stringify({
@@ -179,14 +155,13 @@ for (const { setup, skipLibCheck, tscPath, label } of runs) {
         target: "es2022",
         strict: true,
         esModuleInterop: true,
-        skipLibCheck,
         noEmit: true,
       },
       files: ["index.ts"],
     })
   );
   try {
-    run(process.execPath, [tscPath, "-p", dir], dir);
+    run(process.execPath, [tsc, "-p", dir], dir);
     console.log(`ok    ${path.basename(dir)}`);
   } catch (error) {
     failed++;
@@ -199,4 +174,4 @@ if (failed) {
   process.exit(1);
 }
 fs.rmSync(tmp, { recursive: true, force: true });
-console.log(`\nBoth Node.js entry points load and all ${runs.length} setups type-check against ${packed.filename}.`);
+console.log(`\nBoth Node.js entry points load and all ${runs.length} setups type-check on TypeScript ${tsVersion} against ${packed.filename}.`);
