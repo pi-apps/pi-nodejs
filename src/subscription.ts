@@ -1,6 +1,6 @@
 import * as StellarSdk from "@stellar/stellar-sdk";
-import { IntegerInput, ProcessOptions, ProcessResult, ProcessSubmitResult } from "./types/subscription";
-import { parseContractError, PiSubscriptionError, PiSubscriptionErrorCode } from "./PiSubscriptionError";
+import { IntegerInput, ProcessOptions, ProcessResult, ProcessSubmitResult } from "./types/subscription.js";
+import { parseContractError, PiSubscriptionError, PiSubscriptionErrorCode } from "./PiSubscriptionError.js";
 
 // Inclusion fee in stroops (0.01 Pi), the same as the client SDK's smart-contract calls.
 const INCLUSION_FEE = "100000";
@@ -327,6 +327,9 @@ async function processSubscriptions(
 
   const rpcUrl = toHttpUrl(options.rpcUrl ?? DEFAULT_RPC_URL);
   if (!rpcUrl) throw new PiSubscriptionError("invalid_rpc_url");
+  // Stellar SDK 16's fetch transport refuses a URL with user information, and a credential must not end up in an
+  // error: refused before any request, without echoing the URL.
+  if (rpcUrl.username !== "" || rpcUrl.password !== "") throw new PiSubscriptionError("invalid_rpc_url");
   const networkPassphrase = options.networkPassphrase ?? DEFAULT_NETWORK_PASSPHRASE;
   if (typeof networkPassphrase !== "string" || networkPassphrase === "") {
     throw new PiSubscriptionError("invalid_network_passphrase");

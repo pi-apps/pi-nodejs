@@ -16,14 +16,23 @@ Published under the npm `next` tag (`npm install pi-backend@next`). The default 
 
 ### Breaking changes
 
-- **Node.js 20 or later** is required (`@stellar/stellar-sdk` 14).
+- **Node.js 22.12 or later** is required. `@stellar/stellar-sdk` 16 needs Node.js 22 or later and its CommonJS build uses `require()` to load ES-module-only dependencies. Node.js 22 enables that support by default from 22.12. Apps on older Node.js can use 0.1.x.
+- Pi Blockchain requests (Horizon and Soroban RPC) go through `@stellar/stellar-sdk` 16's `fetch`-based client instead of axios, so they no longer follow `HTTP_PROXY`/`HTTPS_PROXY` by default. To route them through a proxy, start Node.js 22.21+ or 24.5+ with `NODE_USE_ENV_PROXY=1` or `--use-env-proxy` (24.0–24.4: only `NODE_USE_ENV_PROXY=1`); on Node.js 22.12–22.20 and 23.x, set undici's `EnvHttpProxyAgent` as the global dispatcher (see the README's upgrade notes). Pi Platform API requests still use axios.
+- `SmartContract.Subscription.process` refuses an `rpcUrl` that carries credentials (`user:password@`) with `invalid_rpc_url`, before any request; the error doesn't include the URL.
 - The `PiNetwork` constructor no longer takes a third `options` argument (`{ baseUrl }`); the Platform API URL is always `https://api.minepi.com`.
 - Payment methods throw `PiPaymentError` (with a `code`) instead of plain `Error`s or raw axios errors, and validate their arguments up front (e.g. `missing_api_key`, `invalid_wallet_private_seed`).
 
+### Changed
+
+- Dependencies: `@stellar/stellar-sdk` ^14.5.0 → ~16.4.1 (the Stellar SDK's LTS line) and `axios` ^1.8.4 → ^1.21.1.
+
 ### Fixed
+
+- `npm audit` reports no vulnerabilities: `@stellar/stellar-sdk` 16 replaces the `toml` package (high-severity advisories) with `smol-toml`, and Pi Platform API requests use `axios` 1.21.1 or later.
 
 - The package's config file is found when the package is loaded as an ES module.
 - Dependencies are no longer bundled into the build, so the Stellar SDK's own `require()` calls keep working.
+- The type declarations resolve in TypeScript's `node10`, `node16`, `nodenext` and `bundler` modes. The bare `types` and `utils` imports are now relative, and relative imports carry `.js` extensions. CommonJS consumers using conditional exports get their own declarations in `dist/cjs/`, avoiding TS1479 when TypeScript requires a CommonJS declaration.
 
 ## 0.1.3
 
