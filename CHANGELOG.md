@@ -32,7 +32,7 @@ Published under the npm `next` tag (`npm install pi-backend@next`). The default 
 
 - The package's config file is found when the package is loaded as an ES module.
 - Dependencies are no longer bundled into the build, so the Stellar SDK's own `require()` calls keep working.
-- The type declarations resolve in TypeScript's `node10`, `node16`, `nodenext` and `bundler` modes, with or without `skipLibCheck`. The bare `types` and `utils` imports are now relative, and relative imports carry `.js` extensions. CommonJS consumers using conditional exports get their own declarations in `dist/cjs/`, avoiding TS1479 when TypeScript requires a CommonJS declaration.
+- The type declarations resolve in TypeScript's `node10`, `node16`, `nodenext` and `bundler` modes. The bare `types` and `utils` imports are now relative, and relative imports carry `.js` extensions. CommonJS consumers using conditional exports get their own declarations in `dist/cjs/`, avoiding TS1479 when TypeScript requires a CommonJS declaration.
 
 ## 0.1.3
 
