@@ -1,11 +1,11 @@
-import { PaymentDTO } from "./types/index.js";
+import { PaymentDTO } from "./types/index";
 import {
   PiPaymentApiValidationErrorCode,
   PiPaymentApiCreateErrorCode,
   PiPaymentApiCompleteErrorCode,
   PiPaymentApiCancelErrorCode,
-} from "./types/errors.js";
-import { OperationResultCode, TransactionResultCode } from "./utils.js";
+} from "./types/errors";
+import { OperationResultCode, TransactionResultCode } from "utils";
 
 export type PiPaymentSdkErrorCode =
   | TransactionResultCode

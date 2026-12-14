@@ -57,9 +57,7 @@ type Reply = { status: number; body: unknown };
 
 let server: http.Server;
 let requests: Request[];
-let submitReply: (body: string) => Reply;
 // When set, the stub drops the connection of a POST /transactions without answering.
-let dropSubmission: boolean;
 
 const route = (req: Request): Reply => {
   if (req.method === "GET" && req.path === `/v2/payments/${PAYMENT_ID}`) return { status: 200, body: payment() };
@@ -83,7 +81,11 @@ const route = (req: Request): Reply => {
   if (req.method === "GET" && req.path === "/fee_stats")
     return { status: 200, body: { last_ledger_base_fee: BASE_FEE } };
   if (req.method === "GET" && req.path === "/") return { status: 200, body: {} };
-  if (req.method === "POST" && req.path === "/transactions") return submitReply(req.body);
+  if (req.method === "POST" && req.path === "/transactions")
+    return {
+      status: 200,
+      body: { id: TX_HASH, hash: TX_HASH, successful: true, ledger: 7, result_xdr: paymentSuccessResultXdr() },
+    };
   return { status: 404, body: { title: "Resource Missing", status: 404 } };
 };
 
@@ -113,10 +115,6 @@ before(async () => {
         body,
       };
       requests.push(request);
-      if (dropSubmission && request.method === "POST" && request.path === "/transactions") {
-        req.socket.destroy();
-        return;
-      }
       const reply = route(request);
       res.writeHead(reply.status, { "Content-Type": "application/json", Date: new Date(SERVER_DATE).toUTCString() });
       res.end(JSON.stringify(reply.body));
@@ -138,11 +136,6 @@ after(async () => {
 
 beforeEach(() => {
   requests = [];
-  dropSubmission = false;
-  submitReply = () => ({
-    status: 200,
-    body: { id: TX_HASH, hash: TX_HASH, successful: true, ledger: 7, result_xdr: paymentSuccessResultXdr() },
-  });
 });
 
 describe("A2U submitPayment against a Horizon stub", () => {

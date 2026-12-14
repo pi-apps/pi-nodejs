@@ -172,6 +172,7 @@ describe("Subscription.process against a Soroban RPC stub", () => {
       (err: unknown) => {
         assert.ok(err instanceof PiSubscriptionError);
         assert.equal(err.code, "invalid_rpc_url");
+        assert.match(err.detail ?? "", /must not contain credentials/);
         assert.ok(!JSON.stringify({ message: err.message, detail: err.detail }).includes("s3cret-token"));
         return true;
       }

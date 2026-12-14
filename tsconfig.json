@@ -1,11 +1,12 @@
 {
   "compilerOptions": {
+    "baseUrl": "./src",
     "outDir": "./dist",
-    "module": "nodenext",
+    "module": "es2020",
     "noImplicitAny": true,
     "target": "es2020",
     "allowJs": true,
-    "moduleResolution": "nodenext",
+    "moduleResolution": "node",
     "esModuleInterop": true,
     "declaration": true,
     "strict": true,
@@ -17,5 +18,5 @@
     "emitDeclarationOnly": true,
     "skipLibCheck": true
   },
-  "include": ["src"]
+  "exclude": ["esbuild.ts", "dist", "test"]
 }

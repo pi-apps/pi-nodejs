@@ -1,4 +1,4 @@
-import { PaymentDTO } from "./index.js";
+import { PaymentDTO } from "types";
 
 export type PiPaymentApiNotFoundErrorCode = "payment_not_found";
 
