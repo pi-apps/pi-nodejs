@@ -140,8 +140,7 @@ for (const exported of [PiNetwork, PiPaymentError, PiSubscriptionError, SmartCon
   }
 }
 
-const runs = setups;
-for (const setup of runs) {
+for (const setup of setups) {
   const dir = path.join(tmp, setup.name);
   fs.mkdirSync(dir);
   fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ type: setup.type }));
@@ -174,4 +173,4 @@ if (failed) {
   process.exit(1);
 }
 fs.rmSync(tmp, { recursive: true, force: true });
-console.log(`\nBoth Node.js entry points load and all ${runs.length} setups type-check on TypeScript ${tsVersion} against ${packed.filename}.`);
+console.log(`\nBoth Node.js entry points load and all ${setups.length} setups type-check on TypeScript ${tsVersion} against ${packed.filename}.`);
