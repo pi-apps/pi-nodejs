@@ -57,7 +57,6 @@ type Reply = { status: number; body: unknown };
 
 let server: http.Server;
 let requests: Request[];
-// When set, the stub drops the connection of a POST /transactions without answering.
 
 const route = (req: Request): Reply => {
   if (req.method === "GET" && req.path === `/v2/payments/${PAYMENT_ID}`) return { status: 200, body: payment() };
@@ -93,7 +92,7 @@ const route = (req: Request): Reply => {
 const postedTransaction = () => {
   const post = requests.find((r) => r.method === "POST" && r.path === "/transactions");
   assert.ok(post, "no transaction was submitted");
-  const envelope = decodeURIComponent(new URLSearchParams(post.body).get("tx") ?? "");
+  const envelope = new URLSearchParams(post.body).get("tx") ?? "";
   return new StellarSdk.Transaction(envelope, "Pi Testnet");
 };
 
