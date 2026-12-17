@@ -49,7 +49,7 @@
     "check:consumers": "yarn clean && yarn build && node scripts/check-consumer-types.mjs"
   },
   "devDependencies": {
-    "@types/node": "20",
+    "@types/node": "22",
     "@typescript-eslint/eslint-plugin": "^8.30.1",
     "@typescript-eslint/parser": "^8.30.1",
     "concurrently": "^9.1.2",
@@ -62,14 +62,14 @@
     "typescript": "^5.8.3"
   },
   "dependencies": {
-    "@stellar/stellar-sdk": "^14.5.0",
-    "axios": "^1.8.4",
+    "@stellar/stellar-sdk": "~16.4.1",
+    "axios": "^1.21.1",
     "dotenv": "^16.5.0"
   },
   "publishConfig": {
     "tag": "next"
   },
   "engines": {
-    "node": ">=20.0.0"
+    "node": ">=22.12.0"
   }
 }
