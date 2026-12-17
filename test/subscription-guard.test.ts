@@ -65,6 +65,14 @@ const OTHER_SUB = dataKey("Sub", SUB_ID + 1);
 const SERVICE = dataKey("Service", SERVICE_ID);
 const ALLOWANCE = allowanceKey(subscriber.publicKey());
 const SUBSCRIBER_ACCOUNT = accountKeyOf(subscriber.publicKey());
+// A second affected subscriber in the same batch, and keys of other kinds that hold the first one's sub id.
+const subscriber2 = StellarSdk.Keypair.random();
+const SUB2 = dataKey("Sub", SUB_ID + 2);
+const RESERVED = dataKey("SubReservedAmount", SUB_ID);
+const RESERVED2 = dataKey("SubReservedAmount", SUB_ID + 2);
+const ALLOWANCE2 = allowanceKey(subscriber2.publicKey());
+const SUBSCRIBER2_ACCOUNT = accountKeyOf(subscriber2.publicKey());
+const SAME_NUMBER_SERVICE = dataKey("Service", SUB_ID);
 const MERCHANT_ACCOUNT = accountKeyOf(merchant.publicKey());
 
 // What the simulation of a charge that fails at the balance step reads and writes.
@@ -73,7 +81,7 @@ const SIM_READ_WRITE = [SUB, ALLOWANCE];
 // What the charge writes when it goes through on chain.
 const CHARGE_WRITES = [MERCHANT_ACCOUNT, SUBSCRIBER_ACCOUNT, ALLOWANCE, SUB];
 
-const chargeFailedEvent = () =>
+const chargeFailedEvent = (owner = subscriber.publicKey(), subId = SUB_ID) =>
   new xdr.DiagnosticEvent({
     inSuccessfulContractCall: true,
     event: new xdr.ContractEvent({
@@ -85,9 +93,9 @@ const chargeFailedEvent = () =>
         new xdr.ContractEventV0({
           topics: [xdr.ScVal.scvSymbol("chg_fail")],
           data: xdr.ScVal.scvVec([
-            new StellarSdk.Address(subscriber.publicKey()).toScVal(),
+            new StellarSdk.Address(owner).toScVal(),
             xdr.ScVal.scvU64(xdr.Uint64.fromString(String(SERVICE_ID))),
-            xdr.ScVal.scvU64(xdr.Uint64.fromString(String(SUB_ID))),
+            xdr.ScVal.scvU64(xdr.Uint64.fromString(String(subId))),
           ]),
         })
       ),
@@ -253,12 +261,21 @@ let rpcUrl: string;
 let sequence: bigint;
 let sent: StellarSdk.Transaction[];
 let networkSettings: StellarSdk.xdr.LedgerEntryData[];
+// When set, the guard's getLedgerEntries request fails with this message.
+let entriesError: string | undefined;
 
 const entryFor = (key: StellarSdk.xdr.LedgerKey): StellarSdk.xdr.LedgerEntryData | undefined => {
   const id = keyId(key);
   if (id === keyId(MERCHANT_ACCOUNT)) return accountData(merchant, sequence, "1000000000");
   if (id === keyId(SUBSCRIBER_ACCOUNT)) return accountData(subscriber, BigInt(1));
-  if ([SUB, OTHER_SUB, SERVICE, ALLOWANCE].some((k) => keyId(k) === id)) return contractData(key);
+  if (id === keyId(SUBSCRIBER2_ACCOUNT)) return accountData(subscriber2, BigInt(1));
+  if (
+    [SUB, OTHER_SUB, SERVICE, ALLOWANCE, SUB2, RESERVED, RESERVED2, ALLOWANCE2, SAME_NUMBER_SERVICE].some(
+      (k) => keyId(k) === id
+    )
+  ) {
+    return contractData(key);
+  }
   if (key.switch().name === "configSetting") {
     return networkSettings.find(
       (d) => d.configSetting().switch().value === key.configSetting().configSettingId().value
@@ -271,6 +288,9 @@ const route = (method: string, params: Record<string, unknown>): unknown => {
   switch (method) {
     case "getLedgerEntries": {
       const keys = (params.keys as string[]).map((k) => xdr.LedgerKey.fromXDR(k, "base64"));
+      if (entriesError && keys.some((key) => key.switch().name === "configSetting")) {
+        return { error: { code: -32603, message: entriesError } };
+      }
       const entries = keys.flatMap((key) => {
         const data = entryFor(key);
         return data ? [{ key: key.toXDR("base64"), xdr: data.toXDR("base64"), lastModifiedLedgerSeq: 100 }] : [];
@@ -355,6 +375,7 @@ beforeEach(() => {
   sequence = BigInt(41);
   sent = [];
   networkSettings = settings();
+  entriesError = undefined;
   Object.assign(retryTiming, { catchUpMs: 2000, pollMs: 50 });
 });
 afterEach(() => Object.assign(retryTiming, savedTiming));
@@ -445,6 +466,21 @@ describe("Subscription.process with the footprint guard: fallbacks and bounds", 
     assert.equal(sent.length, 0);
   });
 
+  it("refuses a widened fee too large to sign, like one over the bound: nothing is sent", async () => {
+    networkSettings = settings({ feeWriteEntry: 2_000_000_000 });
+    const err = await rejection(run({ footprintGuard: true }));
+    assert.equal(err.code, "fee_too_high");
+    assert.match(err.message + (err.detail ?? ""), /doesn't fit a transaction .*Nothing was sent/);
+    assert.equal(sent.length, 0);
+  });
+
+  it("keeps an RPC error's URL out of the fallback reason", async () => {
+    entriesError = "upstream https://user:pass@rpc.example/?apikey=SECRET timed out";
+    const err = await rejection(run({ footprintGuard: true }));
+    assert.equal(err.guardFallback, "fallback: getLedgerEntries: upstream <url> timed out");
+    assert.equal(sent.length, 1);
+  });
+
   it("keeps the signed fee increase to the widening's cost plus headroom", async () => {
     const outcome = await run({ footprintGuard: true });
     assert.ok(outcome);
@@ -515,6 +551,41 @@ describe("footprint guard units", () => {
     const targets = guardTargets(simData([...SIM_READ_ONLY, SUB], [ALLOWANCE]), context()) as GuardTargets;
     assert.ok(targets.promote.some((k) => keyId(k) === keyId(SUB)));
     assert.ok(!targets.promote.some((k) => keyId(k) === keyId(OTHER_SUB)));
+  });
+
+  it("promotes only this subscription's Sub and SubReservedAmount, not other keys holding the same number", () => {
+    const data = simData([...SIM_READ_ONLY, SUB, RESERVED, SAME_NUMBER_SERVICE], [ALLOWANCE]);
+    const promoted = new Set((guardTargets(data, context()) as GuardTargets).promote.map(keyId));
+    assert.ok(promoted.has(keyId(SUB)) && promoted.has(keyId(RESERVED)));
+    assert.ok(!promoted.has(keyId(SAME_NUMBER_SERVICE)));
+    assert.ok(!promoted.has(keyId(SERVICE)));
+  });
+
+  it("budgets every affected transfer in a batch", () => {
+    const readOnly = [...SIM_READ_ONLY, SUBSCRIBER2_ACCOUNT, RESERVED, RESERVED2];
+    const readWrite = [...SIM_READ_WRITE, SUB2, ALLOWANCE2];
+    const events = [chargeFailedEvent(), chargeFailedEvent(subscriber2.publicKey(), SUB_ID + 2)];
+    const targets = guardTargets(simData(readOnly, readWrite), context(events)) as GuardTargets;
+    assert.equal(targets.affected, 2);
+    assert.deepEqual(
+      new Set(targets.promote.map(keyId)),
+      new Set([SUBSCRIBER_ACCOUNT, SUBSCRIBER2_ACCOUNT, RESERVED, RESERVED2].map(keyId))
+    );
+    assert.deepEqual(targets.add.map(keyId), [keyId(MERCHANT_ACCOUNT)]);
+    const data = simData(readOnly, readWrite);
+    const plan = planWidening(data, targets, entries([...targets.promote, ...targets.add, ...readWrite]), costs());
+    assert.ok(plan.widening);
+    plan.widening.apply();
+    // 600,000 instructions for each affected transfer, plus 50,000 for the added merchant account.
+    assert.equal(data.build().resources().instructions(), 1_000_000 + 2 * 600_000 + 50_000);
+  });
+
+  it("leaves a contract subscriber's failed charge alone: its balance has no minimum reserve", () => {
+    const owner = StellarSdk.StrKey.encodeContract(Buffer.alloc(32, 9));
+    const data = simData(SIM_READ_ONLY, [SUB, allowanceKey(owner)]);
+    assert.deepEqual(guardTargets(data, context([chargeFailedEvent(owner)])), {
+      fallback: "fallback: the simulation shows no affected transfer",
+    });
   });
 
   for (const [name, data, events] of [
