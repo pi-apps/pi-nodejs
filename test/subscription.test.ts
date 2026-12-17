@@ -1,9 +1,9 @@
 import { afterEach, describe, it, mock } from "node:test";
 import assert from "node:assert/strict";
 import * as StellarSdk from "@stellar/stellar-sdk";
-import { SmartContract } from "../src/subscription";
-import { PiSubscriptionError } from "../src/PiSubscriptionError";
-import type { ProcessMode, ProcessResult, ProcessSubmitResult } from "../src/types/subscription";
+import { SmartContract } from "../src/subscription.js";
+import { PiSubscriptionError } from "../src/PiSubscriptionError.js";
+import type { ProcessMode, ProcessResult, ProcessSubmitResult } from "../src/types/subscription.js";
 
 const { Subscription } = SmartContract;
 
