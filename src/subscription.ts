@@ -83,6 +83,12 @@ const errorText = (err: unknown): string => {
   }
 };
 
+// A guard fallback reason built from an RPC error: short, and without URLs, which can carry credentials.
+const fallbackDetail = (text: string): string => {
+  const clean = text.replace(/\b[a-z][a-z0-9+.-]*:\/\/\S+/gi, "<url>");
+  return clean.length > 200 ? `${clean.slice(0, 200)}...` : clean;
+};
+
 // txid is set once the transaction has been sent, so an unreadable result still says which transaction it was.
 const toProcessResult = (value: StellarSdk.xdr.ScVal, txid?: string): ProcessResult => {
   let native: Record<string, unknown> | null;
@@ -472,7 +478,8 @@ async function processSubscriptions(
       ]);
       costs = readNetworkCosts(entries);
     } catch (err) {
-      return fallback(`fallback: ${err instanceof PiSubscriptionError ? (err.detail ?? err.message) : errorText(err)}`);
+      const text = err instanceof PiSubscriptionError ? (err.detail ?? err.message) : errorText(err);
+      return fallback(`fallback: ${fallbackDetail(text)}`);
     }
     if (!costs) return fallback("fallback: the network lacks the ConfigSetting entries the guard prices with");
     const plan = planWidening(data, targets, entries, costs);
@@ -482,7 +489,15 @@ async function processSubscriptions(
     try {
       widened = prepare(unsigned, { ...simulated, transactionData: data }, keypair, plan.widening.addedFee);
     } catch (err) {
-      return fallback(`fallback: the widened transaction: ${err instanceof Error ? err.message : String(err)}`);
+      // A widened fee too large to sign is over the bound too: refuse, as below.
+      if (err instanceof PiSubscriptionError && err.code === "fee_too_high") {
+        throw new PiSubscriptionError("fee_too_high", {
+          data: {
+            detail: `The footprint guard's widened fee doesn't fit a transaction (${err.detail}). Nothing was sent.`,
+          },
+        });
+      }
+      return fallback(`fallback: the widened transaction: ${fallbackDetail(errorText(err))}`);
     }
     // The bound applies to what is actually signed: the fee increase after headroom.
     const increase = BigInt(widened.fee) - BigInt(plain.fee);

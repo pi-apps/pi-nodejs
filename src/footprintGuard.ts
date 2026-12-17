@@ -152,14 +152,22 @@ const allowanceOwnerOf = (
   return addressOf(fields.get("from"));
 };
 
-// Whether a contract data key of the subscription contract is keyed by a subscription id (e.g. Sub(sid)).
+// The subscription contract's entries a charge writes for one subscription: Sub(sid) and SubReservedAmount(sid).
+// Other keys that hold the same number (Service(id), ServiceSubsPage(id, page)) are left as simulated.
+const SUBSCRIPTION_KEYS = new Set(["Sub", "SubReservedAmount"]);
+
+// Whether a contract data key of the subscription contract is one of this subscription's entries.
 const keyedBySubId = (key: StellarSdk.xdr.LedgerKey, contractAddress: string, subId: StellarSdk.xdr.ScVal) => {
   if (key.switch().name !== "contractData") return false;
   const data = key.contractData();
   if (StellarSdk.Address.fromScAddress(data.contract()).toString() !== contractAddress) return false;
   if (data.key().switch().name !== "scvVec") return false;
-  const wanted = subId.toXDR("base64");
-  return (data.key().vec() ?? []).slice(1).some((part) => part.toXDR("base64") === wanted);
+  const parts = data.key().vec() ?? [];
+  return (
+    parts.length === 2 &&
+    SUBSCRIPTION_KEYS.has(symbolOf(parts[0]) ?? "") &&
+    parts[1].toXDR("base64") === subId.toXDR("base64")
+  );
 };
 
 // What the affected transfers need: read-only keys to promote and keys the footprint lacks, or why nothing is needed
@@ -198,7 +206,9 @@ export const guardTargets = (
   for (const event of events) {
     try {
       const charge = failedChargeOf(event, contractAddress);
-      if (charge && allowances.has(charge.subscriber)) affected.push(charge);
+      // Only an account's balance has a minimum reserve: a contract subscriber's failed charge isn't the mismatch.
+      const isAccount = charge !== undefined && StellarSdk.StrKey.isValidEd25519PublicKey(charge.subscriber);
+      if (charge && isAccount && allowances.has(charge.subscriber)) affected.push(charge);
     } catch {
       // An event of another shape names no charge.
     }
@@ -208,8 +218,7 @@ export const guardTargets = (
   const needed = new Map<string, StellarSdk.xdr.LedgerKey>();
   const need = (key: StellarSdk.xdr.LedgerKey) => needed.set(keyId(key), key);
   for (const { subscriber, subId } of affected) {
-    // A contract subscriber keeps its balance in contract data under the SAC; only account balances are handled.
-    if (StellarSdk.StrKey.isValidEd25519PublicKey(subscriber)) need(accountKeyOf(subscriber));
+    need(accountKeyOf(subscriber));
     need(allowances.get(subscriber) as StellarSdk.xdr.LedgerKey);
     for (const key of readOnly) if (keyedBySubId(key, contractAddress, subId)) need(key);
   }
