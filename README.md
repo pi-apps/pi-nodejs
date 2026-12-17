@@ -327,13 +327,15 @@ type ProcessOptions = {
   contractAddress?: string;    // default: the Pi Testnet Subscription contract
   timeoutSecs?: number;        // how long the transaction stays valid (1..4294967295), default 180
   retry?: boolean;             // retry once after a confirmed footprint trap (see below), default false
+  footprintGuard?: boolean;    // interim mitigation for the RPC's reserve mismatch (see below), default false
 };
 
 type ProcessSubmitResult = {
   txid: string;
   ledger: number;
   result: ProcessResult;
-  firstAttempt?: { txid: string; detail: string }; // set when the call retried: the first, failed transaction
+  firstAttempt?: { txid: string; detail: string; guardFallback?: string }; // set when the call retried: the first, failed transaction
+  guardFallback?: string;      // set when footprintGuard was on and tried, but didn't widen the transaction sent last
 };
 
 type ProcessResult = {
@@ -387,7 +389,13 @@ Otherwise the call fails with the first `transaction_failed`, its message saying
 
 Without `retry`, a caller can run the same batch again after a confirmed `transaction_failed`, or split it into smaller batches. Use one recovery strategy per job: a job that already splits failed batches (like the demo app's renewal job) should leave `retry` off, so retries and splits don't stack. Serialize runs that share a merchant account, bound the total number of sends per run, and alert on repeated failures.
 
-**Known issue: the reserve mismatch.** Pi's RPC currently simulates with a higher minimum account balance (1 Pi) than the network enforces (0.98 Pi). A charge that leaves a subscriber between the two fails in simulation but goes through on chain, which traps the call the same way. A fresh simulation fails the same charge, so the footprint doesn't change and the SDK doesn't retry. Process that range in smaller batches (a smaller `limit`) to isolate the affected renewal; the rest of the range then goes through. When an outcome is unknown, reconcile it before running the batch again. A fix in the RPC server is being followed up.
+**Known issue: the reserve mismatch.** Pi's RPC currently simulates with a higher minimum account balance (1 Pi) than the network enforces (0.98 Pi). A charge that leaves a subscriber between the two fails in simulation but goes through on chain, which traps the call the same way. A fresh simulation fails the same charge, so the footprint doesn't change and the SDK doesn't retry. Process that range in smaller batches (a smaller `limit`) to isolate the affected renewal; the rest of the range then goes through, or turn on the footprint guard below. When an outcome is unknown, reconcile it before running the batch again. A fix in the RPC server is being followed up.
+
+### Footprint guard (`footprintGuard: true`)
+
+An interim mitigation for the reserve mismatch, off by default, to be removed once every supported RPC endpoint simulates with the ledger's base reserve. Before signing, for each transfer the simulation shows failing (a `chg_fail` event from the contract for a subscriber whose allowance the simulation read), it makes writable only what that transfer writes when it goes through: the subscriber's account, its allowance, the subscription's own contract entry and the merchant's account. It reserves the extra resources and fee, so the call can land on the first send without `retry`. A `failed` count alone isn't enough: without such an event nothing is widened.
+
+When it can't widen (no affected transfer, missing network settings, a per-transaction limit, an envelope over `txMaxSizeBytes`), the transaction is sent as simulated and `guardFallback` (on the result, the error, and `firstAttempt`) says why. If the widening would raise the signed fee, headroom included, by more than 1 Pi, nothing is sent (`fee_too_high`). The guard never sends anything by itself, and with `retry` it is applied to each attempt on its own: a retry still needs a fresh simulation that gains access over what the first transaction signed.
 
 **Don't run `process` at the same time as A2U payments from the same wallet.** Every transaction uses the sending account's next sequence number. If the merchant secret is also your app wallet's seed (the one you pass to `new PiNetwork(apiKey, walletPrivateSeed)`), a `process` call and an A2U payment built at the same moment get the same sequence number, and only one of them lands. On Pi Testnet both outcomes happen:
 
