@@ -326,12 +326,14 @@ type ProcessOptions = {
   networkPassphrase?: string;  // default: "Pi Testnet"
   contractAddress?: string;    // default: the Pi Testnet Subscription contract
   timeoutSecs?: number;        // how long the transaction stays valid (1..4294967295), default 180
+  retry?: boolean;             // retry once after a confirmed footprint trap (see below), default false
 };
 
 type ProcessSubmitResult = {
   txid: string;
   ledger: number;
   result: ProcessResult;
+  firstAttempt?: { txid: string; detail: string }; // set when the call retried: the first, failed transaction
 };
 
 type ProcessResult = {
@@ -363,11 +365,29 @@ Errors are thrown as `PiSubscriptionError` with a `code`:
 | `state_archived` | Contract state the call needs is archived and must be restored first. |
 | `fee_too_high` | The fee is larger than a transaction can carry. Use a smaller `limit`. |
 | `transaction_rejected` | The RPC server didn't accept the transaction (e.g. `txInsufficientBalance`); `detail` has the result code. |
-| `transaction_failed` | The transaction was included but failed; `txid` identifies it. |
+| `transaction_failed` | The transaction was included but failed; `txid` identifies it (the last attempt, and `firstAttempt` the first one when the call retried). No subscriber was charged, so the batch can be run again. |
 | `transaction_not_confirmed` | Sent, but the outcome is unknown. Look up `txid` before sending again. |
 | `unexpected_response`, `rpc_error` | The RPC server answered with something the SDK couldn't read, or a request to it failed. An `unexpected_response` with a `txid` means the transaction was already sent (it may have succeeded): look it up before running the batch again. |
 
 The merchant account pays the fee. On the default Pi Testnet contract a call has cost about 0.01 to 0.02 Pi. It grows with the number of subscriptions in the batch, and with rent: the contract extends the lifetime of every entry it touches, which costs more when entries are close to expiring. The SDK adds 50% headroom to the simulated resource fee (the unused part is refunded), so keep more than that available in the merchant account.
+
+### Retry after a footprint trap (`retry: true`)
+
+A call can fail on chain (`transaction_failed`, `txFailed` with `invokeHostFunctionTrapped`) when its contract call touches a ledger entry its simulated footprint doesn't include. This happens when a renewal falls due between simulation and inclusion (the contract decides what is due by the time of the ledger that runs it), or when the set of subscribers in the batch changes. Nobody in the batch is charged, but the merchant pays the fee.
+
+With `retry: true` (off by default) the SDK retries such a call once, and only when:
+
+- the RPC server confirms the transaction it sent failed with that trap, and its diagnostic events show an access outside the footprint (a failure without diagnostic events isn't retried);
+- a fresh simulation, on a ledger at least as new as the failed one and within 15 seconds (requests included), gains access the first footprint lacked: a new read, a new write, or a read upgraded to a write. When the error names the entry (a contract data key, or an account), that gain must include it. An access to a contract's instance isn't retried. The charged count isn't compared: a renewal that falls due and then fails still writes its subscription;
+- the first transaction's validity window hasn't ended. The retry uses the account's next sequence number and the same `maxTime`.
+
+Otherwise the call fails with the first `transaction_failed`, its message saying why it wasn't retried, and nothing more is sent. An unknown first outcome (`transaction_not_confirmed`) is never retried: reconcile it (look the `txid` up once its window has passed) before running the batch again.
+
+**A retried call pays two transaction fees.** Its result, or its error, carries the first transaction as `firstAttempt: { txid, detail }`: keep it for reconciliation.
+
+Without `retry`, a caller can run the same batch again after a confirmed `transaction_failed`, or split it into smaller batches. Use one recovery strategy per job: a job that already splits failed batches (like the demo app's renewal job) should leave `retry` off, so retries and splits don't stack. Serialize runs that share a merchant account, bound the total number of sends per run, and alert on repeated failures.
+
+**Known issue: the reserve mismatch.** Pi's RPC currently simulates with a higher minimum account balance (1 Pi) than the network enforces (0.98 Pi). A charge that leaves a subscriber between the two fails in simulation but goes through on chain, which traps the call the same way. A fresh simulation fails the same charge, so the footprint doesn't change and the SDK doesn't retry. Process that range in smaller batches (a smaller `limit`) to isolate the affected renewal; the rest of the range then goes through. When an outcome is unknown, reconcile it before running the batch again. A fix in the RPC server is being followed up.
 
 **Don't run `process` at the same time as A2U payments from the same wallet.** Every transaction uses the sending account's next sequence number. If the merchant secret is also your app wallet's seed (the one you pass to `new PiNetwork(apiKey, walletPrivateSeed)`), a `process` call and an A2U payment built at the same moment get the same sequence number, and only one of them lands. On Pi Testnet both outcomes happen:
 
