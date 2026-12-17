@@ -93,6 +93,9 @@ type Simulation = {
   readOnly?: StellarSdk.xdr.LedgerKey[];
   latestLedger: number;
   delayMs?: number;
+  // Instead of a result: a simulation error, or a resource fee too large to sign.
+  error?: string;
+  minResourceFee?: string;
 };
 
 let server: http.Server;
@@ -109,13 +112,18 @@ let foreignAnswer: boolean;
 let retryOutcome: "success" | "failed";
 // When the emulator reported the first failure: the catch-up starts right after.
 let failedAt: number;
+// When set, the account's sequence number stays older than the first transaction's.
+let staleSequence: boolean;
+// When set, the clock jumps past the validity window as the fresh simulation is answered.
+let windowEndsDuringRetry: boolean;
+const realNow = Date.now;
 
 const accountEntryXdr = () =>
   xdr.LedgerEntryData.account(
     new xdr.AccountEntry({
       accountId: merchant.xdrAccountId(),
       balance: xdr.Int64.fromString("1000000000"),
-      seqNum: xdr.Int64.fromString(sequence.toString()),
+      seqNum: xdr.Int64.fromString((staleSequence && sent.length > 0 ? 40n : sequence).toString()),
       numSubEntries: 0,
       inflationDest: null,
       flags: 0,
@@ -133,10 +141,12 @@ const route = async (method: string, params: Record<string, unknown>): Promise<u
     case "simulateTransaction": {
       const sim = simulations++ === 0 ? firstSimulation : laterSimulation;
       if (sim.delayMs) await new Promise((resolve) => setTimeout(resolve, sim.delayMs));
+      if (sim === laterSimulation && windowEndsDuringRetry) Date.now = () => realNow() + 3_600_000;
+      if (sim.error) return { result: { latestLedger: sim.latestLedger, error: sim.error } };
       return {
         result: {
           latestLedger: sim.latestLedger,
-          minResourceFee: "1000",
+          minResourceFee: sim.minResourceFee ?? "1000",
           transactionData: new StellarSdk.SorobanDataBuilder()
             .setReadOnly(sim.readOnly ?? [])
             .setReadWrite(sim.writable)
@@ -222,8 +232,13 @@ beforeEach(() => {
   firstOutcome = "trapped";
   foreignAnswer = false;
   retryOutcome = "success";
+  staleSequence = false;
+  windowEndsDuringRetry = false;
 });
-afterEach(() => Object.assign(retryTiming, savedTiming));
+afterEach(() => {
+  Object.assign(retryTiming, savedTiming);
+  Date.now = realNow;
+});
 
 const run = (retry?: boolean) =>
   SmartContract.Subscription.process(merchant.secret(), 7, 0, 20, {
@@ -324,6 +339,35 @@ describe("Subscription.process retry against an RPC emulator", () => {
     assert.ok(Date.now() - failedAt < 550, `catch-up took ${Date.now() - failedAt} ms`);
     assert.equal(behind.firstAttempt, undefined);
     assert.equal(timedOut.firstAttempt, undefined);
+  });
+
+  it("sends nothing more while the account's sequence number is older than the failed transaction", async () => {
+    Object.assign(retryTiming, { catchUpMs: 300, pollMs: 50 });
+    staleSequence = true;
+    await failsWith(
+      run(true),
+      "transaction_failed",
+      /not retried: .*sequence number is older than the failed transaction/
+    );
+    assert.equal(sent.length, 1);
+  });
+
+  it("sends nothing more when the fresh simulation fails", async () => {
+    laterSimulation = { ...laterSimulation, error: "HostError: Error(Contract, #3)" };
+    await failsWith(run(true), "transaction_failed", /not retried: the fresh simulation failed/);
+    assert.equal(sent.length, 1);
+  });
+
+  it("sends nothing more when the retry can't be prepared", async () => {
+    laterSimulation = { ...laterSimulation, minResourceFee: "4294967295" };
+    await failsWith(run(true), "transaction_failed", /not retried: the retry couldn't be prepared/);
+    assert.equal(sent.length, 1);
+  });
+
+  it("sends nothing more once the validity window has ended", async () => {
+    windowEndsDuringRetry = true;
+    await failsWith(run(true), "transaction_failed", /not retried: the validity window ended/);
+    assert.equal(sent.length, 1);
   });
 });
 
