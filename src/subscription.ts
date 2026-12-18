@@ -514,7 +514,7 @@ async function processSubscriptions(
     if (size > costs.txMaxSizeBytes) {
       return fallback(`fallback: the widened transaction's envelope (${size} bytes) exceeds txMaxSizeBytes`);
     }
-    return { prepared: widened };
+    return { prepared: widened, guardFallback: plan.partial };
   };
 
   const { prepared, guardFallback } = await signAttempt(transaction, simulation, result);
@@ -628,6 +628,8 @@ async function processSubscriptions(
   } catch (err) {
     throw notRetried(`the retry couldn't be prepared: ${err instanceof Error ? err.message : String(err)}`);
   }
+  // Preparing it can wait on the RPC server (the guard's ledger request): check the window again.
+  if (Date.now() / 1000 >= maxTime) throw notRetried("the validity window ended");
   // From here the retry is sent: its outcome carries firstAttempt.
   try {
     const retryTxid = retried.hash().toString("hex");
