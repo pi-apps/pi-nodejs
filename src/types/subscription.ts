@@ -26,7 +26,8 @@ export interface ProcessOptions {
   // retried call pays two transaction fees.
   retry?: boolean;
   // Interim mitigation for the RPC's reserve mismatch (see the README): before signing, makes writable what an
-  // affected transfer writes. Off by default. The result's guardFallback says why it didn't widen when it was tried.
+  // affected transfer writes. Off by default. The result's guardFallback says why it didn't widen, or widened only
+  // partly, when it was tried.
   footprintGuard?: boolean;
 }
 
@@ -36,6 +37,7 @@ export interface ProcessSubmitResult {
   result: ProcessResult;
   // Set when the call was retried: the first transaction, which was included and failed (its fee was paid).
   firstAttempt?: PiSubscriptionFirstAttempt;
-  // Set when the footprint guard was on and tried, but didn't widen the transaction sent last ("fallback: ...").
+  // Set when the footprint guard was on and tried, but didn't widen the transaction sent last ("fallback: ...") or
+  // widened it without some entries it couldn't read ("partial: ...").
   guardFallback?: string;
 }

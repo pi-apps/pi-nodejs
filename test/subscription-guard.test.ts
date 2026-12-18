@@ -70,6 +70,8 @@ const subscriber2 = StellarSdk.Keypair.random();
 const SUB2 = dataKey("Sub", SUB_ID + 2);
 const RESERVED = dataKey("SubReservedAmount", SUB_ID);
 const RESERVED2 = dataKey("SubReservedAmount", SUB_ID + 2);
+// The reservation of OTHER_SUB's subscription: what a renewal that falls due after the first simulation writes.
+const RESERVED_B = dataKey("SubReservedAmount", SUB_ID + 1);
 const ALLOWANCE2 = allowanceKey(subscriber2.publicKey());
 const SUBSCRIBER2_ACCOUNT = accountKeyOf(subscriber2.publicKey());
 const SAME_NUMBER_SERVICE = dataKey("Service", SUB_ID);
@@ -126,7 +128,10 @@ const trappedResultXdr = () =>
     ext: new xdr.TransactionResultExt(0),
   }).toXDR("base64");
 
-const footprintEvent = () =>
+const footprintEvent = (
+  message = "trying to access account outside of the footprint",
+  named = [new StellarSdk.Address(subscriber.publicKey()).toScVal()]
+) =>
   new xdr.DiagnosticEvent({
     inSuccessfulContractCall: false,
     event: new xdr.ContractEvent({
@@ -137,10 +142,7 @@ const footprintEvent = () =>
         0,
         new xdr.ContractEventV0({
           topics: [xdr.ScVal.scvSymbol("error")],
-          data: xdr.ScVal.scvVec([
-            xdr.ScVal.scvString("trying to access account outside of the footprint"),
-            new StellarSdk.Address(subscriber.publicKey()).toScVal(),
-          ]),
+          data: xdr.ScVal.scvVec([xdr.ScVal.scvString(message), ...named]),
         })
       ),
     }),
@@ -263,14 +265,37 @@ let sent: StellarSdk.Transaction[];
 let networkSettings: StellarSdk.xdr.LedgerEntryData[];
 // When set, the guard's getLedgerEntries request fails with this message.
 let entriesError: string | undefined;
+// When set, getLedgerEntries doesn't return this entry.
+let missingEntry: StellarSdk.xdr.LedgerKey | undefined;
+// When set, the clock passes the validity window while the guard prepares the retry (its second settings request).
+let windowEndsInRetryGuard: boolean;
+let settingsRequests: number;
+const realNow = Date.now;
+// When set, a renewal falls due after the first simulation: the chain also needs RESERVED_B writable, and every
+// later simulation writes it. The first transaction traps on it, and a retry can fix it.
+let timingRace: boolean;
+let simulations: number;
+// When unset, the affected charge fails on chain too, so the transaction lands without the charge's writes.
+let chargeGoesThrough: boolean;
+
+const simulatedData = () => {
+  const later = timingRace && simulations++ > 0;
+  return new StellarSdk.SorobanDataBuilder()
+    .setReadOnly(later ? [SUBSCRIBER_ACCOUNT, SERVICE, instanceKey()] : SIM_READ_ONLY)
+    .setReadWrite(later ? [...SIM_READ_WRITE, OTHER_SUB, RESERVED_B] : SIM_READ_WRITE)
+    .setResources(1_470_460, 1_000, 2_000)
+    .build()
+    .toXDR("base64");
+};
 
 const entryFor = (key: StellarSdk.xdr.LedgerKey): StellarSdk.xdr.LedgerEntryData | undefined => {
   const id = keyId(key);
+  if (missingEntry && id === keyId(missingEntry)) return undefined;
   if (id === keyId(MERCHANT_ACCOUNT)) return accountData(merchant, sequence, "1000000000");
   if (id === keyId(SUBSCRIBER_ACCOUNT)) return accountData(subscriber, BigInt(1));
   if (id === keyId(SUBSCRIBER2_ACCOUNT)) return accountData(subscriber2, BigInt(1));
   if (
-    [SUB, OTHER_SUB, SERVICE, ALLOWANCE, SUB2, RESERVED, RESERVED2, ALLOWANCE2, SAME_NUMBER_SERVICE].some(
+    [SUB, OTHER_SUB, SERVICE, ALLOWANCE, SUB2, RESERVED, RESERVED2, RESERVED_B, ALLOWANCE2, SAME_NUMBER_SERVICE].some(
       (k) => keyId(k) === id
     )
   ) {
@@ -288,8 +313,9 @@ const route = (method: string, params: Record<string, unknown>): unknown => {
   switch (method) {
     case "getLedgerEntries": {
       const keys = (params.keys as string[]).map((k) => xdr.LedgerKey.fromXDR(k, "base64"));
-      if (entriesError && keys.some((key) => key.switch().name === "configSetting")) {
-        return { error: { code: -32603, message: entriesError } };
+      if (keys.some((key) => key.switch().name === "configSetting")) {
+        if (entriesError) return { error: { code: -32603, message: entriesError } };
+        if (windowEndsInRetryGuard && ++settingsRequests === 2) Date.now = () => realNow() + 3_600_000;
       }
       const entries = keys.flatMap((key) => {
         const data = entryFor(key);
@@ -302,12 +328,7 @@ const route = (method: string, params: Record<string, unknown>): unknown => {
         result: {
           latestLedger: 112,
           minResourceFee: "50000",
-          transactionData: new StellarSdk.SorobanDataBuilder()
-            .setReadOnly(SIM_READ_ONLY)
-            .setReadWrite(SIM_READ_WRITE)
-            .setResources(1_470_460, 1_000, 2_000)
-            .build()
-            .toXDR("base64"),
+          transactionData: simulatedData(),
           events: [chargeFailedEvent().toXDR("base64")],
           results: [{ auth: [], xdr: resultScVal(0, 1).toXDR("base64") }],
         },
@@ -323,7 +344,9 @@ const route = (method: string, params: Record<string, unknown>): unknown => {
       if (!tx) return { result: { status: "NOT_FOUND", latestLedger: 111 } };
       // The chain lets the charge through: it traps unless the signed footprint can write what the charge writes.
       const writable = footprintAccess(tx.toEnvelope().v1().tx().ext().sorobanData());
-      const lands = CHARGE_WRITES.every((key) => writable.get(keyId(key)) === "write");
+      const lands =
+        (!chargeGoesThrough || CHARGE_WRITES.every((key) => writable.get(keyId(key)) === "write")) &&
+        (!timingRace || writable.get(keyId(RESERVED_B)) === "write");
       return lands
         ? {
             result: {
@@ -341,7 +364,14 @@ const route = (method: string, params: Record<string, unknown>): unknown => {
               latestLedger: 112,
               ledger: 112,
               resultXdr: trappedResultXdr(),
-              diagnosticEventsXdr: [footprintEvent()],
+              diagnosticEventsXdr: [
+                timingRace
+                  ? footprintEvent("trying to access contract data key outside of the footprint", [
+                      new StellarSdk.Address(CONTRACT).toScVal(),
+                      RESERVED_B.contractData().key(),
+                    ])
+                  : footprintEvent(),
+              ],
             },
           };
     }
@@ -376,9 +406,18 @@ beforeEach(() => {
   sent = [];
   networkSettings = settings();
   entriesError = undefined;
+  missingEntry = undefined;
+  windowEndsInRetryGuard = false;
+  settingsRequests = 0;
+  timingRace = false;
+  simulations = 0;
+  chargeGoesThrough = true;
   Object.assign(retryTiming, { catchUpMs: 2000, pollMs: 50 });
 });
-afterEach(() => Object.assign(retryTiming, savedTiming));
+afterEach(() => {
+  Object.assign(retryTiming, savedTiming);
+  Date.now = realNow;
+});
 
 const run = (opts: { retry?: boolean; footprintGuard?: boolean }) =>
   SmartContract.Subscription.process(merchant.secret(), SERVICE_ID, 0, 20, {
@@ -474,6 +513,15 @@ describe("Subscription.process with the footprint guard: fallbacks and bounds", 
     assert.equal(sent.length, 0);
   });
 
+  it("reports a partial widening when the RPC server doesn't return every entry", async () => {
+    missingEntry = SUBSCRIBER_ACCOUNT;
+    const err = await rejection(run({ footprintGuard: true }));
+    assert.equal(err.code, "transaction_failed");
+    assert.match(err.guardFallback ?? "", /^partial: 1 of the 2 entries .* couldn't be read/);
+    assert.equal(signedAccess(sent[0]).get(keyId(MERCHANT_ACCOUNT)), "write");
+    assert.equal(sent.length, 1);
+  });
+
   it("keeps an RPC error's URL out of the fallback reason", async () => {
     entriesError = "upstream https://user:pass@rpc.example/?apikey=SECRET timed out";
     const err = await rejection(run({ footprintGuard: true }));
@@ -488,6 +536,64 @@ describe("Subscription.process with the footprint guard: fallbacks and bounds", 
     const plain = BigInt(100000) + (BigInt(50000) * BigInt(150)) / BigInt(100);
     assert.ok(fee > plain, `${fee} <= ${plain}`);
     assert.ok(fee - plain <= BigInt(10_000_000));
+  });
+});
+
+describe("Subscription.process with the footprint guard: a retry that is sent", () => {
+  const TOO_MANY_WRITES = "fallback: the widened transaction exceeds txMaxWriteLedgerEntries";
+  beforeEach(() => {
+    timingRace = true;
+  });
+
+  it("guards the retry too, and names the first transaction", async () => {
+    const outcome = await run({ footprintGuard: true, retry: true });
+    assert.equal(sent.length, 2);
+    const [first, second] = sent.map(signedAccess);
+    // Both attempts are widened; only the retry can write the renewal that fell due.
+    for (const key of CHARGE_WRITES) {
+      assert.equal(first.get(keyId(key)), "write");
+      assert.equal(second.get(keyId(key)), "write");
+    }
+    assert.equal(first.get(keyId(RESERVED_B)), undefined);
+    assert.equal(second.get(keyId(RESERVED_B)), "write");
+    assert.equal(outcome.txid, sent[1].hash().toString("hex"));
+    assert.deepEqual(outcome.firstAttempt, { txid: sent[0].hash().toString("hex"), detail: "txFailed" });
+    assert.equal(outcome.guardFallback, undefined);
+  });
+
+  it("sends no retry when the validity window ends while the guard prepares it", async () => {
+    windowEndsInRetryGuard = true;
+    const err = await rejection(run({ footprintGuard: true, retry: true }));
+    assert.equal(err.code, "transaction_failed");
+    assert.match(err.message, /not retried: the validity window ended/);
+    assert.equal(sent.length, 1);
+  });
+
+  it("reports each attempt's fallback when the retry lands", async () => {
+    networkSettings = settings({ txMaxWriteEntries: 3 });
+    chargeGoesThrough = false;
+    const outcome = await run({ footprintGuard: true, retry: true });
+    assert.equal(sent.length, 2);
+    assert.equal(outcome.guardFallback, TOO_MANY_WRITES);
+    assert.deepEqual(outcome.firstAttempt, {
+      txid: sent[0].hash().toString("hex"),
+      detail: "txFailed",
+      guardFallback: TOO_MANY_WRITES,
+    });
+  });
+
+  it("reports each attempt's fallback when the retry fails too", async () => {
+    networkSettings = settings({ txMaxWriteEntries: 3 });
+    const err = await rejection(run({ footprintGuard: true, retry: true }));
+    assert.equal(err.code, "transaction_failed");
+    assert.equal(sent.length, 2);
+    assert.equal(err.txid, sent[1].hash().toString("hex"));
+    assert.equal(err.guardFallback, TOO_MANY_WRITES);
+    assert.deepEqual(err.firstAttempt, {
+      txid: sent[0].hash().toString("hex"),
+      detail: "txFailed",
+      guardFallback: TOO_MANY_WRITES,
+    });
   });
 });
 
@@ -621,6 +727,25 @@ describe("footprint guard units", () => {
     const built = data.build();
     assert.deepEqual(built.ext().resourceExt().archivedSorobanEntries(), [1]);
     assert.equal(keyId(built.resources().footprint().readWrite()[1]), keyId(ALLOWANCE));
+  });
+
+  it("widens without the entries it can't read, and says so", () => {
+    const targets = guardTargets(simData(), context()) as GuardTargets;
+    const all = [...targets.promote, ...targets.add, ...SIM_READ_WRITE];
+    const complete = planWidening(simData(), targets, entries(all), costs());
+    assert.ok(complete.widening);
+    assert.equal(complete.partial, undefined);
+    const partly = planWidening(
+      simData(),
+      targets,
+      entries(all.filter((key) => keyId(key) !== keyId(SUBSCRIBER_ACCOUNT))),
+      costs()
+    );
+    assert.ok(partly.widening);
+    assert.equal(
+      partly.partial,
+      "partial: 1 of the 2 entries the affected transfers write couldn't be read, so the transaction was widened without them"
+    );
   });
 
   it("falls back on a negative fee rate or entries it can't read", () => {

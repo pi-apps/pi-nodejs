@@ -207,6 +207,8 @@ export const guardTargets = (
     try {
       const charge = failedChargeOf(event, contractAddress);
       // Only an account's balance has a minimum reserve: a contract subscriber's failed charge isn't the mismatch.
+      // This assumes the reserve mismatch is the only cause the guard covers; revisit it with the write-bytes
+      // failure tracked separately (see the README's known issues).
       const isAccount = charge !== undefined && StellarSdk.StrKey.isValidEd25519PublicKey(charge.subscriber);
       if (charge && isAccount && allowances.has(charge.subscriber)) affected.push(charge);
     } catch {
@@ -260,7 +262,10 @@ export type Widening = {
   apply: () => void;
 };
 
-export type WideningPlan = { widening: Widening; fallback?: undefined } | { widening: null; fallback: string };
+// partial is set when some target entries couldn't be read: the widening goes ahead without them, and says so.
+export type WideningPlan =
+  | { widening: Widening; fallback?: undefined; partial?: string }
+  | { widening: null; fallback: string };
 
 const U32_MAX = BigInt(4294967295);
 
@@ -292,6 +297,12 @@ export const planWidening = (
   if (promote.length === 0 && add.length === 0) {
     return { widening: null, fallback: "fallback: the entries the affected transfers write couldn't be read" };
   }
+  const missing = targets.promote.length + targets.add.length - promote.length - add.length;
+  const partial =
+    missing > 0
+      ? `partial: ${missing} of the ${targets.promote.length + targets.add.length} entries the affected ` +
+        "transfers write couldn't be read, so the transaction was widened without them"
+      : undefined;
   const promotedIds = new Set(promote.map(keyId));
   const sizeOf = (key: StellarSdk.xdr.LedgerKey) => entries.get(keyId(key))?.size ?? 0;
   // A transfer that goes through rewrites every writable entry, including ones the failure path left unchanged.
@@ -336,6 +347,7 @@ export const planWidening = (
     ceilDiv(BigInt(addedTxBytes) * costs.feeHistorical1Kb, BigInt(1024));
 
   return {
+    ...(partial === undefined ? {} : { partial }),
     widening: {
       promoted: promote.length,
       added: add.length,
