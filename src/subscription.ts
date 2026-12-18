@@ -1,6 +1,21 @@
 import * as StellarSdk from "@stellar/stellar-sdk";
 import { IntegerInput, ProcessOptions, ProcessResult, ProcessSubmitResult } from "./types/subscription.js";
-import { parseContractError, PiSubscriptionError, PiSubscriptionErrorCode } from "./PiSubscriptionError.js";
+import {
+  parseContractError,
+  PiSubscriptionError,
+  PiSubscriptionErrorCode,
+  PiSubscriptionFirstAttempt,
+} from "./PiSubscriptionError.js";
+import { footprintAccess, footprintTrapOf, retryTiming, retryWouldHelp } from "./retry.js";
+import {
+  FetchedEntry,
+  guardTargets,
+  keyId,
+  MAX_GUARD_FEE_INCREASE,
+  NETWORK_COST_KEYS,
+  planWidening,
+  readNetworkCosts,
+} from "./footprintGuard.js";
 
 // Inclusion fee in stroops (0.01 Pi), the same as the client SDK's smart-contract calls.
 const INCLUSION_FEE = "100000";
@@ -68,6 +83,12 @@ const errorText = (err: unknown): string => {
   }
 };
 
+// A guard fallback reason built from an RPC error: short, and without URLs, which can carry credentials.
+const fallbackDetail = (text: string): string => {
+  const clean = text.replace(/\b[a-z][a-z0-9+.-]*:\/\/\S+/gi, "<url>");
+  return clean.length > 200 ? `${clean.slice(0, 200)}...` : clean;
+};
+
 // txid is set once the transaction has been sent, so an unreadable result still says which transaction it was.
 const toProcessResult = (value: StellarSdk.xdr.ScVal, txid?: string): ProcessResult => {
   let native: Record<string, unknown> | null;
@@ -112,13 +133,17 @@ const withTimeout = <T>(request: Promise<T>, ms: number, method: string): Promis
 // _sendTransaction, _getTransaction) and their answers are checked here, so that a failing RPC server is reported
 // as such (not as a missing account or an unknown outcome), and nothing out of range is ever signed.
 
-const loadAccount = async (server: StellarSdk.rpc.Server, publicKey: string): Promise<StellarSdk.Account> => {
+const loadAccount = async (
+  server: StellarSdk.rpc.Server,
+  publicKey: string,
+  timeoutMs = REQUEST_TIMEOUT_MS
+): Promise<StellarSdk.Account> => {
   const key = StellarSdk.xdr.LedgerKey.account(
     new StellarSdk.xdr.LedgerKeyAccount({ accountId: StellarSdk.Keypair.fromPublicKey(publicKey).xdrPublicKey() })
   );
   let raw: unknown;
   try {
-    raw = await withTimeout(server._getLedgerEntries(key), REQUEST_TIMEOUT_MS, "getLedgerEntries");
+    raw = await withTimeout(server._getLedgerEntries(key), timeoutMs, "getLedgerEntries");
   } catch (err) {
     throw new PiSubscriptionError("rpc_error", { data: { detail: `getLedgerEntries: ${errorText(err)}` } });
   }
@@ -147,13 +172,59 @@ const loadAccount = async (server: StellarSdk.rpc.Server, publicKey: string): Pr
   return new StellarSdk.Account(publicKey, sequence.toString());
 };
 
+// getLedgerEntries takes at most this many keys per request.
+const MAX_LEDGER_KEYS_PER_REQUEST = 200;
+
+// The entries that exist for the keys, each with its size as the network counts it (the whole LedgerEntry: data,
+// lastModifiedLedgerSeq and ext). Used by the footprint guard only.
+const fetchLedgerEntries = async (
+  server: StellarSdk.rpc.Server,
+  keys: StellarSdk.xdr.LedgerKey[]
+): Promise<Map<string, FetchedEntry>> => {
+  const entries = new Map<string, FetchedEntry>();
+  for (let start = 0; start < keys.length; start += MAX_LEDGER_KEYS_PER_REQUEST) {
+    const chunk = keys.slice(start, start + MAX_LEDGER_KEYS_PER_REQUEST);
+    let raw: unknown;
+    try {
+      raw = await withTimeout(server._getLedgerEntries(...chunk), REQUEST_TIMEOUT_MS, "getLedgerEntries");
+    } catch (err) {
+      throw new PiSubscriptionError("rpc_error", { data: { detail: `getLedgerEntries: ${errorText(err)}` } });
+    }
+    if (!isObject(raw) || !Array.isArray(raw.entries ?? [])) {
+      throw new PiSubscriptionError("rpc_error", { data: { detail: "getLedgerEntries: no result" } });
+    }
+    const requested = new Set(chunk.map(keyId));
+    try {
+      for (const item of (raw.entries ?? []) as unknown[]) {
+        if (!isObject(item) || typeof item.key !== "string" || typeof item.xdr !== "string") {
+          throw new Error("an entry without key or xdr");
+        }
+        const key = StellarSdk.xdr.LedgerKey.fromXDR(item.key, "base64");
+        const id = keyId(key);
+        if (!requested.has(id) || entries.has(id)) throw new Error("an entry that wasn't requested once");
+        const data = StellarSdk.xdr.LedgerEntryData.fromXDR(item.xdr, "base64");
+        if (data.switch().value !== key.switch().value) throw new Error("an entry of another type than its key");
+        const extSize =
+          typeof item.extXdr === "string"
+            ? StellarSdk.xdr.LedgerEntryExt.fromXDR(item.extXdr, "base64").toXDR().length
+            : 4;
+        entries.set(id, { data, size: data.toXDR().length + 4 + extSize });
+      }
+    } catch (err) {
+      throw new PiSubscriptionError("unexpected_response", { data: { detail: `getLedgerEntries: ${errorText(err)}` } });
+    }
+  }
+  return entries;
+};
+
 const simulate = async (
   server: StellarSdk.rpc.Server,
-  transaction: StellarSdk.Transaction
+  transaction: StellarSdk.Transaction,
+  timeoutMs = REQUEST_TIMEOUT_MS
 ): Promise<StellarSdk.rpc.Api.SimulateTransactionResponse> => {
   let raw: unknown;
   try {
-    raw = await withTimeout(server._simulateTransaction(transaction), REQUEST_TIMEOUT_MS, "simulateTransaction");
+    raw = await withTimeout(server._simulateTransaction(transaction), timeoutMs, "simulateTransaction");
   } catch (err) {
     throw new PiSubscriptionError("rpc_error", { data: { detail: `simulateTransaction: ${errorText(err)}` } });
   }
@@ -227,13 +298,16 @@ const successResult = (raw: Record<string, unknown>, txid: string): ProcessSubmi
   return { txid, ledger, result: toProcessResult(returnValue, txid) };
 };
 
-// Polls getTransaction until the deadline. A failed request or an answer without a result is retried, so one
-// network blip doesn't end the wait early.
+type Outcome = { kind: "success"; result: ProcessSubmitResult } | { kind: "failed"; raw: Record<string, unknown> };
+
+// Polls getTransaction until the deadline. A failed request, an answer without a result, or an answer about another
+// transaction is retried, so one network blip doesn't end the wait early. A failure on chain is returned, so the
+// caller can decide whether to retry.
 const waitForTransaction = async (
   server: StellarSdk.rpc.Server,
   txid: string,
   deadlineMs: number
-): Promise<ProcessSubmitResult> => {
+): Promise<Outcome> => {
   let lastDetail: string | undefined;
   for (;;) {
     let raw: unknown;
@@ -244,11 +318,11 @@ const waitForTransaction = async (
     } catch (err) {
       lastDetail = errorText(err);
     }
-    if (isObject(raw)) {
-      if (raw.status === "SUCCESS") return successResult(raw, txid);
-      if (raw.status === "FAILED") {
-        throw new PiSubscriptionError("transaction_failed", { data: { txid, detail: resultCode(raw.resultXdr) } });
-      }
+    if (isObject(raw) && raw.txHash !== undefined && String(raw.txHash).toLowerCase() !== txid) {
+      lastDetail = "getTransaction: the answer is about another transaction";
+    } else if (isObject(raw)) {
+      if (raw.status === "SUCCESS") return { kind: "success", result: successResult(raw, txid) };
+      if (raw.status === "FAILED") return { kind: "failed", raw };
       lastDetail = String(raw.status);
     } else if (raw !== undefined || lastDetail === undefined) {
       lastDetail = "getTransaction: no result";
@@ -319,6 +393,14 @@ async function processSubscriptions(
   if (typeof options !== "object" || Array.isArray(options)) throw new PiSubscriptionError("invalid_options");
   const mode = options.mode ?? "submit";
   if (mode !== "simulate" && mode !== "submit") throw new PiSubscriptionError("invalid_mode");
+  const retry = options.retry ?? false;
+  if (typeof retry !== "boolean") {
+    throw new PiSubscriptionError("invalid_options", { data: { detail: "retry must be true or false" } });
+  }
+  const footprintGuard = options.footprintGuard ?? false;
+  if (typeof footprintGuard !== "boolean") {
+    throw new PiSubscriptionError("invalid_options", { data: { detail: "footprintGuard must be true or false" } });
+  }
   const timeoutSecs = options.timeoutSecs ?? DEFAULT_TIMEOUT_SECS;
   // Bounded so the transaction's time bounds (u64) can't wrap around.
   if (!Number.isInteger(timeoutSecs) || timeoutSecs <= 0 || timeoutSecs > TIMEOUT_MAX) {
@@ -354,12 +436,222 @@ async function processSubscriptions(
     StellarSdk.nativeToScVal(offsetValue, { type: "u32" }),
     StellarSdk.nativeToScVal(limitValue, { type: "u32" })
   );
-  const transaction = new StellarSdk.TransactionBuilder(account, { fee: INCLUSION_FEE, networkPassphrase })
-    .addOperation(operation)
-    .setTimeout(timeoutSecs)
-    .build();
+  const build = (source: StellarSdk.Account, maxTime?: number) => {
+    const builder = new StellarSdk.TransactionBuilder(source, { fee: INCLUSION_FEE, networkPassphrase }).addOperation(
+      operation
+    );
+    return (maxTime === undefined ? builder.setTimeout(timeoutSecs) : builder.setTimebounds(0, maxTime)).build();
+  };
+  const transaction = build(account);
 
-  const simulation = await simulate(server, transaction);
+  const [result, simulation] = checkedResult(await simulate(server, transaction));
+
+  if (mode === "simulate") return result;
+
+  // Signs an attempt: as simulated, or widened by the footprint guard when it is on and this simulation shows an
+  // affected transfer. guardFallback says why the guard, tried, didn't widen it.
+  const signAttempt = async (
+    unsigned: StellarSdk.Transaction,
+    simulated: StellarSdk.rpc.Api.SimulateTransactionSuccessResponse,
+    simulatedResult: ProcessResult
+  ): Promise<{ prepared: StellarSdk.Transaction; guardFallback?: string }> => {
+    const copy = () => new StellarSdk.SorobanDataBuilder(simulated.transactionData.build());
+    const plain = prepare(unsigned, { ...simulated, transactionData: copy() }, keypair);
+    if (!footprintGuard || simulatedResult.failed === 0) return { prepared: plain };
+    const fallback = (reason: string) => ({ prepared: plain, guardFallback: reason });
+    const data = copy();
+    const targets = guardTargets(data, {
+      merchant: keypair.publicKey(),
+      contractAddress,
+      networkPassphrase,
+      events: simulated.events ?? [],
+    });
+    if ("fallback" in targets) return fallback(targets.fallback);
+    let entries: Map<string, FetchedEntry>;
+    let costs: ReturnType<typeof readNetworkCosts>;
+    try {
+      entries = await fetchLedgerEntries(server, [
+        ...NETWORK_COST_KEYS,
+        ...targets.promote,
+        ...targets.add,
+        ...data.getReadWrite(),
+      ]);
+      costs = readNetworkCosts(entries);
+    } catch (err) {
+      const text = err instanceof PiSubscriptionError ? (err.detail ?? err.message) : errorText(err);
+      return fallback(`fallback: ${fallbackDetail(text)}`);
+    }
+    if (!costs) return fallback("fallback: the network lacks the ConfigSetting entries the guard prices with");
+    const plan = planWidening(data, targets, entries, costs);
+    if (!plan.widening) return fallback(plan.fallback);
+    plan.widening.apply();
+    let widened: StellarSdk.Transaction;
+    try {
+      widened = prepare(unsigned, { ...simulated, transactionData: data }, keypair, plan.widening.addedFee);
+    } catch (err) {
+      // A widened fee too large to sign is over the bound too: refuse, as below.
+      if (err instanceof PiSubscriptionError && err.code === "fee_too_high") {
+        throw new PiSubscriptionError("fee_too_high", {
+          data: {
+            detail: `The footprint guard's widened fee doesn't fit a transaction (${err.detail}). Nothing was sent.`,
+          },
+        });
+      }
+      return fallback(`fallback: the widened transaction: ${fallbackDetail(errorText(err))}`);
+    }
+    // The bound applies to what is actually signed: the fee increase after headroom.
+    const increase = BigInt(widened.fee) - BigInt(plain.fee);
+    if (increase > MAX_GUARD_FEE_INCREASE) {
+      throw new PiSubscriptionError("fee_too_high", {
+        data: {
+          detail:
+            `The footprint guard would add ${increase} stroops to the signed fee, more than its ` +
+            `${MAX_GUARD_FEE_INCREASE} stroop bound. Nothing was sent.`,
+        },
+      });
+    }
+    const size = BigInt(widened.toEnvelope().toXDR().length);
+    if (size > costs.txMaxSizeBytes) {
+      return fallback(`fallback: the widened transaction's envelope (${size} bytes) exceeds txMaxSizeBytes`);
+    }
+    return { prepared: widened, guardFallback: plan.partial };
+  };
+
+  const { prepared, guardFallback } = await signAttempt(transaction, simulation, result);
+  const withGuard = <T extends object>(value: T, reason: string | undefined): T =>
+    reason === undefined ? value : Object.assign(value, { guardFallback: reason });
+  const txid = prepared.hash().toString("hex");
+  try {
+    await send(server, prepared, txid);
+  } catch (err) {
+    throw withGuard(err as PiSubscriptionError, guardFallback);
+  }
+  // Poll past the transaction's validity window: once it has passed, a transaction that is still not
+  // found can no longer be included.
+  const maxTime = Number(prepared.timeBounds?.maxTime);
+  let outcome: Awaited<ReturnType<typeof waitForTransaction>>;
+  try {
+    outcome = await waitForTransaction(server, txid, (maxTime + 10) * 1000);
+  } catch (err) {
+    throw withGuard(err as PiSubscriptionError, guardFallback);
+  }
+  if (outcome.kind === "success") return withGuard(outcome.result, guardFallback);
+
+  const failure = withGuard(
+    new PiSubscriptionError("transaction_failed", { data: { txid, detail: resultCode(outcome.raw.resultXdr) } }),
+    guardFallback
+  );
+  if (!retry) throw failure;
+  const notRetried = (reason: string) => {
+    failure.message += ` (not retried: ${reason})`;
+    return failure;
+  };
+  const trap = footprintTrapOf(outcome.raw);
+  if ("notEligible" in trap) throw notRetried(trap.notEligible);
+
+  // A fresh simulation on a ledger at least as new as the failure, with the account's next sequence number, within
+  // retryTiming.catchUpMs. Whatever stops it there (an RPC server that stays behind, a request that times out at
+  // the deadline) ends the same way: nothing more is sent.
+  const catchUpDeadline = Date.now() + retryTiming.catchUpMs;
+  const firstSequence = BigInt(prepared.sequence);
+  let retryTransaction: StellarSdk.Transaction;
+  let retrySimulation: StellarSdk.rpc.Api.SimulateTransactionResponse;
+  let behind = "the RPC server didn't answer";
+  for (;;) {
+    const left = catchUpDeadline - Date.now();
+    if (left <= 0) {
+      throw notRetried(
+        `the RPC server didn't reach ledger ${trap.ledger} within ${retryTiming.catchUpMs / 1000} s: ${behind}`
+      );
+    }
+    try {
+      const next = await loadAccount(server, keypair.publicKey(), left);
+      if (BigInt(next.sequenceNumber()) < firstSequence) {
+        behind = "the account's sequence number is older than the failed transaction";
+      } else {
+        const candidate = build(next, maxTime);
+        const candidateSimulation = await simulate(server, candidate, Math.max(catchUpDeadline - Date.now(), 1));
+        if (candidateSimulation.latestLedger >= trap.ledger) {
+          retryTransaction = candidate;
+          retrySimulation = candidateSimulation;
+          break;
+        }
+        behind = `the simulation ran on ledger ${candidateSimulation.latestLedger}`;
+      }
+    } catch (err) {
+      behind = err instanceof Error ? err.message : String(err);
+    }
+    await sleep(Math.min(retryTiming.pollMs, Math.max(catchUpDeadline - Date.now(), 0)));
+  }
+
+  let retryResult: ProcessResult;
+  let retrySimulated: StellarSdk.rpc.Api.SimulateTransactionSuccessResponse;
+  try {
+    [retryResult, retrySimulated] = checkedResult(retrySimulation);
+  } catch (err) {
+    throw notRetried(`the fresh simulation failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  // The fresh simulation (before any guard) is compared with the access the first transaction actually signed, so a
+  // guard that could widen more is never by itself a reason to send again.
+  const decision = retryWouldHelp(
+    trap,
+    footprintAccess(prepared.toEnvelope().v1().tx().ext().sorobanData()),
+    footprintAccess(retrySimulated.transactionData)
+  );
+  if (decision !== true) throw notRetried(decision.notEligible);
+  if (Date.now() / 1000 >= maxTime) throw notRetried("the validity window ended");
+
+  // The retry: the merchant pays a second fee. Its result or error names the first transaction.
+  const firstAttempt: PiSubscriptionFirstAttempt = {
+    txid,
+    detail: failure.detail ?? "txFailed",
+    ...(guardFallback === undefined ? {} : { guardFallback }),
+  };
+  const withFirstAttempt = (err: unknown) => {
+    const error =
+      err instanceof PiSubscriptionError
+        ? err
+        : new PiSubscriptionError("unexpected_response", { data: { detail: errorText(err) } });
+    error.firstAttempt = firstAttempt;
+    error.message += ` (retried once: the first attempt, ${txid}, failed with ${firstAttempt.detail})`;
+    return error;
+  };
+  // The guard applies to the retry on its own, from the fresh simulation.
+  let retried: StellarSdk.Transaction;
+  let retryGuardFallback: string | undefined;
+  try {
+    ({ prepared: retried, guardFallback: retryGuardFallback } = await signAttempt(
+      retryTransaction,
+      retrySimulated,
+      retryResult
+    ));
+  } catch (err) {
+    throw notRetried(`the retry couldn't be prepared: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  // Preparing it can wait on the RPC server (the guard's ledger request): check the window again.
+  if (Date.now() / 1000 >= maxTime) throw notRetried("the validity window ended");
+  // From here the retry is sent: its outcome carries firstAttempt.
+  try {
+    const retryTxid = retried.hash().toString("hex");
+    await send(server, retried, retryTxid);
+    const retryOutcome = await waitForTransaction(server, retryTxid, (maxTime + 10) * 1000);
+    if (retryOutcome.kind === "success") {
+      return withGuard({ ...retryOutcome.result, firstAttempt }, retryGuardFallback);
+    }
+    throw new PiSubscriptionError("transaction_failed", {
+      data: { txid: retryTxid, detail: resultCode(retryOutcome.raw.resultXdr) },
+    });
+  } catch (err) {
+    const error = withFirstAttempt(err);
+    error.guardFallback = retryGuardFallback;
+    throw error;
+  }
+}
+
+// The ProcessResult of a simulation, or the reason it has none.
+const checkedResult = (
+  simulation: StellarSdk.rpc.Api.SimulateTransactionResponse
+): [ProcessResult, StellarSdk.rpc.Api.SimulateTransactionSuccessResponse] => {
   if (StellarSdk.rpc.Api.isSimulationError(simulation)) {
     throw new PiSubscriptionError("simulation_failed", {
       data: {
@@ -374,31 +666,31 @@ async function processSubscriptions(
   if (!simulation.result) {
     throw new PiSubscriptionError("simulation_failed", { data: { detail: "The simulation returned no result." } });
   }
+  return [toProcessResult(simulation.result.retval), simulation];
+};
 
-  if (mode === "simulate") {
-    return toProcessResult(simulation.result.retval);
-  }
-
+// The transaction with the simulated resources and fee (plus headroom), signed.
+const prepare = (
+  transaction: StellarSdk.Transaction,
+  simulation: StellarSdk.rpc.Api.SimulateTransactionSuccessResponse,
+  keypair: StellarSdk.Keypair,
+  // The footprint guard's added non-refundable fee, before headroom.
+  addedFee = BigInt(0)
+): StellarSdk.Transaction => {
   // A negative or non-integer fee must never be signed.
   if (typeof simulation.minResourceFee !== "string" || !/^\d+$/.test(simulation.minResourceFee)) {
     throw new PiSubscriptionError("unexpected_response", {
       data: { detail: `minResourceFee is not a non-negative integer: ${String(simulation.minResourceFee)}` },
     });
   }
-  const resourceFee = (BigInt(simulation.minResourceFee) * RESOURCE_FEE_MARGIN_PERCENT) / BigInt(100);
+  const resourceFee = ((BigInt(simulation.minResourceFee) + addedFee) * RESOURCE_FEE_MARGIN_PERCENT) / BigInt(100);
   const fee = BigInt(INCLUSION_FEE) + resourceFee;
   if (fee > U32_MAX_BIGINT) throw new PiSubscriptionError("fee_too_high", { data: { detail: `${fee} stroops` } });
   simulation.transactionData.setResourceFee(resourceFee);
   const prepared = StellarSdk.rpc.assembleTransaction(transaction, simulation).build();
   prepared.sign(keypair);
-  const txid = prepared.hash().toString("hex");
-
-  await send(server, prepared, txid);
-  // Poll past the transaction's validity window: once it has passed, a transaction that is still not
-  // found can no longer be included.
-  const deadlineMs = (Number(prepared.timeBounds?.maxTime) + 10) * 1000;
-  return waitForTransaction(server, txid, deadlineMs);
-}
+  return prepared;
+};
 
 const Subscription = { process: processSubscriptions };
 export const SmartContract = { Subscription };

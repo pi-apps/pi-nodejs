@@ -11,6 +11,8 @@ Published under the npm `next` tag (`npm install pi-backend@next`). The default 
 - `SmartContract.Subscription.process(merchantSecret, serviceId, offset, limit, options?)`: runs the Pi Subscription contract's `process` from your server. It signs with the merchant wallet's secret seed and sends the call straight to the Pi Soroban RPC server, so renewals can be collected by a scheduled job instead of through the Pi Browser. Same path and argument order as the client SDK's `Pi.SmartContract.Subscription.process`.
   - `serviceId`, `offset` and `limit` each take a number, a bigint or a string of digits.
   - The return type follows `options.mode`: `ProcessSubmitResult` for `"submit"` (the default), `ProcessResult` for `"simulate"`.
+- `options.retry` for `SmartContract.Subscription.process` (off by default): retries once after a confirmed footprint trap when a fresh simulation gains the missing access. A retried call pays two fees; `firstAttempt` names the first transaction. See the README's known-issue note on the RPC's reserve mismatch.
+- `options.footprintGuard` for `SmartContract.Subscription.process` (off by default): an interim mitigation for the RPC's reserve mismatch. Before signing, it makes writable only what a transfer that failed in simulation writes, within the network's limits and a 1 Pi bound on the signed fee increase; `guardFallback` says why it didn't widen.
 - `PiSubscriptionError`, with a `code` for each failure and the contract error's name when the contract refuses a call.
 - A CommonJS build (`dist/index.cjs`) next to the ES module build (`dist/index.js`), so both `import` and `require()` work.
 

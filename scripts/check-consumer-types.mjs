@@ -105,6 +105,10 @@ async function checkPayments() {
   // @ts-expect-error the payment's amount is a number
   const invalidAmount: string = payment.amount;
   await SmartContract.Subscription.process("wallet-seed", 1, 0, 1, { mode: "simulate" });
+  const retried = await SmartContract.Subscription.process("wallet-seed", 1, 0, 1, { retry: true });
+  const firstTxid: string | undefined = retried.firstAttempt?.txid;
+  const guarded = await SmartContract.Subscription.process("wallet-seed", 1, 0, 1, { footprintGuard: true });
+  const guardFallback: string | undefined = guarded.guardFallback;
   // @ts-expect-error the mode is restricted by the subscription declarations
   await SmartContract.Subscription.process("wallet-seed", 1, 0, 1, { mode: "invalid" });
 }
