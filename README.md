@@ -335,7 +335,7 @@ type ProcessSubmitResult = {
   ledger: number;
   result: ProcessResult;
   firstAttempt?: { txid: string; detail: string; guardFallback?: string }; // set when the call retried: the first, failed transaction
-  guardFallback?: string;      // set when footprintGuard was on and tried, but didn't widen the transaction sent last
+  guardFallback?: string;      // set when footprintGuard was on and tried, but didn't widen the transaction sent last ("fallback: ...") or widened it only partly ("partial: ...")
 };
 
 type ProcessResult = {
