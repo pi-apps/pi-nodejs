@@ -69,6 +69,8 @@ const errorMessages: Record<PiSubscriptionErrorCode, string> = {
 export interface PiSubscriptionFirstAttempt {
   txid: string;
   detail: string;
+  // Why the footprint guard, on, didn't widen the first transaction, or widened it only partly.
+  guardFallback?: string;
 }
 
 export interface PiSubscriptionErrorAdditionalData {
@@ -100,6 +102,9 @@ export class PiSubscriptionError extends Error implements IPiSubscriptionError {
   public detail?: string;
   // Set when process() retried: the first transaction, which was included and failed.
   public firstAttempt?: PiSubscriptionFirstAttempt;
+  // Why the footprint guard, on, didn't widen the transaction sent last ("fallback: ..."), or widened it only
+  // partly ("partial: ...").
+  public guardFallback?: string;
 
   constructor(code: PiSubscriptionErrorCode, data?: PiSubscriptionErrorAdditionalData) {
     const contractError = data?.data?.contractErrorName
