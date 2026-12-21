@@ -64,6 +64,13 @@ const errorMessages: Record<PiSubscriptionErrorCode, string> = {
   unexpected_response: "The RPC server returned something the SDK could not read.",
 };
 
+// The first transaction of a process() call that was retried: it was included and failed, its fee was paid and the
+// merchant's sequence number advanced. Keep it for reconciliation.
+export interface PiSubscriptionFirstAttempt {
+  txid: string;
+  detail: string;
+}
+
 export interface PiSubscriptionErrorAdditionalData {
   data?: {
     // The sent transaction's id (hash), when there is one. With transaction_not_confirmed the transaction may
@@ -91,6 +98,8 @@ export class PiSubscriptionError extends Error implements IPiSubscriptionError {
   public contractErrorCode?: number;
   public contractErrorName?: string;
   public detail?: string;
+  // Set when process() retried: the first transaction, which was included and failed.
+  public firstAttempt?: PiSubscriptionFirstAttempt;
 
   constructor(code: PiSubscriptionErrorCode, data?: PiSubscriptionErrorAdditionalData) {
     const contractError = data?.data?.contractErrorName
